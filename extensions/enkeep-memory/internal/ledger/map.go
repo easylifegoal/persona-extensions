@@ -46,16 +46,16 @@ var errUnreadableMapAnswer = errors.New("ledger_map: answer not readable")
 
 // MapOptions configures a weekly or initial bootstrap ledger.Map pass.
 type MapOptions struct {
-	Model           model.Model // nil runs deterministic offline mapping and compaction
-	Tier            model.Tier  // defaults to model.Medium
-	Lang            string      // defaults to "zh-Hans"
-	Now             func() time.Time
-	AsOfDay         string  // YYYY-MM-DD; defaults to now UTC date
-	MaxCandidates   int     // defaults to 120
-	BatchSize       int     // defaults to 15
-	MaxTokens       int     // defaults to 12000
-	Force           bool    // ignore MappedSig unchanged check
-	ReadOnlyEntries bool    // when true, never mutate st.Entries[*].LedgerRef; return updates in MapResult.LinkedRefs only
+	Model              model.Model // nil runs deterministic offline mapping and compaction
+	Tier               model.Tier  // defaults to model.Medium
+	Lang               string      // defaults to "zh-Hans"
+	Now                func() time.Time
+	AsOfDay            string  // YYYY-MM-DD; defaults to now UTC date
+	MaxCandidates      int     // defaults to 120
+	BatchSize          int     // defaults to 15
+	MaxTokens          int     // defaults to 12000
+	Force              bool    // ignore MappedSig unchanged check
+	ReadOnlyEntries    bool    // when true, never mutate st.Entries[*].LedgerRef; return updates in MapResult.LinkedRefs only
 	Policy             *Policy // nil uses DefaultPolicy() (shadow auto-promote + B-S6 gated)
 	Logf               func(format string, args ...any)
 	ApplicabilityMerge string // off (default) | shadow | on

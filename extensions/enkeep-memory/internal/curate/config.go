@@ -78,8 +78,8 @@ type Config struct {
 	// overrides this setting when non-empty; unknown values normalize to off.
 	ApplicabilityMerge string `json:"applicability_merge,omitempty"`
 	BackfillDays       int    `json:"backfill_days"` // the first-run replay's reach in days (4.1); 0: none
-	RerunRange   string `json:"rerun_range"`   // "YYYY-MM-DD..YYYY-MM-DD": days to digest again with the current daily prompt, once each
-	StaleDays    int    `json:"stale_days"`    // 30
+	RerunRange         string `json:"rerun_range"`   // "YYYY-MM-DD..YYYY-MM-DD": days to digest again with the current daily prompt, once each
+	StaleDays          int    `json:"stale_days"`    // 30
 	// SelfcardAtlas is the WP-2 Wave-2 consumption-layer switch
 	// (persona-extension.json "selfcard_atlas"), a plain boolean defaulting
 	// to false. When false (the locked default) the memory.entries surface, the

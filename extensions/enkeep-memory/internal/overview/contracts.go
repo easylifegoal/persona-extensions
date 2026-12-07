@@ -518,21 +518,21 @@ func (r *Runner) applyContractProposalsForMode(st *store.State, s *State, local 
 		}
 		id := patternID(facet, prop.Situation, prop.Choice, text)
 		p := &Pattern{
-			ID:        id,
-			Facet:     facet,
-			Kind:      KindContract,
-			Lifecycle: Candidate,
-			Text:      text,
-			Situation: strings.TrimSpace(prop.Situation),
-			Choice:    strings.TrimSpace(prop.Choice),
-			Polarity:  normalizePolarity(prop.Polarity),
-			Exception: mergeExceptions("", prop.Exception, members),
-			RuleType:  primaryRuleType(members),
+			ID:          id,
+			Facet:       facet,
+			Kind:        KindContract,
+			Lifecycle:   Candidate,
+			Text:        text,
+			Situation:   strings.TrimSpace(prop.Situation),
+			Choice:      strings.TrimSpace(prop.Choice),
+			Polarity:    normalizePolarity(prop.Polarity),
+			Exception:   mergeExceptions("", prop.Exception, members),
+			RuleType:    primaryRuleType(members),
 			EvidenceIDs: memberIDs,
 			CoveredIDs:  coveredIDs,
-			Reason:    strings.TrimSpace(prop.Reason),
-			Created:   now,
-			UpdatedAt: now,
+			Reason:      strings.TrimSpace(prop.Reason),
+			Created:     now,
+			UpdatedAt:   now,
 		}
 		sort.Strings(p.CoveredIDs)
 		if !patternIsGuardrailExempt(st, p) && patternIsOpsRunbook(p) {

@@ -27,14 +27,14 @@ var synthSchema json.RawMessage
 
 // RefreshOptions configures Refresh.
 type RefreshOptions struct {
-	Model            model.Model
-	Tier             model.Tier // defaults to model.Medium (Sonnet class)
-	Lang             string
-	DataThrough      string
-	LedgerItems      []entry.ResidentLedgerItem
-	RejectedLineages []entry.LineageTombstone
-	Now              func() time.Time
-	Logf             func(format string, args ...any)
+	Model              model.Model
+	Tier               model.Tier // defaults to model.Medium (Sonnet class)
+	Lang               string
+	DataThrough        string
+	LedgerItems        []entry.ResidentLedgerItem
+	RejectedLineages   []entry.LineageTombstone
+	Now                func() time.Time
+	Logf               func(format string, args ...any)
 	SkipModel          bool
 	Force              bool
 	ApplicabilityMerge string
