@@ -25,6 +25,7 @@ import (
 //     non-zero snapshot (quiet dormancy prevented + class scope diff) and does
 //     not accumulate across repeated runs.
 func TestColdTierSettleSubsetStreamingModes(t *testing.T) {
+	t.Setenv("ENKEEP_COLD_TIER", "on")
 	fixedNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	var activeDays []string
 	startDay := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
@@ -151,6 +152,23 @@ func TestColdTierSettleSubsetStreamingModes(t *testing.T) {
 		}
 		if hasGlobalScope(c.St.S.Entries["cls-cold-mix"].Scopes) {
 			t.Fatalf("full streaming settle widened cls-cold-mix to global: %+v", c.St.S.Entries["cls-cold-mix"].Scopes)
+		}
+	}
+
+	// 1b. Fresh unloaded cold store: full streaming settle FIRST (members strictly cold -> exercises coldLeaves.explicitGlobal).
+	{
+		c := setupColdCurator(ApplicabilityMergeOn)
+		c.St.Lock()
+		c.settleSubsetStreaming("2026-12-06", &store.Run{ID: "full-cold-first", Counts: map[string]int{}}, nil)
+		c.St.Unlock()
+		if c.St.S.Entries["act-cold-ephem"].Status != entry.Stable {
+			t.Fatalf("cold-first full settle flipped ephemeral to %q", c.St.S.Entries["act-cold-ephem"].Status)
+		}
+		if hasGlobalScope(c.St.S.Entries["cls-cold-mix"].Scopes) {
+			t.Fatalf("cold-first full settle widened cls-cold-mix to global: %+v", c.St.S.Entries["cls-cold-mix"].Scopes)
+		}
+		if !hasGlobalScope(c.St.S.Entries["cls-cold-eg"].Scopes) || !hasConcreteScope(c.St.S.Entries["cls-cold-eg"].Scopes) {
+			t.Fatalf("cold-first full settle lost explicit-global union on cls-cold-eg: %+v", c.St.S.Entries["cls-cold-eg"].Scopes)
 		}
 	}
 
@@ -310,7 +328,9 @@ func TestAppliesFlagsInvariantAndShadowGating(t *testing.T) {
 		}
 	}
 
-	// 5. ImportSeeds: stamps FlagAppliesBornSeedGlobal under shadow/on (never off), clears on scope change.
+	// 5. ImportSeeds: stamps FlagAppliesBornSeedGlobal under shadow/on (never off) ONLY for
+	//    current-system (persona) seeds; legacy/external-platform confirmed global seeds MUST NOT
+	//    get born-seed-global and evaluate standalone as TriUnstated with provenance citation.
 	seedStub := stubModelFunc(func(_ context.Context, _ model.Request) (model.Response, error) {
 		return model.Response{Text: `{"items":[{"i":0,"category":""},{"i":1,"category":""}]}`, Model: "stub"}, nil
 	})
@@ -327,7 +347,7 @@ func TestAppliesFlagsInvariantAndShadowGating(t *testing.T) {
 		c.Cfg.ApplicabilityMerge = tc.mode
 		c.Now = func() time.Time { return fixedNow }
 		rep, err := c.ImportSeeds(context.Background(), SeedFormat{
-			Source: "notes",
+			Source: settle.SystemPersona,
 			Items: []SeedItem{
 				{ID: "sg-1", Kind: "rule", Text: "Always attach verification evidence", Scope: "global", Confirmed: "2026-11-01", TrustLevel: entry.SeedTrustUserConfirmed},
 				{ID: "sp-1", Kind: "rule", Text: "Use alpha staging checks", Scope: "project:ProjectAlpha", Confirmed: "2026-11-01", TrustLevel: entry.SeedTrustUserConfirmed},
@@ -346,10 +366,49 @@ func TestAppliesFlagsInvariantAndShadowGating(t *testing.T) {
 			}
 		}
 		if got := slices.Contains(eGlob.Flags, FlagAppliesBornSeedGlobal); got != tc.wantFlag {
-			t.Fatalf("mode=%s global seed has born-seed-global=%v, want %v (flags=%v)", tc.mode, got, tc.wantFlag, eGlob.Flags)
+			t.Fatalf("mode=%s current-system global seed has born-seed-global=%v, want %v (flags=%v)", tc.mode, got, tc.wantFlag, eGlob.Flags)
 		}
 		if slices.Contains(eProj.Flags, FlagAppliesBornSeedGlobal) {
 			t.Fatalf("mode=%s project seed must never get born-seed-global: %v", tc.mode, eProj.Flags)
+		}
+	}
+
+	// Legacy/external-platform confirmed global seed: NO born-seed-global flag, standalone Place == TriUnstated with citation.
+	{
+		c, _ := newCurator(t, seedStub, "shadow")
+		c.Cfg.Language = "en"
+		c.Cfg.ApplicabilityMerge = ApplicabilityMergeOn
+		c.Now = func() time.Time { return fixedNow }
+		rep, err := c.ImportSeeds(context.Background(), SeedFormat{
+			Source: "legacy_platform",
+			Items: []SeedItem{
+				{ID: "ext-1", Kind: "rule", Text: "Keep external archive guidance explicit", Scope: "global", Confirmed: "2026-11-01", TrustLevel: entry.SeedTrustUserConfirmed},
+				{ID: "ext-2", Kind: "rule", Text: "Keep external project guidance explicit", Scope: "project:ProjectAlpha", Confirmed: "2026-11-01", TrustLevel: entry.SeedTrustUserConfirmed},
+			},
+		}, true, 0)
+		if err != nil {
+			t.Fatalf("ImportSeeds legacy_platform: %v", err)
+		}
+		eExt := c.St.S.Entries[rep.Items[0].Entry]
+		if slices.Contains(eExt.Flags, FlagAppliesBornSeedGlobal) {
+			t.Fatalf("legacy-platform seed must NOT receive born-seed-global: %v", eExt.Flags)
+		}
+		if EntryHasExplicitGlobal(eExt) {
+			t.Fatal("legacy-platform confirmed global seed must have EntryHasExplicitGlobal=false")
+		}
+		if !EntryLegacyDefaultGlobal(eExt) {
+			t.Fatal("legacy-platform confirmed global seed must have EntryLegacyDefaultGlobal=true")
+		}
+		app := settle.ComputeApplicability(settle.ApplicabilityFromEntry(eExt, EntryLegacyDefaultGlobal(eExt), nil, nil))
+		if app.Place.Value != settle.TriUnstated {
+			t.Fatalf("legacy-platform confirmed global seed standalone Place = %q, want unstated", app.Place.Value)
+		}
+		m := settle.Match(app, settle.SessionFacts{
+			Place: settle.Place{System: settle.SystemPersona, Project: "ProjectAlpha"},
+			Now:   "2026-12-06",
+		})
+		if !m.Shown || !m.Cite {
+			t.Fatalf("legacy-platform global seed in Persona must be shown WITH provenance citation, got %+v", m)
 		}
 	}
 }
@@ -557,21 +616,23 @@ func TestDecideApplicabilityMergeFiveSceneProperty(t *testing.T) {
 	)
 
 	scenes := []struct {
-		name  string
-		place settle.Place
+		name   string
+		place  settle.Place
+		isMain bool
 	}{
-		{"main_dialogue", settle.Place{System: settle.SystemPersona}},
-		{"W1", settle.Place{System: settle.SystemPersona, Space: "work", Project: "W1"}},
-		{"W2", settle.Place{System: settle.SystemPersona, Space: "work", Project: "W2"}},
-		{"sibling_workspace", settle.Place{System: settle.SystemPersona, Space: "work", Project: "W3"}},
-		{"other_system", settle.Place{System: "feishu", Space: "work", Project: "W1"}},
+		{"main_dialogue", settle.Place{System: settle.SystemPersona}, true},
+		{"W1", settle.Place{System: settle.SystemPersona, Space: "work", Project: "W1"}, false},
+		{"W2", settle.Place{System: settle.SystemPersona, Space: "work", Project: "W2"}, false},
+		{"Alpha", settle.Place{System: settle.SystemPersona, Space: "work", Project: "Alpha"}, false},
+		{"sibling_workspace", settle.Place{System: settle.SystemPersona, Space: "work", Project: "W3"}, false},
+		{"other_system", settle.Place{System: "feishu", Space: "work", Project: "W1"}, false},
 	}
 	// widenRank orders visibility strength: hidden(0) < shown+citation(1) < shown-no-citation(2).
 	matchRank := func(m settle.MatchResult) int {
 		if !m.Shown {
 			return 0
 		}
-		if m.ShowCitation {
+		if m.Cite {
 			return 1
 		}
 		return 2
@@ -608,10 +669,10 @@ func TestDecideApplicabilityMergeFiveSceneProperty(t *testing.T) {
 			appB := settle.ComputeApplicability(settle.ApplicabilityFromEntry(p.b, EntryLegacyDefaultGlobal(p.b), nil, known))
 			appM := settle.ComputeApplicability(settle.ApplicabilityFromEntry(dec.Candidate, EntryLegacyDefaultGlobal(dec.Candidate), nil, known))
 			for _, sc := range scenes {
-				ctx := settle.MatchContext{Place: sc.place, Now: "2026-12-06"}
-				rA := matchRank(settle.Match(appA, ctx))
-				rB := matchRank(settle.Match(appB, ctx))
-				rM := matchRank(settle.Match(appM, ctx))
+				facts := settle.SessionFacts{Place: sc.place, MainConversation: sc.isMain, Now: "2026-12-06"}
+				rA := matchRank(settle.Match(appA, facts))
+				rB := matchRank(settle.Match(appB, facts))
+				rM := matchRank(settle.Match(appM, facts))
 				want := max(rA, rB)
 				if rM != want {
 					t.Fatalf("pair=%s known=%v scene=%s: merged rank=%d, want wider(%d,%d)=%d",

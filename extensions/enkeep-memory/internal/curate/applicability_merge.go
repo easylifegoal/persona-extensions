@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -289,9 +290,16 @@ func periodicEvidenceDigest(allCites []PeriodicCitation, ids []string) string {
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
+type periodicDedupState struct {
+	size    int64
+	modNano int64
+	exists  bool
+	keys    map[string]bool
+}
+
 var (
 	periodicDedupMu    sync.Mutex
-	periodicDedupCache = map[string]map[string]bool{}
+	periodicDedupCache = map[string]*periodicDedupState{}
 )
 
 func periodicDedupKey(targetID, action, digest string) string {
@@ -308,56 +316,67 @@ func invalidatePeriodicDedupCache(dir string) {
 	periodicDedupMu.Unlock()
 }
 
-func loadPeriodicDedupKeysLocked(path string) map[string]bool {
-	if m, ok := periodicDedupCache[path]; ok {
-		return m
+func loadPeriodicDedupKeysLocked(path string) *periodicDedupState {
+	fi, statErr := os.Stat(path)
+	exists := statErr == nil
+	var size, modNano int64
+	if exists {
+		size = fi.Size()
+		modNano = fi.ModTime().UnixNano()
+	}
+	if st, ok := periodicDedupCache[path]; ok && st.exists == exists && st.size == size && st.modNano == modNano {
+		return st
 	}
 	m := map[string]bool{}
-	f, err := os.Open(path)
-	if err == nil {
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line == "" {
-				continue
-			}
-			var hdr struct {
-				TargetID       string             `json:"target_id"`
-				Action         string             `json:"action"`
-				Summary        string             `json:"summary"`
-				EvidenceDigest string             `json:"evidence_digest"`
-				MemberIDs      []string           `json:"member_ids"`
-				RelatedIDs     []string           `json:"related_ids"`
-				Provenance     []PeriodicCitation `json:"provenance"`
-			}
-			if json.Unmarshal([]byte(line), &hdr) != nil {
-				continue
-			}
-			act := hdr.Action
-			if act == "" {
-				act = hdr.Summary
-			}
-			dig := hdr.EvidenceDigest
-			if dig == "" {
-				ids := hdr.RelatedIDs
-				if len(ids) == 0 {
-					ids = hdr.MemberIDs
+	if exists {
+		f, err := os.Open(path)
+		if err == nil {
+			sc := bufio.NewScanner(f)
+			sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
+			for sc.Scan() {
+				line := strings.TrimSpace(sc.Text())
+				if line == "" {
+					continue
 				}
-				dig = periodicEvidenceDigest(hdr.Provenance, ids)
+				var hdr struct {
+					TargetID       string             `json:"target_id"`
+					Action         string             `json:"action"`
+					Summary        string             `json:"summary"`
+					EvidenceDigest string             `json:"evidence_digest"`
+					MemberIDs      []string           `json:"member_ids"`
+					RelatedIDs     []string           `json:"related_ids"`
+					Provenance     []PeriodicCitation `json:"provenance"`
+				}
+				if json.Unmarshal([]byte(line), &hdr) != nil {
+					continue
+				}
+				act := hdr.Action
+				if act == "" {
+					act = hdr.Summary
+				}
+				dig := hdr.EvidenceDigest
+				if dig == "" {
+					ids := hdr.RelatedIDs
+					if len(ids) == 0 {
+						ids = hdr.MemberIDs
+					}
+					dig = periodicEvidenceDigest(hdr.Provenance, ids)
+				}
+				m[periodicDedupKey(hdr.TargetID, act, dig)] = true
 			}
-			m[periodicDedupKey(hdr.TargetID, act, dig)] = true
+			_ = f.Close()
 		}
-		_ = f.Close()
 	}
-	periodicDedupCache[path] = m
-	return m
+	st := &periodicDedupState{size: size, modNano: modNano, exists: exists, keys: m}
+	periodicDedupCache[path] = st
+	return st
 }
 
 // appendDedupPeriodicJSONL appends rec to filepath.Join(dir, name) only if
 // (targetID, action, digest) has not already been written to that file. Uses an
-// in-memory per-file index loaded lazily once per path (never rescanning on
-// every write). Returns (written, err). No-op when dir is empty.
+// in-memory per-file index validated by (size, mtime) so repeated writes never
+// rescan the file while external rewrites (e.g. ForgetSources) invalidate cleanly.
+// Returns (written, err). No-op when dir is empty.
 func appendDedupPeriodicJSONL(dir, name, targetID, action, digest string, rec any) (bool, error) {
 	if strings.TrimSpace(dir) == "" {
 		return false, nil
@@ -366,14 +385,19 @@ func appendDedupPeriodicJSONL(dir, name, targetID, action, digest string, rec an
 	key := periodicDedupKey(targetID, action, digest)
 	periodicDedupMu.Lock()
 	defer periodicDedupMu.Unlock()
-	seen := loadPeriodicDedupKeysLocked(path)
-	if seen[key] {
+	st := loadPeriodicDedupKeysLocked(path)
+	if st.keys[key] {
 		return false, nil
 	}
 	if err := appendSidecarJSONL(dir, name, rec); err != nil {
 		return false, err
 	}
-	seen[key] = true
+	st.keys[key] = true
+	if fi, err := os.Stat(path); err == nil {
+		st.exists = true
+		st.size = fi.Size()
+		st.modNano = fi.ModTime().UnixNano()
+	}
 	return true, nil
 }
 
@@ -806,6 +830,17 @@ func stripForgottenStatedGlobalFlags(e *entry.Entry, from func(ref string) bool)
 	return removed
 }
 
+// seedIsCurrentSystem reports whether a seed entry originates from the current
+// Persona system itself. Seeds imported from external or legacy platforms
+// ("enkeep", "archive", "notes", etc.) reflect only that platform's scope and
+// never receive applies:born-seed-global:v1.
+func seedIsCurrentSystem(e *entry.Entry) bool {
+	if e == nil || e.Seed == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(e.Seed.Source), settle.SystemPersona)
+}
+
 // birthChannelAppliesFlags returns the versioned channel-born flag(s) that can
 // be deterministically read from a channel-born entry's own origin fields.
 // Invariant: an explicit-global ground requires the entry's own Scopes to
@@ -813,7 +848,9 @@ func stripForgottenStatedGlobalFlags(e *entry.Entry, from func(ref string) bool)
 //   - SelfReport ("about me") and FromOnboarding are account-level channels:
 //     having ScopeGlobal qualifies even when ScopeDefaulted is true; empty
 //     scopes do not qualify.
-//   - Seed requires TrustLevel=="user_confirmed", ScopeGlobal, and !ScopeDefaulted.
+//   - Seed requires TrustLevel=="user_confirmed", ScopeGlobal, !ScopeDefaulted,
+//     AND Seed.Source originating in the current system (settle.SystemPersona);
+//     external/legacy-platform seeds remain unstated with platform provenance.
 func birthChannelAppliesFlags(e *entry.Entry) []string {
 	if e == nil || !hasGlobalScope(e.Scopes) || hasConcreteScope(e.Scopes) || EntryAllHistoryEvidence(e) {
 		return nil
@@ -824,7 +861,9 @@ func birthChannelAppliesFlags(e *entry.Entry) []string {
 	case entry.FromOnboarding:
 		return []string{FlagAppliesBornOnboarding}
 	case entry.Seed:
-		if !e.ScopeDefaulted && strings.EqualFold(strings.TrimSpace(e.TrustLevel), entry.SeedTrustUserConfirmed) {
+		if !e.ScopeDefaulted &&
+			strings.EqualFold(strings.TrimSpace(e.TrustLevel), entry.SeedTrustUserConfirmed) &&
+			seedIsCurrentSystem(e) {
 			return []string{FlagAppliesBornSeedGlobal}
 		}
 	}
@@ -833,8 +872,9 @@ func birthChannelAppliesFlags(e *entry.Entry) []string {
 
 // birthAppliesFlags computes the versioned "applies:*" birth provenance flags
 // for a freshly observed or imported entry (called only under shadow/on, never off).
-// World facts/relations, Pinned, coexisting concrete+global, ScopeDefaulted,
-// pre-daily/21 behavior globals, and history-channel entries produce no explicit-global flag.
+// World facts/relations, coexisting concrete+global, ScopeDefaulted,
+// pre-daily/21 behavior globals, external/legacy seeds, and history-channel
+// entries produce no explicit-global flag; Pinned alone is never a ground.
 func birthAppliesFlags(e *entry.Entry) []string {
 	if e == nil {
 		return nil

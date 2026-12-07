@@ -112,12 +112,22 @@ func TestExplicitGlobalBirthFlagsAndM2Counterexamples(t *testing.T) {
 			},
 		},
 		{
-			"pinned_daily21_unflagged",
+			"pinned_legacy20",
 			&entry.Entry{
-				Facet: entry.Interaction, Grain: entry.Action, Origin: entry.Behavior, OriginVersion: "daily/21@rules/5",
+				Facet: entry.Interaction, Grain: entry.Action, Origin: entry.Behavior, OriginVersion: "daily/20@rules/5",
 				Pinned:   true,
 				Scopes:   []entry.Scope{{Kind: entry.ScopeGlobal}},
-				Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/p", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user"}},
+				Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/p", Day: "2026-10-01", Who: entry.WhoSelf, Role: "user"}},
+			},
+		},
+		{
+			"pinned_defaulted_daily21",
+			&entry.Entry{
+				Facet: entry.Interaction, Grain: entry.Action, Origin: entry.Behavior, OriginVersion: "daily/21@rules/5",
+				Pinned:         true,
+				Scopes:         []entry.Scope{{Kind: entry.ScopeGlobal}},
+				ScopeDefaulted: true,
+				Evidence:       []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/p2", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user"}},
 			},
 		},
 		{
@@ -143,6 +153,15 @@ func TestExplicitGlobalBirthFlagsAndM2Counterexamples(t *testing.T) {
 		if EntryHasExplicitGlobal(tc.e) {
 			t.Errorf("%s: EntryHasExplicitGlobal = true, want false", tc.name)
 		}
+	}
+	pinnedUnflagged := &entry.Entry{
+		Facet: entry.Interaction, Grain: entry.Action, Origin: entry.Behavior, OriginVersion: "daily/21@rules/5",
+		Pinned:   true,
+		Scopes:   []entry.Scope{{Kind: entry.ScopeGlobal}},
+		Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/p3", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user"}},
+	}
+	if EntryHasExplicitGlobal(pinnedUnflagged) {
+		t.Fatal("unflagged pinned daily/21 behavior entry must return EntryHasExplicitGlobal=false")
 	}
 
 	// 2. M2 merge counterexamples: neither direction forges explicit global or unlimited.
@@ -610,7 +629,7 @@ func TestDecideApplicabilityMergeTableAndReasons(t *testing.T) {
 		seedEff := &entry.Entry{
 			ID: "tm-seed", Facet: entry.Interaction, Grain: entry.Action,
 			Text: "Always include rollback steps", Origin: entry.Seed, TrustLevel: entry.SeedTrustUserConfirmed,
-			Seed:   &entry.SeedInfo{Source: "archive", ID: "S-1", Kind: "rule", Confirmed: "2026-10-01", Effective: "2027-06-01"},
+			Seed:   &entry.SeedInfo{Source: settle.SystemPersona, ID: "S-1", Kind: "rule", Confirmed: "2026-10-01", Effective: "2027-06-01"},
 			Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}},
 			Flags:  []string{FlagAppliesBornSeedGlobal},
 		}

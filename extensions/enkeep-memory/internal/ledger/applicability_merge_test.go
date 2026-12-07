@@ -80,7 +80,7 @@ func TestApplicabilityMergeLedgerCompactsPreserveConditions(t *testing.T) {
 			Kind:           KindRule,
 			Scope:          "global",
 			Status:         StatusActive,
-			Text:           "In chat channels when the user asks for an update, always write a thorough direct reply with complete conclusions and clear evidence instead of only pointing to local files.",
+			Text:           "In chat channels when the user asks for an update, always write a thorough direct reply with complete conclusions and clear evidence rather than pointing to local files.",
 			Exception:      "Attachments larger than 2 MB may be sent as a file link alongside the summary.",
 			Origin:         OriginUserAuthored,
 			FirstSeen:      "2026-11-12",
@@ -219,6 +219,16 @@ func TestLedgerCompactGuardChineseAndPoles(t *testing.T) {
 			name:      "zh_mid_clause_condition_dropped",
 			full:      "提交代码，仅在主干分支触发，必须附带回滚步骤",
 			candidate: "提交代码必须附带回滚步骤",
+		},
+		{
+			name:      "zh_single_clause_no_keyword_cue_dropped",
+			full:      "写给老板的周报用要点列表",
+			candidate: "用要点列表",
+		},
+		{
+			name:      "zh_two_clause_unlabeled_topic_dropped",
+			full:      "写给老板的周报，先给结论再给细节",
+			candidate: "先给结论再给细节",
 		},
 		{
 			name:      "en_trailing_when_clause_dropped",

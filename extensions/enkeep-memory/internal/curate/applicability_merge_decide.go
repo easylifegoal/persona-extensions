@@ -978,9 +978,12 @@ func evidenceDedupKey(ev entry.Evidence) string {
 		ev.Who, ev.Role, ev.Quote, string(ev.SessionClass), string(ev.Authority))
 }
 
-func evidenceAuthorityRank(a entry.AuthorityTier) int {
+func evidenceAuthorityRank(a entry.SpeakerAuthority) int {
 	if a.IsDirectUser() {
-		return 3
+		return 3 + a.Weight()
+	}
+	if w := a.Weight(); w > 0 {
+		return w
 	}
 	if strings.TrimSpace(string(a)) != "" {
 		return 1

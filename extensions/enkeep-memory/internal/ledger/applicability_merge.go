@@ -170,9 +170,16 @@ type PeriodicSuggestionRecord struct {
 	EvidenceDigest  string             `json:"evidence_digest,omitempty"`
 }
 
+type ledgerPeriodicDedupState struct {
+	size    int64
+	modNano int64
+	exists  bool
+	keys    map[string]bool
+}
+
 var (
 	ledgerPeriodicDedupMu    sync.Mutex
-	ledgerPeriodicDedupCache = map[string]map[string]bool{}
+	ledgerPeriodicDedupCache = map[string]*ledgerPeriodicDedupState{}
 )
 
 func ledgerPeriodicRecordID(prefix string, parts ...string) string {
@@ -238,50 +245,60 @@ func appendLedgerSidecarJSONL(dir, name string, rec any) error {
 	return cerr
 }
 
-func loadLedgerDedupLocked(path string) map[string]bool {
-	if m, ok := ledgerPeriodicDedupCache[path]; ok {
-		return m
+func loadLedgerDedupLocked(path string) *ledgerPeriodicDedupState {
+	fi, statErr := os.Stat(path)
+	exists := statErr == nil
+	var size, modNano int64
+	if exists {
+		size = fi.Size()
+		modNano = fi.ModTime().UnixNano()
+	}
+	if st, ok := ledgerPeriodicDedupCache[path]; ok && st.exists == exists && st.size == size && st.modNano == modNano {
+		return st
 	}
 	m := map[string]bool{}
-	f, err := os.Open(path)
-	if err == nil {
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line == "" {
-				continue
-			}
-			var hdr struct {
-				TargetID       string             `json:"target_id"`
-				Action         string             `json:"action"`
-				Summary        string             `json:"summary"`
-				EvidenceDigest string             `json:"evidence_digest"`
-				MemberIDs      []string           `json:"member_ids"`
-				RelatedIDs     []string           `json:"related_ids"`
-				Provenance     []PeriodicCitation `json:"provenance"`
-			}
-			if json.Unmarshal([]byte(line), &hdr) != nil {
-				continue
-			}
-			act := hdr.Action
-			if act == "" {
-				act = hdr.Summary
-			}
-			dig := hdr.EvidenceDigest
-			if dig == "" {
-				ids := hdr.RelatedIDs
-				if len(ids) == 0 {
-					ids = hdr.MemberIDs
+	if exists {
+		f, err := os.Open(path)
+		if err == nil {
+			sc := bufio.NewScanner(f)
+			sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
+			for sc.Scan() {
+				line := strings.TrimSpace(sc.Text())
+				if line == "" {
+					continue
 				}
-				dig = ledgerPeriodicDigest(hdr.Provenance, ids)
+				var hdr struct {
+					TargetID       string             `json:"target_id"`
+					Action         string             `json:"action"`
+					Summary        string             `json:"summary"`
+					EvidenceDigest string             `json:"evidence_digest"`
+					MemberIDs      []string           `json:"member_ids"`
+					RelatedIDs     []string           `json:"related_ids"`
+					Provenance     []PeriodicCitation `json:"provenance"`
+				}
+				if json.Unmarshal([]byte(line), &hdr) != nil {
+					continue
+				}
+				act := hdr.Action
+				if act == "" {
+					act = hdr.Summary
+				}
+				dig := hdr.EvidenceDigest
+				if dig == "" {
+					ids := hdr.RelatedIDs
+					if len(ids) == 0 {
+						ids = hdr.MemberIDs
+					}
+					dig = ledgerPeriodicDigest(hdr.Provenance, ids)
+				}
+				m[hdr.TargetID+"\x00"+act+"\x00"+dig] = true
 			}
-			m[hdr.TargetID+"\x00"+act+"\x00"+dig] = true
+			_ = f.Close()
 		}
-		_ = f.Close()
 	}
-	ledgerPeriodicDedupCache[path] = m
-	return m
+	st := &ledgerPeriodicDedupState{size: size, modNano: modNano, exists: exists, keys: m}
+	ledgerPeriodicDedupCache[path] = st
+	return st
 }
 
 func appendLedgerDedupPeriodicJSONL(dir, name, targetID, action, digest string, rec any) (bool, error) {
@@ -292,14 +309,19 @@ func appendLedgerDedupPeriodicJSONL(dir, name, targetID, action, digest string, 
 	key := targetID + "\x00" + action + "\x00" + digest
 	ledgerPeriodicDedupMu.Lock()
 	defer ledgerPeriodicDedupMu.Unlock()
-	seen := loadLedgerDedupLocked(path)
-	if seen[key] {
+	st := loadLedgerDedupLocked(path)
+	if st.keys[key] {
 		return false, nil
 	}
 	if err := appendLedgerSidecarJSONL(dir, name, rec); err != nil {
 		return false, err
 	}
-	seen[key] = true
+	st.keys[key] = true
+	if fi, err := os.Stat(path); err == nil {
+		st.exists = true
+		st.size = fi.Size()
+		st.modNano = fi.ModTime().UnixNano()
+	}
 	return true, nil
 }
 
@@ -651,22 +673,35 @@ func compactPreservesConditionsVerbatim(fullText, exception, compact string) boo
 			return false
 		}
 	}
-	// 3. Split fullText into clauses. Every clause with condition/exception cues
-	//    or identifiers MUST appear verbatim in compact; at most ONE non-condition
-	//    clause may be compressed/paraphrased.
+	// 3. Split fullText into clauses.
+	//    - A single-clause rule cannot reliably separate condition from action,
+	//      so any non-verbatim compact falls back to fullRuleWithException.
+	//    - In multi-clause rules, every clause with condition/exception cues or
+	//      identifiers MUST appear verbatim; at most ONE non-condition clause may
+	//      be shortened, and it must not be dropped (must retain meaningful
+	//      content in the non-verbatim remainder of compact).
 	fullNorm := normClauseForMatch(fullText)
 	origClauses := splitOrigClauses(fullText)
 	normClauses := splitNormClauses(fullNorm)
 	if len(normClauses) == 0 {
 		return true
 	}
+	if len(normClauses) == 1 {
+		return strings.Contains(compNorm, normClauses[0])
+	}
+	remainder := compNorm
+	if exNorm := trimClauseBoundaryPunct(normClauseForMatch(exception)); exNorm != "" {
+		remainder = strings.Replace(remainder, exNorm, " ", 1)
+	}
 	nonVerbatimNonCond := 0
+	var compressedClause string
 	for i, nc := range normClauses {
 		oc := nc
 		if i < len(origClauses) {
 			oc = origClauses[i]
 		}
 		if strings.Contains(compNorm, nc) {
+			remainder = strings.Replace(remainder, nc, " ", 1)
 			continue
 		}
 		if clauseRequiresVerbatim(oc, nc) {
@@ -676,8 +711,59 @@ func compactPreservesConditionsVerbatim(fullText, exception, compact string) boo
 		if nonVerbatimNonCond > 1 {
 			return false
 		}
+		compressedClause = nc
+	}
+	if nonVerbatimNonCond == 1 && !compressedClauseRetained(compressedClause, remainder) {
+		return false
 	}
 	return true
+}
+
+// compressedClauseRetained ensures the single allowed shortened non-condition
+// clause was genuinely shortened rather than silently omitted (e.g. dropping an
+// unlabeled leading topic/condition clause).
+func compressedClauseRetained(clause, remainder string) bool {
+	rem := trimClauseBoundaryPunct(collapseWhitespace(remainder))
+	if rem == "" {
+		return false
+	}
+	if hasHan(clause) {
+		remRunes := map[rune]bool{}
+		for _, r := range rem {
+			if unicode.Is(unicode.Han, r) || unicode.IsLetter(r) || unicode.IsDigit(r) {
+				remRunes[r] = true
+			}
+		}
+		total, shared := 0, 0
+		for _, r := range clause {
+			if unicode.Is(unicode.Han, r) || unicode.IsLetter(r) || unicode.IsDigit(r) {
+				total++
+				if remRunes[r] {
+					shared++
+				}
+			}
+		}
+		return total > 0 && shared >= 2 && shared*4 >= total
+	}
+	remWords := map[string]bool{}
+	for _, w := range strings.Fields(rem) {
+		w = trimClauseBoundaryPunct(w)
+		if len(w) >= 3 {
+			remWords[w] = true
+		}
+	}
+	shared := 0
+	seen := map[string]bool{}
+	for _, w := range strings.Fields(clause) {
+		w = trimClauseBoundaryPunct(w)
+		if len(w) >= 3 && !seen[w] {
+			seen[w] = true
+			if remWords[w] {
+				shared++
+			}
+		}
+	}
+	return shared >= 2
 }
 
 func splitOrigClauses(text string) []string {
