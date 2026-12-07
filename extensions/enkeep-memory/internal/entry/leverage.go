@@ -171,6 +171,93 @@ func (e *Entry) MergeLeverageKeepExisting(n *Leverage) {
 	}
 }
 
+// IsBindingReach reports whether r is one of the two reach values that bind a
+// concrete place constraint in internal/settle (ReachProject or ReachOneOff).
+func IsBindingReach(r string) bool {
+	r = strings.ToLower(strings.TrimSpace(r))
+	return r == ReachProject || r == ReachOneOff
+}
+
+// nonBindingReachOrder defines the fixed order-independent preference among
+// non-binding reach readings (task_kind -> cross_project -> every_turn).
+var nonBindingReachOrder = []string{ReachTaskKind, ReachCrossProject, ReachEveryTurn}
+
+// MergeReachScoped implements the symmetric applicability-preserving reach
+// rule: binding values (project, one_off) must match across both parties; all
+// non-binding values ("", task_kind, cross_project, every_turn) are mutually
+// compatible and merge to the earliest non-empty value in
+// [task_kind, cross_project, every_turn].
+func MergeReachScoped(a, b string) (string, bool) {
+	a = strings.ToLower(strings.TrimSpace(a))
+	b = strings.ToLower(strings.TrimSpace(b))
+	if !slices.Contains(Reaches, a) {
+		a = ""
+	}
+	if !slices.Contains(Reaches, b) {
+		b = ""
+	}
+	if IsBindingReach(a) || IsBindingReach(b) {
+		if a == b {
+			return a, true
+		}
+		return "", false
+	}
+	for _, pref := range nonBindingReachOrder {
+		if a == pref || b == pref {
+			return pref, true
+		}
+	}
+	return "", true
+}
+
+// MergeHorizonScoped merges two rough horizon readings symmetrically by
+// picking the shorter non-empty value (days -> weeks -> months -> lasting).
+func MergeHorizonScoped(a, b string) string {
+	a = strings.ToLower(strings.TrimSpace(a))
+	b = strings.ToLower(strings.TrimSpace(b))
+	if !slices.Contains(Horizons, a) {
+		a = ""
+	}
+	if !slices.Contains(Horizons, b) {
+		b = ""
+	}
+	for _, pref := range Horizons {
+		if a == pref || b == pref {
+			return pref
+		}
+	}
+	return ""
+}
+
+// MergeLeverageScoped folds a compatible sighting's leverage reading into e
+// using order-independent non-widening rules (MergeReachScoped +
+// MergeHorizonScoped). Principle, dimension, and hint follow MergeLeverage.
+func (e *Entry) MergeLeverageScoped(n *Leverage) {
+	n = n.Normalize()
+	if n == nil {
+		return
+	}
+	if e.Leverage == nil {
+		c := *n
+		e.Leverage = &c
+		return
+	}
+	l := e.Leverage
+	if r, ok := MergeReachScoped(l.Reach, n.Reach); ok {
+		l.Reach = r
+	}
+	l.Horizon = MergeHorizonScoped(l.Horizon, n.Horizon)
+	if n.Principle != "" && (l.Principle == "" || (l.PrincipleInferred && !n.PrincipleInferred)) {
+		l.Principle, l.PrincipleInferred = n.Principle, n.PrincipleInferred
+	}
+	if l.Dimension == "" {
+		l.Dimension = n.Dimension
+	}
+	if l.Hint == "" {
+		l.Hint = n.Hint
+	}
+}
+
 func clipRunes(s string, n int) string {
 	r := []rune(s)
 	if len(r) <= n {

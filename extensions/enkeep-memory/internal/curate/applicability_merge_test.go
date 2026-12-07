@@ -125,6 +125,7 @@ func TestApplicabilityMergeScopeAndSettleE1(t *testing.T) {
 			Text: "Verify state everywhere before reporting", Status: entry.Stable, Origin: entry.Behavior,
 			OriginVersion: "daily/21@ruleset",
 			Scopes:        []entry.Scope{{Kind: entry.ScopeGlobal}}, ScopeDefaulted: false,
+			Flags: []string{FlagAppliesStatedGlobalPref + "chats/" + id + "@2026-12-02"},
 			First: "2026-12-02", Last: "2026-12-02", Count: 1,
 			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/" + id, Day: "2026-12-02", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman, Authority: entry.AuthDirectSelfStatement, Quote: "Everywhere, verify state before reporting"}},
 		}

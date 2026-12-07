@@ -42,6 +42,18 @@ const (
 	// SourceTierPeriodic marks evidence and suggestions derived by periodic
 	// passes (strictly lower authority than direct user statements).
 	SourceTierPeriodic = "periodic"
+
+	// Versioned applicability provenance flags persisted on Entry.Flags.
+	// Written at entry birth under applicability_merge=shadow and on (never off),
+	// and inherited monotonically across merges.
+	FlagAppliesPrefix           = "applies:"
+	FlagAppliesStatedGlobalPref = "applies:stated-global:v1:"
+	FlagAppliesBornAboutMe      = "applies:born-about-me:v1"
+	FlagAppliesBornOnboarding   = "applies:born-onboarding:v1"
+	FlagAppliesBornSeedGlobal   = "applies:born-seed-global:v1"
+	FlagAppliesMergedUnstated   = "applies:merged-unstated:v1"
+
+	maxStatedGlobalFlagRefs = 3
 )
 
 // NormalizeApplicabilityMerge canonicalizes raw into off | shadow | on,
@@ -296,64 +308,283 @@ func entryOrMembersAllHistory(st *store.State, e *entry.Entry, depth int) bool {
 	return anyMember
 }
 
+// evidenceIsDirectUser reports whether one evidence row is a live (non-history,
+// non-reported) direct human user statement. In agent/coding sessions
+// (SrcAgent / S3), bare Who==WhoSelf is not trusted without an explicit
+// direct-user authority or SessionDirectHuman classification.
+func evidenceIsDirectUser(ev entry.Evidence) bool {
+	if ev.Era == entry.EraHistory || ev.Reported {
+		return false
+	}
+	if ev.Authority.IsDirectUser() {
+		return true
+	}
+	if ev.SessionClass.IsUntrusted() {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(ev.Source), entry.SrcAgent) {
+		return ev.SessionClass == entry.SessionDirectHuman && ev.Who == entry.WhoSelf
+	}
+	return ev.Who == entry.WhoSelf
+}
+
 // entryHasDirectUserEvidence reports whether e carries at least one live
-// (non-history, non-reported) direct human user evidence row. In agent/coding
-// sessions (SrcAgent / S3), bare Who==WhoSelf is not trusted without an
-// explicit direct-user authority or SessionDirectHuman classification.
+// (non-history, non-reported) direct human user evidence row.
 func entryHasDirectUserEvidence(e *entry.Entry) bool {
 	if e == nil {
 		return false
 	}
 	for _, ev := range e.Evidence {
-		if ev.Era == entry.EraHistory || ev.Reported {
-			continue
-		}
-		if ev.Authority.IsDirectUser() {
-			return true
-		}
-		if ev.SessionClass.IsUntrusted() {
-			continue
-		}
-		if strings.EqualFold(strings.TrimSpace(ev.Source), entry.SrcAgent) {
-			if ev.SessionClass == entry.SessionDirectHuman && ev.Who == entry.WhoSelf {
-				return true
-			}
-			continue
-		}
-		if ev.Who == entry.WhoSelf {
+		if evidenceIsDirectUser(ev) {
 			return true
 		}
 	}
 	return false
 }
 
-// EntryHasExplicitGlobal reports whether e carries a direct user-stated global
-// scope (as opposed to default-filled global, pre-daily/21 behavior global, or
-// history-era global).
-//
-// Explicit global holds only when e has ScopeGlobal, is not history-only, is
-// not marked ScopeDefaulted, AND satisfies one of:
-//   - Origin == SelfReport, Origin == FromOnboarding, or Pinned;
-//   - extracted at daily/21+ with at least one direct human user evidence row;
-//   - ScopeGlobal coexists with concrete scopes (which can only result from an
-//     explicit-global union under applicability_merge=on, never legacy collapse).
+// originVersionDailyAtLeast parses originVersion (e.g. "daily/21@rules/5") by
+// stripping any "@<ruleset>" suffix before checking whether the daily prompt
+// version is at least n. History-channel suffixes are checked separately.
 func originVersionDailyAtLeast(originVersion string, n int) bool {
 	prompt, _, _ := strings.Cut(strings.TrimSpace(originVersion), "@")
 	return schema.DailyAtLeast(prompt, n)
 }
 
+func originVersionIsHistoryChannel(originVersion string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(originVersion)), "history")
+}
+
+func statedGlobalEvidenceKey(ev entry.Evidence) string {
+	ref := strings.TrimSpace(ev.Ref)
+	day := strings.TrimSpace(ev.Day)
+	switch {
+	case ref != "" && day != "":
+		return ref + "@" + day
+	case ref != "":
+		return ref
+	case day != "":
+		return "@" + day
+	default:
+		return "direct"
+	}
+}
+
+func splitStatedGlobalFlag(flag string) (ref, day string, ok bool) {
+	val, found := strings.CutPrefix(flag, FlagAppliesStatedGlobalPref)
+	if !found || val == "" {
+		return "", "", false
+	}
+	if idx := strings.LastIndex(val, "@"); idx >= 0 {
+		return val[:idx], val[idx+1:], true
+	}
+	return val, "", true
+}
+
+// normalizeAppliesFlags deduplicates and canonically orders all "applies:*"
+// flags while keeping non-applicability flags in their original order.
+// Stated-global flags are sorted by (day, ref) and capped at maxStatedGlobalFlagRefs (3).
+func normalizeAppliesFlags(flags []string) []string {
+	if len(flags) == 0 {
+		return flags
+	}
+	var other []string
+	var stated []string
+	var fixed []string
+	seenOther := map[string]bool{}
+	seenStated := map[string]bool{}
+	seenFixed := map[string]bool{}
+	for _, f := range flags {
+		if !strings.HasPrefix(f, FlagAppliesPrefix) {
+			if !seenOther[f] {
+				seenOther[f] = true
+				other = append(other, f)
+			}
+			continue
+		}
+		if strings.HasPrefix(f, FlagAppliesStatedGlobalPref) {
+			if !seenStated[f] {
+				seenStated[f] = true
+				stated = append(stated, f)
+			}
+			continue
+		}
+		if !seenFixed[f] {
+			seenFixed[f] = true
+			fixed = append(fixed, f)
+		}
+	}
+	sort.Slice(stated, func(i, j int) bool {
+		ri, di, _ := splitStatedGlobalFlag(stated[i])
+		rj, dj, _ := splitStatedGlobalFlag(stated[j])
+		if di != dj {
+			return di < dj
+		}
+		return ri < rj
+	})
+	if len(stated) > maxStatedGlobalFlagRefs {
+		stated = stated[:maxStatedGlobalFlagRefs]
+	}
+	sort.Strings(fixed)
+	out := make([]string, 0, len(other)+len(fixed)+len(stated))
+	out = append(out, other...)
+	out = append(out, fixed...)
+	out = append(out, stated...)
+	return out
+}
+
+func extractAppliesFlags(flags []string) []string {
+	norm := normalizeAppliesFlags(flags)
+	var out []string
+	for _, f := range norm {
+		if strings.HasPrefix(f, FlagAppliesPrefix) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// birthChannelAppliesFlags returns the versioned channel-born flag(s) that can
+// be deterministically read from a legacy unflagged entry's own origin fields:
+// SelfReport ("about me"), FromOnboarding, or user-confirmed explicit-global Seed,
+// each requiring no concrete scope and not ScopeDefaulted / history-only.
+func birthChannelAppliesFlags(e *entry.Entry) []string {
+	if e == nil || hasConcreteScope(e.Scopes) || e.ScopeDefaulted || EntryAllHistoryEvidence(e) {
+		return nil
+	}
+	switch e.Origin {
+	case entry.SelfReport:
+		return []string{FlagAppliesBornAboutMe}
+	case entry.FromOnboarding:
+		return []string{FlagAppliesBornOnboarding}
+	case entry.Seed:
+		if strings.EqualFold(strings.TrimSpace(e.TrustLevel), entry.SeedTrustUserConfirmed) && hasGlobalScope(e.Scopes) {
+			return []string{FlagAppliesBornSeedGlobal}
+		}
+	}
+	return nil
+}
+
+// birthAppliesFlags computes the versioned "applies:*" birth provenance flags
+// for a freshly observed or imported entry (called only under shadow/on, never off).
+// World facts/relations, Pinned, coexisting concrete+global, ScopeDefaulted,
+// pre-daily/21 behavior globals, and history-channel entries produce no explicit-global flag.
+func birthAppliesFlags(e *entry.Entry) []string {
+	if e == nil {
+		return nil
+	}
+	var out []string
+	out = append(out, birthChannelAppliesFlags(e)...)
+	if e.Origin == entry.Behavior &&
+		e.Facet != entry.World &&
+		hasGlobalScope(e.Scopes) &&
+		!hasConcreteScope(e.Scopes) &&
+		!e.ScopeDefaulted &&
+		originVersionDailyAtLeast(e.OriginVersion, 21) &&
+		!originVersionIsHistoryChannel(e.OriginVersion) &&
+		!EntryAllHistoryEvidence(e) {
+		for _, ev := range e.Evidence {
+			if evidenceIsDirectUser(ev) {
+				out = append(out, FlagAppliesStatedGlobalPref+statedGlobalEvidenceKey(ev))
+			}
+		}
+	}
+	return extractAppliesFlags(out)
+}
+
+// partyAppliesFlags collects all explicit and legacy channel-born "applies:*"
+// flags carried by e (without ever backfilling unflagged stated-global).
+func partyAppliesFlags(e *entry.Entry) []string {
+	if e == nil {
+		return nil
+	}
+	combined := append(extractAppliesFlags(e.Flags), birthChannelAppliesFlags(e)...)
+	return extractAppliesFlags(combined)
+}
+
+// applyInheritedAppliesFlags merges applies:* flags from extra into dst.Flags
+// monotonically (normalizing and capping stated-global refs at 3) and returns
+// the newly added and removed applies:* flags for EventPatch recording.
+func applyInheritedAppliesFlags(dst *entry.Entry, extra ...string) (added, removed []string) {
+	if dst == nil || len(extra) == 0 {
+		return nil, nil
+	}
+	before := extractAppliesFlags(dst.Flags)
+	merged := normalizeAppliesFlags(append(slices.Clone(dst.Flags), extra...))
+	after := extractAppliesFlags(merged)
+	if slices.Equal(before, after) {
+		return nil, nil
+	}
+	dst.Flags = merged
+	for _, f := range after {
+		if !slices.Contains(before, f) {
+			added = append(added, f)
+		}
+	}
+	for _, f := range before {
+		if !slices.Contains(after, f) {
+			removed = append(removed, f)
+		}
+	}
+	return added, removed
+}
+
+func hasExplicitGlobalFlag(flags []string) bool {
+	for _, f := range flags {
+		if f == FlagAppliesBornAboutMe ||
+			f == FlagAppliesBornOnboarding ||
+			f == FlagAppliesBornSeedGlobal ||
+			strings.HasPrefix(f, FlagAppliesStatedGlobalPref) {
+			return true
+		}
+	}
+	return false
+}
+
+// EntryHasExplicitGlobal reports whether e carries a valid birth-time
+// "applies everywhere" ground:
+//   - a versioned birth/inherited flag (applies:stated-global:v1:<ref>,
+//     applies:born-about-me:v1, applies:born-onboarding:v1, or
+//     applies:born-seed-global:v1); or
+//   - for legacy unflagged entries only, one of the three channel-born origins
+//     (SelfReport, FromOnboarding, or user-confirmed explicit-global Seed)
+//     with empty or global-only scopes.
+//
+// Unflagged behavior entries, Pinned, World facts/relations, coexisting
+// concrete+global scopes, defaulted globals, pre-daily/21 globals, and history
+// entries are all treated as unknown (false).
 func EntryHasExplicitGlobal(e *entry.Entry) bool {
-	if e == nil || !hasGlobalScope(e.Scopes) || e.ScopeDefaulted || EntryAllHistoryEvidence(e) {
+	if e == nil {
 		return false
 	}
-	if e.Origin == entry.SelfReport || e.Origin == entry.FromOnboarding || e.Pinned {
+	if hasExplicitGlobalFlag(e.Flags) {
 		return true
 	}
-	if originVersionDailyAtLeast(e.OriginVersion, 21) && entryHasDirectUserEvidence(e) {
+	return len(birthChannelAppliesFlags(e)) > 0
+}
+
+// EntryHasExplicitGlobalInState extends EntryHasExplicitGlobal to class and
+// abstract entries by also inspecting live non-deleted member entries up to
+// action depth when st is non-nil.
+func EntryHasExplicitGlobalInState(st *store.State, e *entry.Entry) bool {
+	return entryHasExplicitGlobalDepth(st, e, 0)
+}
+
+func entryHasExplicitGlobalDepth(st *store.State, e *entry.Entry, depth int) bool {
+	if e == nil {
+		return false
+	}
+	if EntryHasExplicitGlobal(e) {
 		return true
 	}
-	if hasConcreteScope(e.Scopes) {
-		return true
+	if st == nil || depth >= 2 || len(e.Members) == 0 {
+		return false
+	}
+	for _, mid := range e.Members {
+		if m := st.Entries[mid]; m != nil && !m.Deleted {
+			if entryHasExplicitGlobalDepth(st, m, depth+1) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -364,15 +595,23 @@ func hasConcreteScope(scopes []entry.Scope) bool {
 	})
 }
 
-// EntryLegacyDefaultGlobal reports the LegacyDefaultGlobal input for E1
-// settle.ComputeApplicability: true whenever e has ScopeGlobal without an
-// explicit direct-user global claim (ScopeDefaulted, pre-daily/21 behavior
-// global, or history-only global).
+// EntryLegacyDefaultGlobal reports the LegacyDefaultGlobal input for
+// internal/settle applicability computation: true iff e carries ScopeGlobal
+// without any valid explicit-global ground.
 func EntryLegacyDefaultGlobal(e *entry.Entry) bool {
 	if e == nil || !hasGlobalScope(e.Scopes) {
 		return false
 	}
 	return !EntryHasExplicitGlobal(e)
+}
+
+// EntryLegacyDefaultGlobalInState is the member-aware variant of
+// EntryLegacyDefaultGlobal for class and abstract entries.
+func EntryLegacyDefaultGlobalInState(st *store.State, e *entry.Entry) bool {
+	if e == nil || !hasGlobalScope(e.Scopes) {
+		return false
+	}
+	return !EntryHasExplicitGlobalInState(st, e)
 }
 
 // updateCurateShadowDiff merges a curate shadow diff update into

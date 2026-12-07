@@ -274,6 +274,12 @@ func (c *Curator) observePrimaryLocked(e *entry.Entry, run string, checkLiveDelt
 	if checkLiveDelta && c.isTombstonedByLiveDelta(e, id) {
 		return ""
 	}
+	mode := c.applicabilityMergeMode()
+	if mode == ApplicabilityMergeShadow || mode == ApplicabilityMergeOn {
+		if bf := birthAppliesFlags(e); len(bf) > 0 {
+			applyInheritedAppliesFlags(e, bf...)
+		}
+	}
 	now := c.stamp()
 	day := ""
 	if len(e.Evidence) > 0 {
@@ -370,14 +376,16 @@ func mergeSightingDeltaWithMode(c *Curator, old, e *entry.Entry, day string, wit
 	prevObsWeeks := slices.Clone(old.ObservedUserWeeks)
 	oldParty := scopePartyOf(old)
 	newParty := scopePartyOf(e)
+	var inheritedApplies []string
+	if mode == ApplicabilityMergeShadow || mode == ApplicabilityMergeOn {
+		inheritedApplies = append(inheritedApplies, partyAppliesFlags(old)...)
+		inheritedApplies = append(inheritedApplies, partyAppliesFlags(e)...)
+	}
 
 	mergeSightingWithMode(c, old, e, day, mode)
 	if withScopes {
 		if mode == ApplicabilityMergeOn {
 			old.Scopes, old.ScopeDefaulted = accumulateScopesScoped(oldParty, newParty)
-			if newParty.ExplicitGlobal && !originVersionDailyAtLeast(old.OriginVersion, 21) && originVersionDailyAtLeast(e.OriginVersion, 21) {
-				old.OriginVersion = e.OriginVersion
-			}
 		} else {
 			old.Scopes, old.ScopeDefaulted = accumulateScopesWithDefaulted(oldParty, newParty)
 			if mode == ApplicabilityMergeShadow && c != nil {
@@ -386,8 +394,18 @@ func mergeSightingDeltaWithMode(c *Curator, old, e *entry.Entry, day string, wit
 			}
 		}
 	}
+	var flagsAdded, flagsRemoved []string
+	if (mode == ApplicabilityMergeShadow || mode == ApplicabilityMergeOn) && len(inheritedApplies) > 0 {
+		flagsAdded, flagsRemoved = applyInheritedAppliesFlags(old, inheritedApplies...)
+	}
 
 	p := &entry.EventPatch{Recount: true}
+	if len(flagsAdded) > 0 {
+		p.FlagsAdd = append(p.FlagsAdd, flagsAdded...)
+	}
+	if len(flagsRemoved) > 0 {
+		p.FlagsDel = append(p.FlagsDel, flagsRemoved...)
+	}
 	for _, sc := range old.ObservedSceneTypes {
 		if !slices.Contains(prevObsScenes, sc) {
 			p.ObsScenesAdd = append(p.ObsScenesAdd, sc)
@@ -1576,12 +1594,26 @@ func (c *Curator) Merge(fromID, intoID, why, run string) error {
 		intoPatch.Last = sigPatch.Last
 		intoPatch.Leverage = sigPatch.Leverage
 		intoPatch.Tagged = sigPatch.Tagged
+		intoPatch.FlagsAdd = append(intoPatch.FlagsAdd, sigPatch.FlagsAdd...)
+		intoPatch.FlagsDel = append(intoPatch.FlagsDel, sigPatch.FlagsDel...)
+	}
+	if mode == ApplicabilityMergeShadow || mode == ApplicabilityMergeOn {
+		inherited := append(partyAppliesFlags(into), partyAppliesFlags(from)...)
+		if add, del := applyInheritedAppliesFlags(into, inherited...); len(add) > 0 || len(del) > 0 {
+			for _, f := range add {
+				if !slices.Contains(intoPatch.FlagsAdd, f) {
+					intoPatch.FlagsAdd = append(intoPatch.FlagsAdd, f)
+				}
+			}
+			for _, f := range del {
+				if !slices.Contains(intoPatch.FlagsDel, f) {
+					intoPatch.FlagsDel = append(intoPatch.FlagsDel, f)
+				}
+			}
+		}
 	}
 	if mode == ApplicabilityMergeOn {
 		into.Scopes, into.ScopeDefaulted = accumulateScopesScoped(intoParty, fromParty)
-		if fromParty.ExplicitGlobal && !originVersionDailyAtLeast(into.OriginVersion, 21) && originVersionDailyAtLeast(from.OriginVersion, 21) {
-			into.OriginVersion = from.OriginVersion
-		}
 	} else {
 		into.Scopes, into.ScopeDefaulted = accumulateScopesWithDefaulted(intoParty, fromParty)
 		if mode == ApplicabilityMergeShadow {
