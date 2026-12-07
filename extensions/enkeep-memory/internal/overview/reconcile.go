@@ -139,6 +139,93 @@ func (r *Runner) Reconcile(ctx context.Context, st *store.State, s *State, run *
 		return touched, err
 	}
 
+	mode := r.applicabilityMergeMode()
+	passName := "overview_weekly"
+	if !strings.Contains(run.Period, "-W") {
+		passName = "overview_monthly"
+	}
+	if mode == ApplicabilityMergeOn {
+		day := dayOfStamp(now)
+		for _, g := range out.Merges {
+			keep := local[g.Keep]
+			if keep == nil || keep.Lifecycle == Retired {
+				continue
+			}
+			var relIDs, evIDs []string
+			evIDs = union(evIDs, keep.EvidenceIDs...)
+			for _, mid := range g.Merge {
+				x := local[mid]
+				if x == nil || x == keep || x.Lifecycle == Retired {
+					continue
+				}
+				relIDs = append(relIDs, x.ID)
+				evIDs = union(evIDs, x.EvidenceIDs...)
+			}
+			if len(relIDs) == 0 {
+				continue
+			}
+			evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
+				r.StateDir, passName, run.Period, day, st,
+				keep.ID, evIDs, "reconcile synonym merge candidate", "reconcile_merge",
+				relIDs, nil, g.Reason, false,
+			)
+			if evWrote {
+				run.Counts["periodic_reconcile_evidence"]++
+			}
+			if sugWrote {
+				run.Counts["periodic_reconcile_suggestions"]++
+			}
+		}
+		for _, g := range out.Tensions {
+			keep := local[g.Keep]
+			if keep == nil || keep.Lifecycle == Retired || len(cleanPoles(g.Poles)) < 2 {
+				continue
+			}
+			var relIDs, evIDs []string
+			evIDs = union(evIDs, keep.EvidenceIDs...)
+			for _, mid := range g.Merge {
+				x := local[mid]
+				if x == nil || x == keep || x.Lifecycle == Retired {
+					continue
+				}
+				relIDs = append(relIDs, x.ID)
+				evIDs = union(evIDs, x.EvidenceIDs...)
+			}
+			evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
+				r.StateDir, passName, run.Period, day, st,
+				keep.ID, evIDs, "reconcile tension candidate", "reconcile_tension",
+				relIDs, nil, g.Reason, false,
+			)
+			if evWrote {
+				run.Counts["periodic_reconcile_evidence"]++
+			}
+			if sugWrote {
+				run.Counts["periodic_reconcile_suggestions"]++
+			}
+		}
+		for _, rc := range out.Reclassify {
+			p := local[rc.ID]
+			if p == nil || p.Lifecycle == Retired {
+				continue
+			}
+			if rc.TargetKind != KindOpsRunbook && rc.TargetKind != KindContract {
+				continue
+			}
+			evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
+				r.StateDir, passName, run.Period, day, st,
+				p.ID, p.EvidenceIDs, "reconcile reclassification candidate", "reconcile_reclassify",
+				nil, nil, rc.Reason, false,
+			)
+			if evWrote {
+				run.Counts["periodic_reconcile_evidence"]++
+			}
+			if sugWrote {
+				run.Counts["periodic_reconcile_suggestions"]++
+			}
+		}
+		return touched, nil
+	}
+
 	mergeInto := func(keep, x *Pattern, reason string) {
 		keep.EvidenceIDs = union(keep.EvidenceIDs, x.EvidenceIDs...)
 		keep.CounterIDs = union(keep.CounterIDs, x.CounterIDs...)
@@ -208,6 +295,13 @@ func (r *Runner) Reconcile(ctx context.Context, st *store.State, s *State, run *
 		}
 		touched = union(touched, keep.ID)
 		run.Counts["reconcile_merged"] += n
+		if mode == ApplicabilityMergeShadow {
+			if passName == "overview_monthly" {
+				r.recordShadowMonthlyMutationAvoided("reconcile_merge", n)
+			} else {
+				r.recordShadowWeeklyMutationAvoided("reconcile_merge", n)
+			}
+		}
 	}
 
 	// 2. Opposing tension resolution into one structured pattern with Poles.
@@ -252,6 +346,13 @@ func (r *Runner) Reconcile(ctx context.Context, st *store.State, s *State, run *
 		}
 		touched = union(touched, keep.ID)
 		run.Counts["reconcile_tensions"]++
+		if mode == ApplicabilityMergeShadow {
+			if passName == "overview_monthly" {
+				r.recordShadowMonthlyMutationAvoided("reconcile_tension", 1)
+			} else {
+				r.recordShadowWeeklyMutationAvoided("reconcile_tension", 1)
+			}
+		}
 	}
 
 	// 3. Reclassify misplaced ops/contract items.
@@ -291,6 +392,13 @@ func (r *Runner) Reconcile(ctx context.Context, st *store.State, s *State, run *
 		}
 		touched = union(touched, p.ID)
 		run.Counts["reconcile_reclassified"]++
+		if mode == ApplicabilityMergeShadow {
+			if passName == "overview_monthly" {
+				r.recordShadowMonthlyMutationAvoided("reconcile_reclassify", 1)
+			} else {
+				r.recordShadowWeeklyMutationAvoided("reconcile_reclassify", 1)
+			}
+		}
 	}
 
 	_ = json.RawMessage(nil)

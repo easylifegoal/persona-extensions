@@ -462,7 +462,7 @@ func (c *Curator) runMergeClasses(ctx context.Context, m model.Model, today stri
 					local[sid] = live
 				}
 			}
-			touched := c.applyMerges(local, out.Kinds, run)
+			touched := c.applyMerges(local, out.Kinds, today, run)
 			for id := range touched {
 				waveTouched[id] = true
 			}
@@ -526,9 +526,11 @@ func (c *Curator) runMergeClasses(ctx context.Context, m model.Model, today stri
 // kind, the user's own class kept rather than merged away. The agreeing classes of a kind are merged into the most
 // seen (or the user's); the kept class takes the kind's situation and text unless the user wrote it; a kind of one
 // class only widens that class's situation. Conflicting classes are left apart. Returns the set of entry IDs touched.
-func (c *Curator) applyMerges(local map[string]*entry.Entry, kinds []mergeKind, run *store.Run) map[string]bool {
+func (c *Curator) applyMerges(local map[string]*entry.Entry, kinds []mergeKind, today string, run *store.Run) map[string]bool {
+	mode := c.applicabilityMergeMode()
 	used := map[string]bool{}
 	touched := map[string]bool{}
+	shadowAvoided := 0
 	for _, k := range kinds {
 		var members []*entry.Entry
 		for _, id := range k.Classes {
@@ -559,6 +561,62 @@ func (c *Curator) applyMerges(local map[string]*entry.Entry, kinds []mergeKind, 
 				keep = e
 			}
 		}
+		if mode == ApplicabilityMergeOn {
+			var memberIDs, relatedIDs []string
+			for _, e := range members {
+				memberIDs = append(memberIDs, e.ID)
+				if e.ID != keep.ID && e.Person == keep.Person && !userTouched(e) {
+					relatedIDs = append(relatedIDs, e.ID)
+				}
+			}
+			sit := strings.TrimSpace(k.Situation)
+			t := strings.TrimSpace(k.Text)
+			wouldChange := len(relatedIDs) > 0 || (!userTouched(keep) && sit != "" && sit != keep.Situation)
+			if !wouldChange {
+				continue
+			}
+			cites := collectEntryCitations(c.St.S, members...)
+			period := run.Period
+			if period == "" {
+				period = today
+			}
+			evRec := PeriodicEvidenceRecord{
+				ID:         periodicRecordID("pev", "curate_weekly", period, keep.ID, strings.Join(memberIDs, ",")),
+				TargetID:   keep.ID,
+				TargetKind: "entry",
+				SourceTier: SourceTierPeriodic,
+				Pass:       "curate_weekly",
+				Period:     period,
+				Day:        today,
+				Summary:    "weekly class merge candidate",
+				MemberIDs:  memberIDs,
+				Provenance: cites,
+			}
+			_ = appendSidecarJSONL(c.stateDir(), PeriodicEvidenceFile, evRec)
+			run.Counts["periodic_merge_evidence"]++
+			if !allEntriesHistoryOnly(c.St.S, members...) {
+				action := "merge_classes"
+				if len(relatedIDs) == 0 && t == "" {
+					action = "widen_class_situation"
+				}
+				sugRec := PeriodicSuggestionRecord{
+					ID:         periodicRecordID("psg", "curate_weekly", period, keep.ID, action, strings.Join(relatedIDs, ",")),
+					TargetID:   keep.ID,
+					TargetKind: "entry",
+					SourceTier: SourceTierPeriodic,
+					Pass:       "curate_weekly",
+					Period:     period,
+					Day:        today,
+					Action:     action,
+					RelatedIDs: relatedIDs,
+					Reason:     clip(strings.TrimSpace(k.Reason), 120),
+					Provenance: cites,
+				}
+				_ = appendSidecarJSONL(c.stateDir(), PeriodicSuggestionsFile, sugRec)
+				run.Counts["periodic_merge_suggestions"]++
+			}
+			continue
+		}
 		why := "same kind of situation: " + clip(strings.TrimSpace(k.Reason), 100)
 		merged := 0
 		for _, e := range members {
@@ -579,6 +637,9 @@ func (c *Curator) applyMerges(local map[string]*entry.Entry, kinds []mergeKind, 
 			}
 		}
 		if userTouched(keep) {
+			if merged > 0 {
+				shadowAvoided++
+			}
 			continue
 		}
 		changed := false
@@ -605,6 +666,12 @@ func (c *Curator) applyMerges(local map[string]*entry.Entry, kinds []mergeKind, 
 			run.Counts["classes_generalised"]++
 			touched[keep.ID] = true
 		}
+		if merged > 0 || changed {
+			shadowAvoided++
+		}
+	}
+	if mode == ApplicabilityMergeShadow && shadowAvoided > 0 {
+		c.recordWeeklyShadowMutationAvoided("merge_classes", shadowAvoided)
 	}
 	return touched
 }

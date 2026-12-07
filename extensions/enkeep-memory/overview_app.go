@@ -230,9 +230,16 @@ func (a *app) overviewRefresh(st *store.State) {
 	if a.readOnly || a.ov == nil || st == nil {
 		return
 	}
+	stateDir := ""
+	if a.c != nil && a.c.St != nil {
+		stateDir = a.c.St.Dir
+	}
 	changed := false
 	err := a.ov.Update(func(s *overview.State) (bool, error) {
-		changed = overview.Refresh(st, s, time.Now())
+		changed = overview.RefreshWithOptions(st, s, time.Now(), overview.RefreshOptions{
+			ApplicabilityMerge: a.applicabilityMergeMode(),
+			StateDir:           stateDir,
+		})
 		return changed, nil
 	})
 	if err != nil {
@@ -249,8 +256,13 @@ func (a *app) overviewRunner() *overview.Runner {
 	if lang == "" {
 		lang = a.c.Lang
 	}
+	stateDir := ""
+	if a.c != nil && a.c.St != nil {
+		stateDir = a.c.St.Dir
+	}
 	return &overview.Runner{M: a.c.Model, Long: claudeOr(a.c.Cfg.ModelLong, overviewLong), Short: claudeOr(a.c.Cfg.ModelShort, overviewShort),
-		Lang: lang, Now: a.c.Now, Logf: a.logf}
+		Lang: lang, Now: a.c.Now, Logf: a.logf,
+		ApplicabilityMerge: a.applicabilityMergeMode(), StateDir: stateDir}
 }
 
 // overviewExtras are the used patterns for memory.entries.
@@ -361,13 +373,14 @@ func (a *app) overviewPortrait(ctx context.Context, st *store.State) {
 		return
 	}
 	pt, err := portrait.Refresh(ctx, st, a.c.St.Dir, portrait.RefreshOptions{
-		Model:       a.c.Model,
-		Tier:        model.Medium,
-		Lang:        a.prefLang(),
-		DataThrough: latestActiveDay(st),
-		LedgerItems: a.ledgerResidentItems(st),
-		Now:         a.c.Now,
-		Logf:        a.logf,
+		Model:              a.c.Model,
+		Tier:               model.Medium,
+		Lang:               a.prefLang(),
+		DataThrough:        latestActiveDay(st),
+		LedgerItems:        a.ledgerResidentItems(st),
+		Now:                a.c.Now,
+		Logf:               a.logf,
+		ApplicabilityMerge: a.applicabilityMergeMode(),
 	})
 	if err != nil {
 		a.logf("enkeep-memory: overview: portrait refresh: %v", err)

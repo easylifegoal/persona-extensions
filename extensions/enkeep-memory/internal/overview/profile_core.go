@@ -229,11 +229,31 @@ func (r *Runner) SyncProfileCore(ctx context.Context, st *store.State, s *State,
 		if p == nil {
 			id := patternID(KindProfileCore, "", "", prop.Kind+"|"+text)
 			p = s.Patterns[id]
-			if p == nil {
-				p = &Pattern{ID: id, Facet: string(entry.Persona), Kind: KindProfileCore, Lifecycle: Core, Created: now}
-				s.Patterns[id] = p
-				run.Counts["profile_core_new"]++
+		}
+		mode := r.applicabilityMergeMode()
+		if p != nil && mode == ApplicabilityMergeOn {
+			evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
+				r.StateDir, "overview_weekly", run.Period, dayOfStamp(now), st,
+				p.ID, union(p.EvidenceIDs, members...),
+				"weekly profile_core extension candidate", "extend_profile_core",
+				members, nil, prop.Reason, false,
+			)
+			if evWrote {
+				run.Counts["periodic_profile_core_evidence"]++
 			}
+			if sugWrote {
+				run.Counts["periodic_profile_core_suggestions"]++
+			}
+			continue
+		}
+		if p != nil && mode == ApplicabilityMergeShadow {
+			r.recordShadowWeeklyMutationAvoided("extend_profile_core", 1)
+		}
+		if p == nil {
+			id := patternID(KindProfileCore, "", "", prop.Kind+"|"+text)
+			p = &Pattern{ID: id, Facet: string(entry.Persona), Kind: KindProfileCore, Lifecycle: Core, Created: now}
+			s.Patterns[id] = p
+			run.Counts["profile_core_new"]++
 		}
 		p.Kind = KindProfileCore
 		p.Facet = string(entry.Persona)

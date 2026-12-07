@@ -8,12 +8,29 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
+// RefreshOptions controls applicability_merge handling during RefreshWithOptions.
+type RefreshOptions struct {
+	ApplicabilityMerge string
+	StateDir           string
+}
+
 // Refresh is L3: on a new snapshot of the curated state, every pattern is counted again from what is still there, with
 // no model. A used pattern whose evidence the user marked wrong, deleted or had forgotten no longer passes the gate:
 // it leaves the exits at once (a candidate, the lifecycle it had kept in Withdrawn), and comes back if the evidence
 // does (restored). A pattern left with no evidence is retired. It says whether anything changed; a snapshot that
 // changes nothing for the patterns writes nothing.
 func Refresh(st *store.State, s *State, now time.Time) bool {
+	return RefreshWithOptions(st, s, now, RefreshOptions{})
+}
+
+// RefreshWithOptions runs L3 refresh under the requested applicability_merge
+// mode. Under off it is byte-identical to Refresh. Under shadow it keeps legacy
+// refresh effective while counting existing used patterns that fail gateScoped.
+// Under on it evaluates the single tightened gateScoped: existing used patterns
+// whose evidence still exists are never demoted by refresh and instead emit a
+// sidecar suggestion record; non-used patterns stay Candidate unless restored.
+func RefreshWithOptions(st *store.State, s *State, now time.Time, opts RefreshOptions) bool {
+	mode := resolveApplicabilityMerge(opts.ApplicabilityMerge)
 	changed := false
 	var dead []string
 	for _, p := range s.Patterns {
@@ -24,10 +41,53 @@ func Refresh(st *store.State, s *State, now time.Time) bool {
 		}
 	}
 	sort.Strings(dead)
+	shadowFlagged := 0
+	day := now.UTC().Format("2006-01-02")
 	for _, p := range s.Sorted(nil) {
 		if p.Lifecycle == Retired {
 			continue
 		}
+		if mode == ApplicabilityMergeOn {
+			if gone(st, p) {
+				before := *p
+				before.EvidenceIDs = slices.Clone(p.EvidenceIDs)
+				before.CounterIDs = slices.Clone(p.CounterIDs)
+				p.Lifecycle, p.Reason, p.Withdrawn = Retired, "its evidence is gone", ""
+				if !samePattern(&before, p) {
+					p.UpdatedAt = stamp(now)
+					changed = true
+				}
+				continue
+			}
+			if p.Used() {
+				sg, t, live := evaluateScopedGate(st, p, "")
+				if sg != "" {
+					action := SuggestionUniversalGateUnmet
+					if sg == GateScenes {
+						action = SuggestionSingleSceneNotUniversal
+					}
+					emitPatternPeriodicEvidenceAndSuggestion(
+						opts.StateDir, "overview_refresh", day, day, st,
+						p.ID, live, "existing used pattern failed tightened universal gate on refresh",
+						action, nil, patternScenesFromTally(t), "tightened universal gate: "+sg, true,
+					)
+				}
+				continue
+			}
+			before := *p
+			before.EvidenceIDs = slices.Clone(p.EvidenceIDs)
+			before.CounterIDs = slices.Clone(p.CounterIDs)
+			recountScoped(st, p, "")
+			if p.Withdrawn != "" && p.Gate == "" && p.Lifecycle == Candidate {
+				p.Lifecycle, p.Withdrawn, p.Reason = p.Withdrawn, "", "evidence restored"
+			}
+			if !samePattern(&before, p) {
+				p.UpdatedAt = stamp(now)
+				changed = true
+			}
+			continue
+		}
+		wasUsed := p.Used()
 		before := *p
 		before.EvidenceIDs = slices.Clone(p.EvidenceIDs)
 		before.CounterIDs = slices.Clone(p.CounterIDs)
@@ -40,10 +100,18 @@ func Refresh(st *store.State, s *State, now time.Time) bool {
 		case p.Withdrawn != "" && p.Gate == "" && p.Lifecycle == Candidate:
 			p.Lifecycle, p.Withdrawn, p.Reason = p.Withdrawn, "", "evidence restored"
 		}
+		if mode == ApplicabilityMergeShadow && wasUsed && p.Used() {
+			if sg, _, _ := evaluateScopedGate(st, p, ""); sg != "" {
+				shadowFlagged++
+			}
+		}
 		if !samePattern(&before, p) {
 			p.UpdatedAt = stamp(now)
 			changed = true
 		}
+	}
+	if mode == ApplicabilityMergeShadow && shadowFlagged > 0 {
+		recordShadowExistingUsedFlagged(opts.StateDir, now, shadowFlagged)
 	}
 	if !slices.Equal(dead, s.Dead) {
 		s.Dead = dead

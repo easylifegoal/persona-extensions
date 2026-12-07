@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -221,6 +222,152 @@ func Settle(s *store.State, e *entry.Entry, t Tally, today string) (d Decision, 
 		return Decision{entry.Stable, "consistent often enough"}, false
 	}
 	return Decision{entry.Candidate, "not yet enough"}, false
+}
+
+// SettleWithMode dispatches to legacy Settle when mode is off/shadow and to
+// settleScoped when applicability_merge is on.
+func SettleWithMode(s *store.State, e *entry.Entry, t Tally, today, mode string) (Decision, bool) {
+	if NormalizeApplicabilityMerge(mode) == ApplicabilityMergeOn {
+		return settleScoped(s, e, t, today)
+	}
+	return Settle(s, e, t, today)
+}
+
+// settleScoped settles an entry's lifecycle using only its own valid-time
+// bounds via internal/settle (never retiring or sleeping by category/clock
+// quiet days). Past explicit end -> Retired; before explicit start -> Candidate
+// (matching settle_v2); already-Stable entries without a reached end or recent
+// counter-examples remain Stable.
+func settleScoped(s *store.State, e *entry.Entry, t Tally, today string) (Decision, bool) {
+	if e.Status == entry.Retired || !e.Live() && e.Status != "" {
+		return Decision{e.Status, "not live"}, false
+	}
+	if EntryAllHistoryEvidence(e) {
+		return Decision{Status: entry.Candidate, Why: "history-era evidence stays candidate outside the I-8 settler path"}, false
+	}
+
+	if today != "" {
+		appIn := settle.ApplicabilityFromEntry(e, EntryLegacyDefaultGlobal(e), nil, nil)
+		ta := settle.ComputeApplicability(appIn).Time
+		if ta.Vt != nil {
+			tp := settle.TimePoint(today)
+			if !settle.Valid(ta.Vt, tp) {
+				if strings.TrimSpace(ta.Vt.T) != "" && !settle.Valid(&entry.ValidTime{T: ta.Vt.T, P: ta.Vt.P}, tp) {
+					return Decision{Status: entry.Retired, Why: "valid-time end reached"}, false
+				}
+				return Decision{Status: entry.Candidate, Why: "valid-time start not yet reached"}, false
+			}
+		}
+	}
+
+	clock := entry.ClockOf(e)
+	recent := recentDays(s, today, recentActiveDays)
+	inRecent := func(o occurrence) bool { return len(recent) == 0 || o.day >= recent[0] && o.day <= today }
+	var forRecent, againstRecent int
+	for _, o := range t.For {
+		if inRecent(o) {
+			forRecent++
+		}
+	}
+	for _, o := range t.Against {
+		if inRecent(o) {
+			againstRecent++
+		}
+	}
+	hardSeed := e.Origin == entry.Seed && e.Seed != nil && e.Seed.Hard
+	minCounters := 1
+	if clock == entry.ClockGuardrail {
+		minCounters = 3
+	}
+	if againstRecent >= minCounters && float64(againstRecent) >= shiftingShare*float64(forRecent+againstRecent) && !e.Pinned && !hardSeed {
+		return Decision{entry.Shifting, "recent counter-examples"}, false
+	}
+
+	// Entries without an explicit end do not retire or sleep from quiet days;
+	// already-stable entries without counter-examples stay stable.
+	if e.Status == entry.Stable {
+		return Decision{entry.Stable, "stable entry without reached valid-time end"}, false
+	}
+
+	confirmed := e.Pinned || userConfirmed(e)
+	if e.Origin == entry.Seed {
+		if strings.EqualFold(strings.TrimSpace(e.TrustLevel), entry.SeedTrustUserConfirmed) {
+			return Decision{entry.Stable, "user-confirmed seed"}, false
+		}
+		if strings.EqualFold(strings.TrimSpace(e.TrustLevel), entry.SeedTrustHypothesis) {
+			if confirmed {
+				return Decision{entry.Stable, "user-confirmed historical hypothesis"}, false
+			}
+			return Decision{entry.Candidate, "historical hypothesis awaiting user confirmation"}, false
+		}
+		days := map[string]bool{}
+		for _, o := range t.For {
+			days[o.day] = true
+		}
+		if len(days) >= seedMinDays {
+			return Decision{entry.Stable, "a seed borne out by the user's own records"}, false
+		}
+		return Decision{entry.Candidate, "a seed waiting for the user's own records"}, false
+	}
+	if e.Origin == entry.SelfReport || e.Origin == entry.FromOnboarding {
+		return Decision{entry.Stable, "the user's own words"}, false
+	}
+	if e.Pinned {
+		return Decision{entry.Stable, "pinned"}, false
+	}
+	if clock == entry.ClockGuardrail &&
+		(entry.IsGuardrailExempt(e) || strings.EqualFold(strings.TrimSpace(e.Type), entry.LedgerKindGuardrail)) &&
+		hasDirectSelfEvidence(e) {
+		return Decision{entry.Stable, "clock A guardrail directly stated by the user"}, false
+	}
+	if e.Grain == entry.Action && oneShot(e) {
+		return Decision{entry.Stable, "proved once by a tool result or a quoted fact"}, false
+	}
+	if e.Grain == entry.Action && entry.SelfFact(e) {
+		return Decision{entry.Stable, "a fact the user stated about themself"}, false
+	}
+	if e.Grain == entry.Action && entry.PersonFact(e) {
+		return Decision{entry.Stable, "a fact or a promise on the person's or the user's own line"}, false
+	}
+	if e.Grain == entry.Action && slices.Contains(e.Flags, "durable") && slices.ContainsFunc(e.Evidence, func(x entry.Evidence) bool { return x.Who == entry.WhoSelf }) {
+		return Decision{entry.Stable, "the user said it holds from now on"}, false
+	}
+	n := len(t.For) + len(t.Against)
+	if len(t.For) >= StableK(n) && againstRecent == 0 && len(t.Days) >= stableMinDays {
+		return Decision{entry.Stable, "consistent often enough"}, false
+	}
+	return Decision{entry.Candidate, "not yet enough"}, false
+}
+
+// classifyQuietDormancyPrevented identifies entries that legacy Settle would
+// put to sleep or remove from recall due to category/clock quiet days while
+// settleScoped keeps them active.
+func classifyQuietDormancyPrevented(e *entry.Entry, legacyDec, scopedDec Decision) (string, bool) {
+	if scopedDec.Status != entry.Stable {
+		return "", false
+	}
+	if legacyDec.Status == entry.Dormant {
+		switch {
+		case strings.Contains(legacyDec.Why, "clock C ephemeral quiet"):
+			return "ephemeral_30d", true
+		case strings.Contains(legacyDec.Why, "clock C ops_runbook quiet"):
+			return "ops_runbook_60d", true
+		case strings.HasPrefix(legacyDec.Why, "a seed that dates ("):
+			exp := "unknown"
+			if e != nil && e.Seed != nil && strings.TrimSpace(e.Seed.Expiring) != "" {
+				exp = strings.TrimSpace(e.Seed.Expiring)
+			}
+			return "seed_" + exp, true
+		case strings.HasPrefix(legacyDec.Why, "quiet for "):
+			return "quiet_active_days:" + string(entry.ClockOf(e)), true
+		default:
+			return "dormant_other:" + string(entry.ClockOf(e)), true
+		}
+	}
+	if legacyDec.Status == entry.Candidate && strings.Contains(legacyDec.Why, "clock C ephemeral exited active recall") {
+		return "ephemeral_recall_14d", true
+	}
+	return "", false
 }
 
 func hasExplicitExpiring(e *entry.Entry) bool {

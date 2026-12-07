@@ -522,6 +522,75 @@ func apply(p *Pattern, t tally) {
 	p.Gate = gate(p, t)
 }
 
+// gateScoped is the tightened universal gate used across weekly, monthly, and
+// refresh passes when applicability_merge is "on":
+//   - KindProfileCore and KindOpsRunbook keep their existing gates unchanged.
+//   - Single-scene contracts and principles cannot pass the universal gate
+//     (removing the p.Hard, t.hasUserOwned, confirmed-seed, guardrail-exempt,
+//     weeks>=2, and EvidenceIDs>=2 single-scene bypasses) UNLESS E1
+//     settle.ComputeApplicability determines an explicit unlimited place
+//     (TriUnlimited) on the pattern's live backing entries.
+func gateScoped(st *store.State, p *Pattern, live []string, t tally) string {
+	if p.IsProfileCore() {
+		if len(t.sources) == 0 && !t.hasUserOwned && len(p.EvidenceIDs) == 0 {
+			return GateEmpty
+		}
+		return ""
+	}
+	if p.IsOpsRunbook() {
+		if len(t.sources) == 0 && !t.hasUserOwned && len(p.EvidenceIDs) == 0 {
+			return GateEmpty
+		}
+		return ""
+	}
+	explicitUnlimited := patternHasExplicitUnlimitedPlace(st, live)
+	if p.IsContract() {
+		if len(t.sources) == 0 && !t.hasUserOwned {
+			return GateEmpty
+		}
+		if !t.crossScene() && !explicitUnlimited {
+			return GateScenes
+		}
+		if !explicitUnlimited && (len(t.sources) < 2 || len(t.uniqueQuotes) < 2) {
+			return GateSources
+		}
+		return ""
+	}
+	switch {
+	case len(t.sources) == 0:
+		return GateEmpty
+	case strings.TrimSpace(p.DefaultContrast) == "" || norm.Q(p.DefaultContrast) == norm.Q(p.Text):
+		return GateDefault
+	case p.HoldsForAnyone:
+		return GateGeneric
+	case t.unquoted > 0:
+		return GateQuotes
+	case !t.crossScene() && !explicitUnlimited:
+		return GateScenes
+	case len(t.sources) < MinSources || len(t.uniqueQuotes) < MinSources:
+		if explicitUnlimited && t.hasUserOwned && len(t.sources) >= 2 {
+			return ""
+		}
+		return GateSources
+	case len(t.weeks) < MinWeeks:
+		if explicitUnlimited && t.hasUserOwned {
+			return ""
+		}
+		return GateWeeks
+	}
+	return ""
+}
+
+// applyScoped writes a tally onto p using gateScoped (without using p.Hard to
+// bypass the universal gate).
+func applyScoped(st *store.State, p *Pattern, live []string, t tally) {
+	p.ScenesCount, p.SourcesCount, p.UniqueQuotes = t.sceneCount(), len(t.sources), len(t.uniqueQuotes)
+	p.ActiveWeeks, p.LastEvidence = t.weeks, t.last
+	p.Perspective = t.perspective()
+	p.Rooted = p.IsProfileCore() || len(t.weeks) >= 4
+	p.Gate = gateScoped(st, p, live, t)
+}
+
 // tags are the categories and the source space a pattern carries (v0.4.0 §1.6 Payload-First):
 //   - A pattern's own payload (Text/Situation/Choice/Exception) is checked via entry.PayloadCategories.
 //   - Only top-level evidence ids are inspected (never recursively walking 2 levels of e.Members), preventing a single

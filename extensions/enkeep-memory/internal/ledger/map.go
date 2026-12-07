@@ -22,6 +22,9 @@ import (
 //go:embed map.md
 var mapPrompt string
 
+//go:embed map_scoped.md
+var mapScopedPrompt string
+
 //go:embed map.schema.json
 var mapSchema []byte
 
@@ -53,8 +56,10 @@ type MapOptions struct {
 	MaxTokens       int     // defaults to 12000
 	Force           bool    // ignore MappedSig unchanged check
 	ReadOnlyEntries bool    // when true, never mutate st.Entries[*].LedgerRef; return updates in MapResult.LinkedRefs only
-	Policy          *Policy // nil uses DefaultPolicy() (shadow auto-promote + B-S6 gated)
-	Logf            func(format string, args ...any)
+	Policy             *Policy // nil uses DefaultPolicy() (shadow auto-promote + B-S6 gated)
+	Logf               func(format string, args ...any)
+	ApplicabilityMerge string // off (default) | shadow | on
+	StateDir           string // state dir for applicability-merge-shadow.json
 }
 
 // MapResult summarizes one ledger.Map pass.
@@ -235,12 +240,35 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 		res.Proposals = append(res.Proposals, ar.Proposals...)
 	}
 
+	mode := resolveApplicabilityMerge(opt.ApplicabilityMerge)
+	shadowPreserved := 0
+
 	// Deterministic offline fallback when no model is supplied (or when only incremental hydration ran).
 	if opt.Model == nil || (len(cands) == 0 && !needsCompact) {
 		for _, e := range cands {
 			accountDeterministic(e)
 		}
-		res.Compacted += ensureDeterministicCompacts(s)
+		if mode == ApplicabilityMergeOn {
+			res.Compacted += ensureDeterministicCompactsScoped(s)
+		} else {
+			if mode == ApplicabilityMergeShadow {
+				for _, r := range s.Sorted(func(r *LedgerRule) bool {
+					return r.MergedInto == "" && r.Status.StandingEligible() && !r.UserEdited && strings.TrimSpace(r.CompactText) == ""
+				}) {
+					if compactPolesText(r.Poles) == "" {
+						legacy := clipRunes(strings.TrimSpace(r.Text), compactMaxRunes)
+						scoped := fullRuleWithException(r.Text, r.Exception)
+						if legacy != scoped {
+							shadowPreserved++
+						}
+					}
+				}
+			}
+			res.Compacted += ensureDeterministicCompacts(s)
+			if mode == ApplicabilityMergeShadow && shadowPreserved > 0 {
+				updateLedgerShadowDiff(opt.StateDir, now(), shadowPreserved)
+			}
+		}
 		finalizeMapState(st, s, sig, asOf, pol, res)
 		return res, nil
 	}
@@ -289,7 +317,7 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 			})
 		}
 
-		out, contaminated, err := callMapWithPurityGuard(ctx, opt.Model, tier, lang, in, maxTok, res)
+		out, contaminated, err := callMapWithPurityGuard(ctx, opt.Model, tier, lang, in, maxTok, mode == ApplicabilityMergeOn, res)
 		res.ScriptContaminated += contaminated
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -400,6 +428,14 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 				}
 				text := cleanModelText(m.Text, e.Shown(), lang, &res.ScriptContaminated)
 				compact := cleanModelText(m.CompactText, "", lang, &res.ScriptContaminated)
+				if mode == ApplicabilityMergeOn && compact != "" {
+					compact, _ = ensureConditionPreservingCompact(text, m.Exception, compact)
+				} else if mode == ApplicabilityMergeShadow && compact != "" {
+					scopedCompact, _ := ensureConditionPreservingCompact(text, m.Exception, compact)
+					if scopedCompact != compact {
+						shadowPreserved++
+					}
+				}
 				kind, ok := ParseRuleKind(m.Kind)
 				if !ok {
 					kind = RuleKindOfEntry(e)
@@ -449,6 +485,30 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 			}
 			mergedText := cleanModelText(mg.Text, "", lang, &res.ScriptContaminated)
 			compactText := cleanModelText(mg.CompactText, "", lang, &res.ScriptContaminated)
+			if mode == ApplicabilityMergeOn && compactText != "" {
+				fullBase := mergedText
+				if fullBase == "" {
+					fullBase = keep.Text
+				}
+				exBase := strings.TrimSpace(mg.Exception)
+				if exBase == "" {
+					exBase = keep.Exception
+				}
+				compactText, _ = ensureConditionPreservingCompact(fullBase, exBase, compactText)
+			} else if mode == ApplicabilityMergeShadow && compactText != "" {
+				fullBase := mergedText
+				if fullBase == "" {
+					fullBase = keep.Text
+				}
+				exBase := strings.TrimSpace(mg.Exception)
+				if exBase == "" {
+					exBase = keep.Exception
+				}
+				scopedCompact, _ := ensureConditionPreservingCompact(fullBase, exBase, compactText)
+				if scopedCompact != compactText {
+					shadowPreserved++
+				}
+			}
 			// P1-3: never auto-rewrite Poles without user reconciliation; emit PropRuleReconcile instead.
 			if len(mg.Poles) > 0 {
 				res.Proposals = append(res.Proposals, RuleProposal{
@@ -477,7 +537,18 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 			if ct == "" {
 				continue
 			}
-			r.CompactText = clipRunes(ct, compactMaxRunes+15)
+			if mode == ApplicabilityMergeOn {
+				r.CompactText, _ = ensureConditionPreservingCompact(r.Text, r.Exception, ct)
+			} else {
+				legacy := clipRunes(ct, compactMaxRunes+15)
+				if mode == ApplicabilityMergeShadow {
+					scoped, _ := ensureConditionPreservingCompact(r.Text, r.Exception, ct)
+					if scoped != legacy {
+						shadowPreserved++
+					}
+				}
+				r.CompactText = legacy
+			}
 			res.Compacted++
 		}
 		return nil
@@ -495,7 +566,27 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 	}
 
 	// Deterministic fallback compact text for any active/hard non-UserEdited rule still missing CompactText.
-	res.Compacted += ensureDeterministicCompacts(s)
+	if mode == ApplicabilityMergeOn {
+		res.Compacted += ensureDeterministicCompactsScoped(s)
+	} else {
+		if mode == ApplicabilityMergeShadow {
+			for _, r := range s.Sorted(func(r *LedgerRule) bool {
+				return r.MergedInto == "" && r.Status.StandingEligible() && !r.UserEdited && strings.TrimSpace(r.CompactText) == ""
+			}) {
+				if compactPolesText(r.Poles) == "" {
+					legacy := clipRunes(strings.TrimSpace(r.Text), compactMaxRunes)
+					scoped := fullRuleWithException(r.Text, r.Exception)
+					if legacy != scoped {
+						shadowPreserved++
+					}
+				}
+			}
+		}
+		res.Compacted += ensureDeterministicCompacts(s)
+		if mode == ApplicabilityMergeShadow && shadowPreserved > 0 {
+			updateLedgerShadowDiff(opt.StateDir, now(), shadowPreserved)
+		}
+	}
 	finalizeMapState(st, s, sig, asOf, pol, res)
 	return res, nil
 }
@@ -768,7 +859,7 @@ func mapSignature(cands []*entry.Entry, s *State) string {
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
-func callMapWithPurityGuard(ctx context.Context, m model.Model, tier model.Tier, lang string, in mapInput, maxTok int, res *MapResult) (mapOutput, int, error) {
+func callMapWithPurityGuard(ctx context.Context, m model.Model, tier model.Tier, lang string, in mapInput, maxTok int, useScopedPrompt bool, res *MapResult) (mapOutput, int, error) {
 	body, _ := json.Marshal(in)
 	var out mapOutput
 	contaminated := 0
@@ -777,6 +868,9 @@ func callMapWithPurityGuard(ctx context.Context, m model.Model, tier model.Tier,
 			return mapOutput{}, contaminated, err
 		}
 		sys := mapPrompt
+		if useScopedPrompt {
+			sys = mapScopedPrompt
+		}
 		if attempt == 1 {
 			sys += "\n\nCRITICAL RETRY: Your previous answer contained foreign script contamination. Write strictly in " + lang + " with zero stray Cyrillic, Arabic, Thai, Hangul, or other unexpected scripts."
 		}

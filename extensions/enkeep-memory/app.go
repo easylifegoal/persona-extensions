@@ -522,6 +522,8 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	// it up; no exit cache keys on the mode because off preserves the old entry states.
 	settleV2Changed := a.c.Cfg.SettleV2 != cfg.SettleV2
 	a.c.Cfg.SettleV2 = cfg.SettleV2
+	applicabilityMergeChanged := a.c.Cfg.ApplicabilityMerge != cfg.ApplicabilityMerge
+	a.c.Cfg.ApplicabilityMerge = cfg.ApplicabilityMerge
 	// WP-2: selfcard_atlas hot-applies as a plain boolean. Toggling it swaps the
 	// memory.entries standing prefix between the legacy/core15 surface and the
 	// frozen W2 self-card + atlas surface, so the memory caches must drop.
@@ -542,6 +544,9 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	}
 	if settleV2Changed {
 		log.Printf("enkeep-memory: settle_v2 is now %s", cfg.SettleV2Mode())
+	}
+	if applicabilityMergeChanged {
+		log.Printf("enkeep-memory: applicability_merge is now %s", cfg.ApplicabilityMergeMode())
 	}
 	if selfcardAtlasChanged {
 		log.Printf("enkeep-memory: selfcard_atlas is now %t", cfg.SelfcardAtlasOn())
@@ -1624,11 +1629,13 @@ func (a *app) seedPortraitAtStart(st *store.State, dir string) {
 		return
 	}
 	pt := portrait.Build(st, portrait.BuildOptions{
-		Now:              time.Now(),
-		Lang:             a.prefLang(),
-		DataThrough:      latestActiveDay(st),
-		LedgerItems:      a.ledgerResidentItems(st),
-		RejectedLineages: a.sharedRejectedLineages(),
+		Now:                time.Now(),
+		Lang:               a.prefLang(),
+		DataThrough:        latestActiveDay(st),
+		LedgerItems:        a.ledgerResidentItems(st),
+		RejectedLineages:   a.sharedRejectedLineages(),
+		ApplicabilityMerge: a.applicabilityMergeMode(),
+		StateDir:           dir,
 	})
 	if pt.ConfirmedCount > 0 || pt.ProposedCount > 0 || pt.SensitiveCount > 0 || pt.BioOverview != "" {
 		_ = portrait.Save(dir, pt)
@@ -1667,17 +1674,30 @@ func (a *app) setPortrait(pt *portrait.Portrait) {
 	a.invalidateMemoryCaches()
 }
 
+func (a *app) applicabilityMergeMode() string {
+	if a == nil || a.c == nil {
+		return (curate.Config{}).ApplicabilityMergeMode()
+	}
+	return a.c.Cfg.ApplicabilityMergeMode()
+}
+
 // portraitSnapshot returns the cached portrait.json snapshot or builds a deterministic in-memory view without blocking.
 func (a *app) portraitSnapshot(st *store.State) *portrait.Portrait {
 	if pt := a.portraitLoadedSnapshot(); pt != nil {
 		return pt
 	}
+	stateDir := ""
+	if a.c != nil && a.c.St != nil {
+		stateDir = a.c.St.Dir
+	}
 	return portrait.Build(st, portrait.BuildOptions{
-		Now:              time.Now(),
-		Lang:             a.prefLang(),
-		DataThrough:      latestActiveDay(st),
-		LedgerItems:      a.ledgerResidentItems(st),
-		RejectedLineages: a.sharedRejectedLineages(),
+		Now:                time.Now(),
+		Lang:               a.prefLang(),
+		DataThrough:        latestActiveDay(st),
+		LedgerItems:        a.ledgerResidentItems(st),
+		RejectedLineages:   a.sharedRejectedLineages(),
+		ApplicabilityMerge: a.applicabilityMergeMode(),
+		StateDir:           stateDir,
 	})
 }
 
@@ -1692,11 +1712,12 @@ func (a *app) portraitRefreshLight(st *store.State) {
 		return
 	}
 	pt, err := portrait.Refresh(context.Background(), st, a.c.St.Dir, portrait.RefreshOptions{
-		Lang:             a.prefLang(),
-		DataThrough:      latestActiveDay(st),
-		LedgerItems:      ledItems,
-		RejectedLineages: a.sharedRejectedLineages(),
-		SkipModel:        true,
+		Lang:               a.prefLang(),
+		DataThrough:        latestActiveDay(st),
+		LedgerItems:        ledItems,
+		RejectedLineages:   a.sharedRejectedLineages(),
+		SkipModel:          true,
+		ApplicabilityMerge: a.applicabilityMergeMode(),
 	})
 	if err != nil {
 		log.Printf("enkeep-memory: portrait light refresh: %v", err)
@@ -1735,15 +1756,17 @@ func (a *app) runLedgerMap(ctx context.Context, asOfDay string, skipModel bool, 
 	}
 	pol := a.ledgerPolicy()
 	res, err := ledger.Map(ctx, snap, ls, ledger.MapOptions{
-		Model:           m,
-		Tier:            model.Medium,
-		Lang:            a.prefLang(),
-		Now:             a.c.Now,
-		AsOfDay:         asOfDay,
-		Force:           force,
-		ReadOnlyEntries: true,
-		Policy:          &pol,
-		Logf:            a.logf,
+		Model:              m,
+		Tier:               model.Medium,
+		Lang:               a.prefLang(),
+		Now:                a.c.Now,
+		AsOfDay:            asOfDay,
+		Force:              force,
+		ReadOnlyEntries:    true,
+		Policy:             &pol,
+		Logf:               a.logf,
+		ApplicabilityMerge: a.applicabilityMergeMode(),
+		StateDir:           a.c.St.Dir,
 	})
 	if err != nil {
 		return res, err
@@ -1826,14 +1849,15 @@ func (a *app) runPostWeeklyPortraitRefresh(ctx context.Context, asOfDay string) 
 		a.c.St.Unlock()
 	}
 	pt, err := portrait.Refresh(ctx, st, a.c.St.Dir, portrait.RefreshOptions{
-		Model:            a.c.Model,
-		Tier:             model.Medium,
-		Lang:             a.prefLang(),
-		DataThrough:      asOfDay,
-		LedgerItems:      a.ledgerResidentItems(st),
-		RejectedLineages: a.sharedRejectedLineages(),
-		Now:              a.c.Now,
-		Logf:             a.logf,
+		Model:              a.c.Model,
+		Tier:               model.Medium,
+		Lang:               a.prefLang(),
+		DataThrough:        asOfDay,
+		LedgerItems:        a.ledgerResidentItems(st),
+		RejectedLineages:   a.sharedRejectedLineages(),
+		Now:                a.c.Now,
+		Logf:               a.logf,
+		ApplicabilityMerge: a.applicabilityMergeMode(),
 	})
 	if err != nil {
 		log.Printf("enkeep-memory: weekly portrait refresh: %v", err)

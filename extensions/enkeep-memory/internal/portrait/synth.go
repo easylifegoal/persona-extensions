@@ -35,8 +35,9 @@ type RefreshOptions struct {
 	RejectedLineages []entry.LineageTombstone
 	Now              func() time.Time
 	Logf             func(format string, args ...any)
-	SkipModel        bool
-	Force            bool
+	SkipModel          bool
+	Force              bool
+	ApplicabilityMerge string
 }
 
 type synthInClaim struct {
@@ -84,22 +85,25 @@ func Refresh(ctx context.Context, st *store.State, dir string, o RefreshOptions)
 	}
 
 	base := Build(st, BuildOptions{
-		Now:              now,
-		Lang:             o.Lang,
-		DataThrough:      o.DataThrough,
-		LedgerItems:      o.LedgerItems,
-		Existing:         existing,
-		RejectedLineages: o.RejectedLineages,
+		Now:                now,
+		Lang:               o.Lang,
+		DataThrough:        o.DataThrough,
+		LedgerItems:        o.LedgerItems,
+		Existing:           existing,
+		RejectedLineages:   o.RejectedLineages,
+		ApplicabilityMerge: o.ApplicabilityMerge,
+		StateDir:           dir,
 	})
 
 	needsHydrate := needsQuoteHydration(existing, base)
-	if !o.Force && !needsHydrate && existing != nil && existing.BasisHash == base.BasisHash {
+	originModeMatches := existing != nil && existing.PreserveGuardrailOrigin == base.PreserveGuardrailOrigin
+	if !o.Force && !needsHydrate && originModeMatches && existing.BasisHash == base.BasisHash {
 		if existing.Mode == ModeModel || o.SkipModel || o.Model == nil {
 			return existing, nil
 		}
 	}
 	// A model portrait already merged with this very deterministic basis: nothing new to keep.
-	if !needsHydrate && existing != nil && existing.Mode == ModeModel && existing.DeterministicBasisHash == base.BasisHash &&
+	if !needsHydrate && originModeMatches && existing.Mode == ModeModel && existing.DeterministicBasisHash == base.BasisHash &&
 		(o.SkipModel || o.Model == nil) {
 		return existing, nil
 	}

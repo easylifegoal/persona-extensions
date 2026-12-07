@@ -138,6 +138,39 @@ func (e *Entry) MergeLeverage(n *Leverage) {
 	}
 }
 
+// MergeLeverageKeepExisting folds a new sighting's reading into e without
+// widening reach or lengthening horizon (and without narrowing or shortening
+// either): Reach and Horizon are only filled when currently empty; when both
+// sides carry non-empty values, the existing value is kept. Principle,
+// dimension, and hint follow the same rules as MergeLeverage.
+func (e *Entry) MergeLeverageKeepExisting(n *Leverage) {
+	n = n.Normalize()
+	if n == nil {
+		return
+	}
+	if e.Leverage == nil {
+		c := *n
+		e.Leverage = &c
+		return
+	}
+	l := e.Leverage
+	if l.Reach == "" && n.Reach != "" {
+		l.Reach = n.Reach
+	}
+	if l.Horizon == "" && n.Horizon != "" {
+		l.Horizon = n.Horizon
+	}
+	if n.Principle != "" && (l.Principle == "" || (l.PrincipleInferred && !n.PrincipleInferred)) {
+		l.Principle, l.PrincipleInferred = n.Principle, n.PrincipleInferred
+	}
+	if l.Dimension == "" {
+		l.Dimension = n.Dimension
+	}
+	if l.Hint == "" {
+		l.Hint = n.Hint
+	}
+}
+
 func clipRunes(s string, n int) string {
 	r := []rune(s)
 	if len(r) <= n {

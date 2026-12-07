@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/verify"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
@@ -301,7 +302,7 @@ func (c *Curator) observePrimaryLocked(e *entry.Entry, run string, checkLiveDelt
 			return ""
 		}
 		old = c.mutateEntry(id)
-		patch := mergeSightingDelta(old, e, day, true)
+		patch := c.mergeSightingDeltaForMode(old, e, day, true)
 		old.Updated = now
 		c.commitPatchAt(entry.EvObserve, old, "", "again", run, now, patch)
 		return id
@@ -312,7 +313,7 @@ func (c *Curator) observePrimaryLocked(e *entry.Entry, run string, checkLiveDelt
 		}
 		// The same observation from the next part of a long unit (daily/16 parts overlap): one more sighting of it.
 		old = c.mutateEntry(old.ID)
-		patch := mergeSightingDelta(old, e, day, false)
+		patch := c.mergeSightingDeltaForMode(old, e, day, false)
 		old.Updated = now
 		c.commitPatchAt(entry.EvObserve, old, "", "again (overlapping part)", run, now, patch)
 		return old.ID
@@ -334,7 +335,7 @@ func (c *Curator) observePrimaryLocked(e *entry.Entry, run string, checkLiveDelt
 	if e.Facet == entry.World && e.Predicate != "" && e.ValidFrom == "" {
 		e.ValidFrom = e.First // a relation holds from when it was first seen until newer evidence says otherwise
 	}
-	e.Scopes, e.ScopeDefaulted = accumulateScopesWithDefaulted(ScopeParty{}, scopePartyOf(e))
+	e.Scopes, e.ScopeDefaulted = accumulateScopesForMode(c.applicabilityMergeMode(), ScopeParty{}, scopePartyOf(e))
 	entry.AccumulateObservedProvenance(e, e.Evidence)
 	recountOwn(e)
 	e.Updated = now
@@ -345,6 +346,15 @@ func (c *Curator) observePrimaryLocked(e *entry.Entry, run string, checkLiveDelt
 
 // mergeSightingDelta applies mergeSighting (and optional scope union) to old and returns the minimal v2 EventPatch.
 func mergeSightingDelta(old, e *entry.Entry, day string, withScopes bool) *entry.EventPatch {
+	return mergeSightingDeltaWithMode(nil, old, e, day, withScopes, ApplicabilityMergeOff)
+}
+
+func (c *Curator) mergeSightingDeltaForMode(old, e *entry.Entry, day string, withScopes bool) *entry.EventPatch {
+	return mergeSightingDeltaWithMode(c, old, e, day, withScopes, c.applicabilityMergeMode())
+}
+
+func mergeSightingDeltaWithMode(c *Curator, old, e *entry.Entry, day string, withScopes bool, mode string) *entry.EventPatch {
+	mode = NormalizeApplicabilityMerge(mode)
 	prevEvLen := len(old.Evidence)
 	prevFirst, prevLast := old.First, old.Last
 	prevScopes := slices.Clone(old.Scopes)
@@ -359,10 +369,23 @@ func mergeSightingDelta(old, e *entry.Entry, day string, withScopes bool) *entry
 	prevEv := slices.Clone(old.Evidence)
 	prevObsScenes := slices.Clone(old.ObservedSceneTypes)
 	prevObsWeeks := slices.Clone(old.ObservedUserWeeks)
+	oldParty := scopePartyOf(old)
+	newParty := scopePartyOf(e)
 
-	mergeSighting(old, e, day)
+	mergeSightingWithMode(c, old, e, day, mode)
 	if withScopes {
-		old.Scopes, old.ScopeDefaulted = accumulateScopesWithDefaulted(scopePartyOf(old), scopePartyOf(e))
+		if mode == ApplicabilityMergeOn {
+			old.Scopes, old.ScopeDefaulted = accumulateScopesScoped(oldParty, newParty)
+			if newParty.ExplicitGlobal && !schema.DailyAtLeast(old.OriginVersion, 21) && schema.DailyAtLeast(e.OriginVersion, 21) {
+				old.OriginVersion = e.OriginVersion
+			}
+		} else {
+			old.Scopes, old.ScopeDefaulted = accumulateScopesWithDefaulted(oldParty, newParty)
+			if mode == ApplicabilityMergeShadow && c != nil {
+				scopedScopes, _ := accumulateScopesScoped(oldParty, newParty)
+				c.recordScopeShadowDiff(old.ID, old.Scopes, scopedScopes)
+			}
+		}
 	}
 
 	p := &entry.EventPatch{Recount: true}
@@ -429,6 +452,10 @@ func mergeSightingDelta(old, e *entry.Entry, day string, withScopes bool) *entry
 
 // mergeSighting adds a new sighting's evidence and count (one per session and day).
 func mergeSighting(old, e *entry.Entry, day string) {
+	mergeSightingWithMode(nil, old, e, day, ApplicabilityMergeOff)
+}
+
+func mergeSightingWithMode(c *Curator, old, e *entry.Entry, day string, mode string) {
 	seen := map[string]bool{}
 	lines := map[string]bool{}
 	for _, ev := range old.Evidence {
@@ -461,8 +488,25 @@ func mergeSighting(old, e *entry.Entry, day string) {
 	}
 	sort.Strings(old.ObservedUserWeeks)
 	old.Evidence = trimEvidence(old.Evidence)
-	old.MergeCategories(e)              // what a sighting carries, the entry carries (0.2.0-beta.40)
-	old.MergeLeverage(e.Leverage)       // the wider reach, the longer horizon, the first principle (daily/17)
+	old.MergeCategories(e) // what a sighting carries, the entry carries (0.2.0-beta.40)
+	if mode == ApplicabilityMergeOn {
+		old.MergeLeverageKeepExisting(e.Leverage)
+	} else {
+		var scopedLev *entry.Leverage
+		if mode == ApplicabilityMergeShadow && c != nil {
+			probe := &entry.Entry{}
+			if old.Leverage != nil {
+				lv := *old.Leverage
+				probe.Leverage = &lv
+			}
+			probe.MergeLeverageKeepExisting(e.Leverage)
+			scopedLev = probe.Leverage
+		}
+		old.MergeLeverage(e.Leverage) // the wider reach, the longer horizon, the first principle (daily/17)
+		if mode == ApplicabilityMergeShadow && c != nil {
+			c.recordLeverageShadowDiff(old.ID, old.Leverage, scopedLev)
+		}
+	}
 	old.Tagged = old.Tagged || e.Tagged // the same claim read again under the tagging rules
 	if fresh {
 		old.Count++
@@ -622,6 +666,10 @@ func tally(s *store.State, e *entry.Entry) Tally {
 // are the times the kind of situation came up, whatever was chosen; active days are the days it was seen on; kinds
 // are the distinct sources; scopes are the union of the members'.
 func recount(s *store.State, e *entry.Entry) {
+	recountWithMode(s, e, ApplicabilityMergeOff)
+}
+
+func recountWithMode(s *store.State, e *entry.Entry, mode string) {
 	if e.Grain == entry.Action {
 		recountOwn(e)
 		return
@@ -660,7 +708,7 @@ func recount(s *store.State, e *entry.Entry) {
 			}
 		}
 	}
-	e.Scopes, e.ScopeDefaulted = accumulateScopesWithDefaulted(scopePartyOf(e), memberParties...)
+	e.Scopes, e.ScopeDefaulted = accumulateScopesForMode(mode, scopePartyOf(e), memberParties...)
 	entry.AccumulateObservedProvenance(e, e.Evidence)
 	sort.Strings(e.ObservedSceneTypes)
 	sort.Strings(e.ObservedUserWeeks)
@@ -1353,7 +1401,7 @@ func (c *Curator) File(actionID, classID, run string) error {
 	hadCounter := slices.Contains(k.Counters, actionID)
 	k.Counters = deleteFuncNil(k.Counters, func(x string) bool { return x == actionID })
 	reconcileMemberCategories(s, k)
-	recount(s, k)
+	recountWithMode(s, k, c.applicabilityMergeMode())
 	k.Updated = now
 
 	ap := &entry.EventPatch{Parent: entry.StrPtr(classID)}
@@ -1405,7 +1453,7 @@ func (c *Curator) Counter(actionID, classID, run string) error {
 	if !slices.Contains(k.Counters, actionID) {
 		k.Counters = append(k.Counters, actionID)
 	}
-	recount(s, k)
+	recountWithMode(s, k, c.applicabilityMergeMode())
 	k.Updated = now
 
 	ap := &entry.EventPatch{FlagsAdd: []string{flag}}
@@ -1429,7 +1477,7 @@ func (c *Curator) detach(a *entry.Entry, run string) {
 	}
 	now := c.stamp()
 	k.Members = deleteFuncNil(k.Members, func(x string) bool { return x == a.ID })
-	recount(c.St.S, k)
+	recountWithMode(c.St.S, k, c.applicabilityMergeMode())
 	k.Updated = now
 	c.commitPatchAt(entry.EvFile, k, a.ID, "unfiled", run, now, &entry.EventPatch{
 		MembersDel: []string{a.ID},
@@ -1513,8 +1561,11 @@ func (c *Curator) Merge(fromID, intoID, why, run string) error {
 			intoPatch.CountersAdd = append(intoPatch.CountersAdd, id)
 		}
 	}
+	intoParty := scopePartyOf(into)
+	fromParty := scopePartyOf(from)
+	mode := c.applicabilityMergeMode()
 	if from.Grain == entry.Action {
-		sigPatch := mergeSightingDelta(into, from, from.First, false)
+		sigPatch := c.mergeSightingDeltaForMode(into, from, from.First, false)
 		into.Count = max(into.Count, len(occurrences(into)))
 		intoPatch.EvAdd = sigPatch.EvAdd
 		intoPatch.EvSet = sigPatch.EvSet
@@ -1527,7 +1578,18 @@ func (c *Curator) Merge(fromID, intoID, why, run string) error {
 		intoPatch.Leverage = sigPatch.Leverage
 		intoPatch.Tagged = sigPatch.Tagged
 	}
-	into.Scopes, into.ScopeDefaulted = accumulateScopesWithDefaulted(scopePartyOf(into), scopePartyOf(from))
+	if mode == ApplicabilityMergeOn {
+		into.Scopes, into.ScopeDefaulted = accumulateScopesScoped(intoParty, fromParty)
+		if fromParty.ExplicitGlobal && !schema.DailyAtLeast(into.OriginVersion, 21) && schema.DailyAtLeast(from.OriginVersion, 21) {
+			into.OriginVersion = from.OriginVersion
+		}
+	} else {
+		into.Scopes, into.ScopeDefaulted = accumulateScopesWithDefaulted(intoParty, fromParty)
+		if mode == ApplicabilityMergeShadow {
+			scopedScopes, _ := accumulateScopesScoped(intoParty, fromParty)
+			c.recordScopeShadowDiff(into.ID, into.Scopes, scopedScopes)
+		}
+	}
 	if len(into.Members) > 0 {
 		reconcileMemberCategories(s, into)
 	} else {
@@ -1549,7 +1611,7 @@ func (c *Curator) Merge(fromID, intoID, why, run string) error {
 			})
 		}
 	}
-	recount(s, into)
+	recountWithMode(s, into, mode)
 	if !slices.Equal(into.Scopes, prevScopes) {
 		if len(into.Scopes) == 0 {
 			intoPatch.ScopesClear = true

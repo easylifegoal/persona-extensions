@@ -55,7 +55,9 @@ func (p *Portrait) ExportView() entry.PortraitExportView {
 			case GroupGuardrails:
 				ec.GuardrailExempt = true
 				ec.Categories = nil
-				ec.OriginSpace = ""
+				if !p.PreserveGuardrailOrigin {
+					ec.OriginSpace = ""
+				}
 			case GroupGeneral:
 				ec.GuardrailExempt = false
 				ec.Categories = nil

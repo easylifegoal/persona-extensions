@@ -2,6 +2,7 @@ package curate
 
 import (
 	"slices"
+	"sort"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
@@ -37,18 +38,24 @@ func scopeDefaultedAtBirth(promptVer, modelScope string, scopes []entry.Scope) b
 	return false
 }
 
-// ScopeParty is one contributor to an entry's scopes: its pre-merge scope list
-// and whether its global was default-filled.
+// ScopeParty is one contributor to an entry's scopes: its pre-merge scope list,
+// whether its global was default-filled, and whether its global was explicitly
+// stated by the user.
 type ScopeParty struct {
-	Scopes    []entry.Scope
-	Defaulted bool
+	Scopes         []entry.Scope
+	Defaulted      bool
+	ExplicitGlobal bool
 }
 
 func scopePartyOf(e *entry.Entry) ScopeParty {
 	if e == nil {
 		return ScopeParty{}
 	}
-	return ScopeParty{Scopes: e.Scopes, Defaulted: e.ScopeDefaulted}
+	return ScopeParty{
+		Scopes:         e.Scopes,
+		Defaulted:      e.ScopeDefaulted,
+		ExplicitGlobal: EntryHasExplicitGlobal(e),
+	}
 }
 
 func hasGlobalScope(scopes []entry.Scope) bool {
@@ -97,4 +104,69 @@ func accumulateScopesWithDefaulted(base ScopeParty, others ...ScopeParty) ([]ent
 	all = append(all, base)
 	all = append(all, others...)
 	return merged, resolveScopeDefaulted(merged, all...)
+}
+
+// accumulateScopesScoped implements evidence-based scope merging when
+// applicability_merge is "on":
+//   - every party's concrete (non-global) scopes are always preserved as a
+//     deduplicated union (never dropped by any global scope);
+//   - ScopeGlobal is retained alongside concrete scopes ONLY when at least one
+//     party has ExplicitGlobal == true (direct user-stated global);
+//   - when no party carries any concrete scope and at least one party carries
+//     ScopeGlobal, ScopeGlobal is retained so scope provenance is not lost;
+//   - ScopeDefaulted follows resolveScopeDefaulted without rewriting legacy
+//     pre-daily/21 globals into defaulted.
+func accumulateScopesScoped(base ScopeParty, others ...ScopeParty) ([]entry.Scope, bool) {
+	all := make([]ScopeParty, 0, 1+len(others))
+	all = append(all, base)
+	all = append(all, others...)
+
+	var concrete []entry.Scope
+	anyGlobal := false
+	anyExplicitGlobal := false
+	for _, p := range all {
+		if p.ExplicitGlobal && hasGlobalScope(p.Scopes) {
+			anyExplicitGlobal = true
+		}
+		for _, sc := range p.Scopes {
+			if sc.Kind == "" {
+				continue
+			}
+			if sc.Kind == entry.ScopeGlobal {
+				anyGlobal = true
+				continue
+			}
+			if !slices.ContainsFunc(concrete, func(y entry.Scope) bool {
+				return y.Kind == sc.Kind && norm.Q(y.Name) == norm.Q(sc.Name)
+			}) {
+				concrete = append(concrete, sc)
+			}
+		}
+	}
+
+	var merged []entry.Scope
+	if len(concrete) == 0 {
+		if anyGlobal {
+			merged = []entry.Scope{{Kind: entry.ScopeGlobal}}
+		}
+	} else {
+		merged = concrete
+		if anyExplicitGlobal {
+			merged = append(merged, entry.Scope{Kind: entry.ScopeGlobal})
+		}
+		sort.Slice(merged, func(i, j int) bool {
+			if merged[i].Kind != merged[j].Kind {
+				return merged[i].Kind < merged[j].Kind
+			}
+			return merged[i].Name < merged[j].Name
+		})
+	}
+	return merged, resolveScopeDefaulted(merged, all...)
+}
+
+func accumulateScopesForMode(mode string, base ScopeParty, others ...ScopeParty) ([]entry.Scope, bool) {
+	if NormalizeApplicabilityMerge(mode) == ApplicabilityMergeOn {
+		return accumulateScopesScoped(base, others...)
+	}
+	return accumulateScopesWithDefaulted(base, others...)
 }

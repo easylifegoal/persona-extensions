@@ -54,12 +54,14 @@ const (
 // Runner runs the overview's passes. Long and Short are the models its calls name (Medium tier on Long, Small on
 // Short then Long): the overview never goes through the route's primary models.
 type Runner struct {
-	M     model.Model
-	Long  string
-	Short string
-	Lang  string
-	Now   func() time.Time
-	Logf  func(format string, args ...any)
+	M                  model.Model
+	Long               string
+	Short              string
+	Lang               string
+	Now                func() time.Time
+	Logf               func(format string, args ...any)
+	ApplicabilityMerge string
+	StateDir           string
 }
 
 func (r *Runner) now() time.Time {
@@ -357,6 +359,15 @@ func (r *Runner) Weekly(ctx context.Context, st *store.State, s *State, week, cu
 	from := addDays(end, -window)
 	run := &Run{Period: week, At: stamp(r.now()), Cutoff: cutoff, Counts: map[string]int{"window_days": window}}
 	now := stamp(r.now())
+	mode := r.applicabilityMergeMode()
+	preExistingIDs := map[string]bool{}
+	preExistingUsed := map[string]bool{}
+	for id, p := range s.Patterns {
+		preExistingIDs[id] = true
+		if p != nil && p.Used() {
+			preExistingUsed[id] = true
+		}
+	}
 	var touched []string
 	// 0. A1 Core Profile & Anti-Misread Boundaries (T0 + confirmed seeds + guardrails + multi-week T1 Persona).
 	pcIDs, err := r.SyncProfileCore(ctx, st, s, run, cutoff, now)
@@ -410,6 +421,51 @@ func (r *Runner) Weekly(ctx context.Context, st *store.State, s *State, week, cu
 		return run, err
 	}
 	touched = union(touched, recIDs...)
+	if mode == ApplicabilityMergeOn {
+		day := dayOfStamp(now)
+		for _, p := range s.Sorted(nil) {
+			if !preExistingUsed[p.ID] || !p.Used() {
+				continue
+			}
+			sg, t, live := evaluateScopedGate(st, p, cutoff)
+			if sg != "" {
+				action := SuggestionUniversalGateUnmet
+				if sg == GateScenes {
+					action = SuggestionSingleSceneNotUniversal
+				}
+				evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
+					r.StateDir, "overview_weekly", run.Period, day, st,
+					p.ID, live, "existing used pattern failed tightened universal gate",
+					action, nil, patternScenesFromTally(t), "tightened universal gate: "+sg, false,
+				)
+				if evWrote {
+					run.Counts["periodic_gate_evidence"]++
+				}
+				if sugWrote {
+					run.Counts["periodic_gate_suggestions"]++
+				}
+			}
+		}
+	} else if mode == ApplicabilityMergeShadow {
+		shadowFlagged := 0
+		for _, p := range s.Sorted(nil) {
+			if preExistingUsed[p.ID] && p.Used() {
+				if sg, _, _ := evaluateScopedGate(st, p, cutoff); sg != "" {
+					shadowFlagged++
+				}
+				continue
+			}
+			if !preExistingIDs[p.ID] && p.Used() && p.KindOf() == KindPrinciple {
+				sg, t, live := evaluateScopedGate(st, p, cutoff)
+				if sg != "" {
+					r.recordShadowNewPatternBlocked(st, p, live, t)
+				}
+			}
+		}
+		if shadowFlagged > 0 {
+			recordShadowExistingUsedFlagged(r.StateDir, r.now(), shadowFlagged)
+		}
+	}
 	for _, id := range touched {
 		p := s.Patterns[id]
 		if p == nil {
@@ -427,6 +483,15 @@ func (r *Runner) Weekly(ctx context.Context, st *store.State, s *State, week, cu
 // synthesize asks for the principles behind one facet's candidates, grouped into compact cognitive clusters and
 // grounded in user quotes, and writes them into s: a proposal extending an existing principle adds its members there.
 func (r *Runner) synthesize(ctx context.Context, st *store.State, s *State, run *Run, f entry.Facet, cands []candidate, cutoff, now string) ([]string, error) {
+	mode := r.applicabilityMergeMode()
+	preExistingIDs := map[string]bool{}
+	preExistingUsed := map[string]bool{}
+	for id, p := range s.Patterns {
+		preExistingIDs[id] = true
+		if p != nil && p.Used() {
+			preExistingUsed[id] = true
+		}
+	}
 	var touched []string
 	batches := clusterCandidates(cands)
 	for _, batch := range batches {
@@ -497,6 +562,11 @@ func (r *Runner) synthesize(ctx context.Context, st *store.State, s *State, run 
 				run.Counts["proposal_dropped"]++
 				continue
 			}
+			mode := r.applicabilityMergeMode()
+			passName := "overview_weekly"
+			if !strings.Contains(run.Period, "-W") {
+				passName = "overview_monthly"
+			}
 			var p *Pattern
 			if ext, ok := local[prop.Extends]; ok && strings.HasPrefix(prop.Extends, "p") {
 				p = s.Patterns[ext]
@@ -504,10 +574,78 @@ func (r *Runner) synthesize(ctx context.Context, st *store.State, s *State, run 
 			if p == nil {
 				id := patternID(string(f), prop.Situation, prop.Choice, text)
 				p = s.Patterns[id]
-				if p == nil {
-					p = &Pattern{ID: id, Facet: string(f), Kind: KindPrinciple, Lifecycle: Candidate, Created: now}
-					s.Patterns[id] = p
-					run.Counts["new"]++
+			}
+			if p != nil && mode == ApplicabilityMergeOn {
+				evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
+					r.StateDir, passName, run.Period, dayOfStamp(now), st,
+					p.ID, union(p.EvidenceIDs, members...),
+					"periodic principle extension candidate", "extend_principle",
+					members, nil, prop.Reason, false,
+				)
+				if evWrote {
+					run.Counts["periodic_synth_evidence"]++
+				}
+				if sugWrote {
+					run.Counts["periodic_synth_suggestions"]++
+				}
+				continue
+			}
+			if p != nil && mode == ApplicabilityMergeShadow {
+				if passName == "overview_monthly" {
+					r.recordShadowMonthlyMutationAvoided("extend_principle", 1)
+				} else {
+					r.recordShadowWeeklyMutationAvoided("extend_principle", 1)
+				}
+			}
+			if p == nil {
+				id := patternID(string(f), prop.Situation, prop.Choice, text)
+				p = &Pattern{ID: id, Facet: string(f), Kind: KindPrinciple, Lifecycle: Candidate, Created: now}
+				s.Patterns[id] = p
+				run.Counts["new"]++
+				if mode == ApplicabilityMergeOn {
+					p.Text, p.Situation, p.Choice = text, strings.TrimSpace(prop.Situation), strings.TrimSpace(prop.Choice)
+					p.Rejected, p.DefaultContrast = strings.TrimSpace(prop.Rejected), strings.TrimSpace(prop.DefaultContrast)
+					p.HoldsForAnyone = prop.HoldsForAnyone
+					if d := strings.TrimSpace(prop.Dimension); slices.Contains(entry.Dimensions, d) {
+						p.Dimension = d
+					}
+					if x := strings.TrimSpace(prop.Exception); x != "" {
+						p.Exception = x
+					}
+					p.EvidenceIDs = union(p.EvidenceIDs, members...)
+					for _, mid := range members {
+						if e := st.Entries[mid]; isUserOwned(e) {
+							p.CoveredIDs = union(p.CoveredIDs, mid)
+						}
+					}
+					sort.Strings(p.CoveredIDs)
+					p.Reason = strings.TrimSpace(prop.Reason)
+					p.UpdatedAt = now
+					if !patternIsGuardrailExempt(st, p) && patternIsOpsRunbook(p) {
+						p.Kind = KindOpsRunbook
+						p.Hard = false
+						run.Counts["principle_diverted_ops"]++
+					}
+					recountScoped(st, p, cutoff)
+					p.Lifecycle = Candidate
+					action := ""
+					summary := "periodic principle candidate stayed candidate"
+					if p.KindOf() == KindPrinciple && p.Gate == "" {
+						action = SuggestionPromoteUniversal
+						summary = "periodic principle candidate passed tightened universal gate"
+					}
+					evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
+						r.StateDir, passName, run.Period, dayOfStamp(now), st,
+						p.ID, p.EvidenceIDs, summary, action, nil, nil, prop.Reason, false,
+					)
+					if evWrote {
+						run.Counts["periodic_synth_evidence"]++
+					}
+					if sugWrote {
+						run.Counts["periodic_synth_suggestions"]++
+					}
+					touched = union(touched, p.ID)
+					continue
 				}
 			}
 			if p.Lifecycle == Retired || p.Lifecycle == EraClosed {
@@ -583,6 +721,64 @@ func recount(st *store.State, p *Pattern, cutoff string) {
 	if guardrailExempt || hasConfirmedSeedEvidence(st, live) {
 		p.Gate = ""
 	}
+	p.Categories, p.OriginSpace = tags(st, p, append(live, liveIDs(st, p.CounterIDs)...))
+	if guardrailExempt {
+		p.Categories = nil
+		p.OriginSpace = ""
+	}
+	p.Subjects = subjects(st, live)
+}
+
+// evaluateScopedGate computes gateScoped read-only without mutating p.
+func evaluateScopedGate(st *store.State, p *Pattern, cutoff string) (string, tally, []string) {
+	if p == nil {
+		return GateEmpty, tally{}, nil
+	}
+	ids := followMerges(st, p.EvidenceIDs)
+	live := liveIDs(st, ids)
+	if p.IsProfileCore() || p.IsOpsRunbook() || p.IsContract() {
+		for _, id := range ids {
+			if e := st.Entries[id]; e != nil && e.Live() && (isUserOwned(e) || entry.IsGuardrailExempt(e) || isConfirmedSeed(e)) && !slices.Contains(live, id) {
+				live = append(live, id)
+			}
+		}
+	}
+	t := count(st, live, cutoff)
+	return gateScoped(st, p, live, t), t, live
+}
+
+// recountScoped tallies a pattern's evidence using gateScoped without the
+// legacy guardrailExempt / confirmed-seed gate overrides.
+func recountScoped(st *store.State, p *Pattern, cutoff string) {
+	p.EvidenceIDs = followMerges(st, p.EvidenceIDs)
+	p.CounterIDs = followMerges(st, p.CounterIDs)
+	sort.Strings(p.EvidenceIDs)
+	sort.Strings(p.CounterIDs)
+	live := liveIDs(st, p.EvidenceIDs)
+	if p.IsProfileCore() || p.IsOpsRunbook() || p.IsContract() {
+		for _, id := range p.EvidenceIDs {
+			if e := st.Entries[id]; e != nil && e.Live() && (isUserOwned(e) || entry.IsGuardrailExempt(e) || isConfirmedSeed(e)) && !slices.Contains(live, id) {
+				live = append(live, id)
+			}
+		}
+	}
+	guardrailExempt := patternIsGuardrailExempt(st, p)
+	switch {
+	case p.IsProfileCore(), p.IsOpsRunbook():
+		p.Hard = false
+	case p.IsContract():
+		if !guardrailExempt && patternIsOpsRunbook(p) {
+			p.Kind = KindOpsRunbook
+			p.Hard = false
+		} else {
+			p.Hard, p.ViolationCount = contractHard(st, live, cutoff)
+		}
+	default:
+		if evDim := inferDimension(st, live); evDim != "" {
+			p.Dimension = evDim
+		}
+	}
+	applyScoped(st, p, live, count(st, live, cutoff))
 	p.Categories, p.OriginSpace = tags(st, p, append(live, liveIDs(st, p.CounterIDs)...))
 	if guardrailExempt {
 		p.Categories = nil
@@ -818,6 +1014,12 @@ func (r *Runner) counterBatch(ctx context.Context, st *store.State, run *Run, ps
 	for _, v := range out.Verdicts {
 		verdicts[v.ID] = v
 	}
+	mode := r.applicabilityMergeMode()
+	passName := "overview_weekly"
+	if !strings.Contains(run.Period, "-W") {
+		passName = "overview_monthly"
+	}
+	shadowMutated := 0
 	for pid, p := range byID {
 		v, answered := verdicts[pid]
 		var counters []string
@@ -826,11 +1028,49 @@ func (r *Runner) counterBatch(ctx context.Context, st *store.State, run *Run, ps
 				counters = union(counters, id)
 			}
 		}
+		if mode == ApplicabilityMergeOn {
+			if len(counters) > 0 || v.Overturned || strings.TrimSpace(v.Exception) != "" {
+				action := "record_counter"
+				summary := "periodic counter-example review found counter evidence"
+				if v.Overturned {
+					action = "overturn_review"
+					summary = "periodic counter-example review flagged potential overturn"
+				} else if strings.TrimSpace(v.Exception) != "" && len(counters) == 0 {
+					action = "add_exception"
+					summary = "periodic counter-example review suggested exception"
+				}
+				evIDs := union(counters, p.EvidenceIDs...)
+				evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
+					r.StateDir, passName, run.Period, dayOfStamp(now), st,
+					p.ID, evIDs, summary, action, counters, nil, v.Reason, false,
+				)
+				if evWrote {
+					run.Counts["periodic_counter_evidence"]++
+				}
+				if sugWrote {
+					run.Counts["periodic_counter_suggestions"]++
+				}
+			}
+			continue
+		}
+		prevLifecycle := p.Lifecycle
+		prevException := p.Exception
+		prevCounters := slices.Clone(p.CounterIDs)
 		settle(st, p, counters, v.Exception, v.Overturned, v.Reason, end, cutoff, answered || len(local[pid]) == 0)
 		if ends := cleanPoles(v.Poles); len(ends) == 2 && !v.Overturned && len(counters) > 0 {
 			p.Poles = ends // both ends, each with when it holds (0.2.0-beta.52)
 		}
+		if mode == ApplicabilityMergeShadow && (p.Lifecycle != prevLifecycle || p.Exception != prevException || !slices.Equal(p.CounterIDs, prevCounters)) {
+			shadowMutated++
+		}
 		p.UpdatedAt = now
+	}
+	if mode == ApplicabilityMergeShadow && shadowMutated > 0 {
+		if passName == "overview_monthly" {
+			r.recordShadowMonthlyMutationAvoided("counter_settle", shadowMutated)
+		} else {
+			r.recordShadowWeeklyMutationAvoided("counter_settle", shadowMutated)
+		}
 	}
 	return nil
 }
