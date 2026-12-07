@@ -1125,6 +1125,7 @@ func (q *Queue) Enqueue(in EnqueueInput) (EnqueueResult, error) {
 
 	q.tasks[task.ID] = task
 	if err := q.saveLocked(); err != nil {
+		delete(q.tasks, task.ID)
 		return EnqueueResult{}, err
 	}
 	return EnqueueResult{Created: true, Task: cloneTask(task)}, nil
@@ -1132,6 +1133,10 @@ func (q *Queue) Enqueue(in EnqueueInput) (EnqueueResult, error) {
 
 // LeaseTask claims a specific queued task for workerID on machine, issuing a worker lease and incrementing the fence token.
 func (q *Queue) LeaseTask(taskID, workerID, machine string, now time.Time) (*Task, *Attempt, error) {
+	return q.leaseTaskForTier(taskID, workerID, machine, "", now)
+}
+
+func (q *Queue) leaseTaskForTier(taskID, workerID, machine, effectiveTier string, now time.Time) (*Task, *Attempt, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -1156,6 +1161,7 @@ func (q *Queue) LeaseTask(taskID, workerID, machine string, now time.Time) (*Tas
 		return nil, nil, fmt.Errorf("task %s is cooling down until %s", taskID, t.NotBefore.Format(time.RFC3339))
 	}
 
+	prev := cloneTask(t)
 	t.AttemptNo++
 	t.FenceToken = t.AttemptNo
 	t.State = StateRunning
@@ -1168,7 +1174,7 @@ func (q *Queue) LeaseTask(taskID, workerID, machine string, now time.Time) (*Tas
 		FenceToken:     t.FenceToken,
 		WorkerID:       workerID,
 		Machine:        strings.TrimSpace(machine),
-		ModelTier:      t.ModelTier,
+		ModelTier:      cmpOr(strings.TrimSpace(effectiveTier), t.ModelTier),
 		Harness:        effectiveAgentType(t.AgentType),
 		State:          StateRunning,
 		LeasedAt:       now,
@@ -1178,6 +1184,7 @@ func (q *Queue) LeaseTask(taskID, workerID, machine string, now time.Time) (*Tas
 	t.Attempts = append(t.Attempts, att)
 
 	if err := q.saveLocked(); err != nil {
+		q.tasks[taskID] = prev
 		return nil, nil, err
 	}
 	attCopy := att
@@ -1303,7 +1310,7 @@ func (q *Queue) CompleteAttempt(in CompleteAttemptInput) (*Task, error) {
 		if errClass == "" {
 			errClass = "task_failed"
 		}
-		reroute := (errClass == "gateway_unreachable" || errClass == hostHookFailureClass) &&
+		reroute := (errClass == "gateway_unreachable" || errClass == hostHookFailureClass || errClass == "machine_repo_error") &&
 			t.AttemptNo <= t.MaxRetries+3 && q.hasHealthyAlternateLocked(t, att.Machine, now)
 		extraRetry := reroute || (errClass == "rate_limited" && t.AttemptNo <= t.MaxRetries+3)
 		shouldRetry := extraRetry || (t.RetriesLeft > 0 && isRetryableErrorClass(errClass))
@@ -1399,8 +1406,10 @@ func (q *Queue) SetAttemptTodoDetachPending(taskID string, attemptNo int, pendin
 func (q *Queue) hasHealthyAlternateLocked(t *Task, failedMachine string, now time.Time) bool {
 	cooling := q.coolingHookHostsLocked(now)
 	runtime := effectiveAgentType(t.AgentType)
+	scopeDegraded := taskUsesGlobalDefaultLauncher(t)
 	for _, m := range q.machines {
-		if m.Name != failedMachine && m.Online && !m.Degraded && m.MaxSlots > 0 && m.matches(t.Machine) && !cooling[hookHost{m.Name, runtime}] {
+		if m.isHealthyAlternate(t.Machine, failedMachine, scopeDegraded) &&
+			!cooling[hookHost{m.Name, runtime}] && !machineExcludedByRepoError(t, m.Name) {
 			return true
 		}
 	}
@@ -1412,7 +1421,7 @@ func (q *Queue) hasHealthyAlternateLocked(t *Task, failedMachine string, now tim
 // is signed out): they fail the same way until the user changes something.
 func isRetryableErrorClass(errClass string) bool {
 	switch errClass {
-	case "infra_error", "timeout", "task_failed", "rate_limited", "lost", "gateway_unreachable", "gateway_error", "stream_interrupted":
+	case "infra_error", "timeout", "task_failed", "rate_limited", "lost", "machine_repo_error", "gateway_unreachable", "gateway_error", "stream_interrupted", "empty_reply":
 		return true
 	default:
 		return false

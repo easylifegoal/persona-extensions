@@ -122,6 +122,7 @@ func TestReadonlyWithoutAcceptanceStillReportsAndKeepsSourceChanges(t *testing.T
 			task := r.enqueue(EnqueueInput{Title: "Inspect source"})
 			r.tick()
 			wt := r.task(task.ID).Exec.Worktree
+			runGit(t, wt, "config", "core.excludesFile", os.DevNull)
 			runGit(t, wt, "config", "status.showUntrackedFiles", "no")
 			name := "README.md"
 			switch stage {
@@ -636,7 +637,7 @@ func TestSessionWaitingForTheUserIsNeedsInput(t *testing.T) {
 }
 
 func TestDispatcherGuardsAcceptanceForCloseout(t *testing.T) {
-	const done = `<closeout status="done">Finished the inspection.</closeout>`
+	const done = "Finished the inspection.\n\n<closeout status=\"done\">Verified.</closeout>"
 	for _, tc := range []struct {
 		name, reply, state, verdict string
 		waiting, decision           string
@@ -1502,6 +1503,25 @@ func TestWatchStopsContinuingAStaleErrorAfterTwoMessages(t *testing.T) {
 	}
 }
 
+func TestWatchSkipsContinuationForConnectionLevelGatewayErrors(t *testing.T) {
+	for _, message := range []string{"dial tcp: connection refused", "connect EHOSTUNREACH"} {
+		t.Run(message, func(t *testing.T) {
+			r := newRig(t)
+			one := 1
+			task := r.enqueue(EnqueueInput{MaxRetries: &one})
+			r.tick()
+			r.now = r.now.Add(gatewayStartupWindow)
+			r.hub.turnFails("session-1", "error-1", message)
+			r.tick()
+
+			got := r.task(task.ID)
+			if got.State != StateQueued || got.FailureReason != "gateway_error" || got.NotBefore == nil || len(r.hub.messages) != 0 {
+				t.Fatalf("expected ordinary retry without continuation: state=%s reason=%q not_before=%v messages=%+v", got.State, got.FailureReason, got.NotBefore, r.hub.messages)
+			}
+		})
+	}
+}
+
 func TestWatchContinuesLateGatewayErrorsAndTripsBreakerAfterExhaustion(t *testing.T) {
 	r := newRig(t)
 	r.cfg.Launcher = "primary|backup"
@@ -1916,23 +1936,43 @@ func TestDispatcherRefreshProbesOnlineMachinesIndependently(t *testing.T) {
 
 func TestDispatcherProbesExplicitLaunchersForNonClaudeEngines(t *testing.T) {
 	for _, tc := range []struct {
+		agentType string
 		launcher  string
 		want      string
 		wantCalls []string
 	}{
-		{want: AgentCodex, wantCalls: []string{"ats.prepare"}},
-		{launcher: "primary|backup", want: "backup", wantCalls: []string{"ats.probe_launcher", "ats.probe_launcher", "ats.prepare"}},
+		{agentType: AgentCodex, want: AgentCodex, wantCalls: []string{"ats.prepare"}},
+		{agentType: AgentCodex, launcher: "primary|backup", want: "backup", wantCalls: []string{"ats.probe_launcher", "ats.probe_launcher", "ats.prepare"}},
+		{agentType: "agy", launcher: "primary", want: "primary", wantCalls: []string{"ats.prepare"}},
 	} {
 		t.Run(tc.want, func(t *testing.T) {
 			r := newRig(t)
 			r.worker.launcherSettingsDir = t.TempDir()
 			writeLauncherSettings(t, r.worker.launcherSettingsDir, "primary-settings.json", `{"base_url":"http://`+closedProbeGateway(t)+`"}`)
-			r.enqueue(EnqueueInput{AgentType: AgentCodex, Launcher: tc.launcher})
+			r.enqueue(EnqueueInput{AgentType: tc.agentType, Launcher: tc.launcher})
 			r.tick()
 			if len(r.hub.created) != 1 || r.hub.created[0].Launcher != tc.want || !slices.Equal(r.nodes.calls, tc.wantCalls) {
 				t.Fatalf("expected launcher %q after %v, sessions=%+v RPCs=%v", tc.want, tc.wantCalls, r.hub.created, r.nodes.calls)
 			}
 		})
+	}
+}
+
+func TestDispatcherWaitsForTaskLauncherByDisplayName(t *testing.T) {
+	r := newRig(t)
+	r.hub.machines[0].Name = "Studio"
+	task := r.enqueue(EnqueueInput{Launcher: "studio=custom"})
+	r.d.invalidateProbe(testMachine, "custom", "connection refused")
+
+	r.tick()
+	if got := r.task(task.ID); got.State != StateQueued || got.AttemptNo != 0 || len(r.nodes.calls) != 0 {
+		t.Fatalf("launcher cooldown should hold the task without a lease or RPC, got state=%s attempt=%d RPCs=%v", got.State, got.AttemptNo, r.nodes.calls)
+	}
+
+	r.now = r.now.Add(breakerCooldown)
+	r.tick()
+	if got := r.task(task.ID); got.State != StateRunning || got.Exec.Launcher != "custom" {
+		t.Fatalf("expected the display-name launcher after cooldown, got state=%s exec=%+v", got.State, got.Exec)
 	}
 }
 
@@ -2506,4 +2546,313 @@ func TestReadonlyTaskAutoDeclinesExitPlanMode(t *testing.T) {
 			t.Fatalf("writable task should not auto-decline ExitPlanMode, got %d resolves", resolvedCount)
 		}
 	})
+}
+
+func TestReadonlyEmptyReplyFailsInsteadOfPassingAcceptance(t *testing.T) {
+	r := newRig(t)
+	one := 1
+	task := r.enqueue(EnqueueInput{
+		Title:             "Readonly empty reply guard",
+		PermissionProfile: PermissionReadonly,
+		AcceptanceCommand: "true",
+		MaxRetries:        &one,
+	})
+	r.tick()
+	r.hub.turnEnds("session-1", "u1", "   \n\t ")
+	r.tick()
+	r.tick()
+
+	got := r.task(task.ID)
+	if slices.Contains(r.nodes.calls, "ats.accept") {
+		t.Fatalf("empty reply reached acceptance: calls=%v", r.nodes.calls)
+	}
+	if got.State != StateQueued || got.FailureReason != "empty_reply" || got.NotBefore == nil {
+		t.Fatalf("after empty reply: state=%s reason=%q not_before=%v", got.State, got.FailureReason, got.NotBefore)
+	}
+
+	r.now = *got.NotBefore
+	r.tick()
+	r.hub.turnEnds("session-2", "u1", "Substantive review completed.\n<closeout>done</closeout>")
+	r.tick()
+	r.tick()
+	r.waitAccepted(task.ID, 2)
+	r.tick()
+
+	got = r.task(task.ID)
+	if got.State != StateSucceeded || got.Verdict != VerdictPass {
+		t.Fatalf("expected retry with substantive reply to pass, got %s %s", got.State, got.Verdict)
+	}
+}
+
+func TestEmptyCloseoutOnlyReplyRejected(t *testing.T) {
+	for _, tc := range []struct{ name, permission, command string }{
+		{"readonly with acceptance", PermissionReadonly, "true"},
+		{"writable without acceptance", PermissionDefault, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			zero := 0
+			task := r.enqueue(EnqueueInput{
+				PermissionProfile: tc.permission,
+				AcceptanceCommand: tc.command,
+				MaxRetries:        &zero,
+			})
+			r.tick()
+			r.hub.turnEnds("session-1", "u1", "  <CLOSEOUT status=\"done\">\ndone\n</CLOSEOUT>  \n")
+			r.tick()
+			r.tick()
+
+			got := r.task(task.ID)
+			if slices.Contains(r.nodes.calls, "ats.accept") {
+				t.Fatalf("closeout-only reply reached acceptance: calls=%v", r.nodes.calls)
+			}
+			if got.State != StateFailed || got.Verdict != VerdictFail || got.FailureReason != "empty_reply" {
+				t.Fatalf("expected empty_reply failure, got state=%s verdict=%s reason=%q", got.State, got.Verdict, got.FailureReason)
+			}
+		})
+	}
+}
+
+func TestWritableEmptyReplyCanPassAcceptance(t *testing.T) {
+	r := newRig(t)
+	task := r.enqueue(EnqueueInput{PermissionProfile: PermissionDefault, AcceptanceCommand: "true"})
+	r.tick()
+	r.hub.turnEnds("session-1", "u1", "")
+	r.tick()
+	r.tick()
+	r.waitAccepted(task.ID, 1)
+	r.tick()
+
+	if got := r.task(task.ID); got.State != StateSucceeded || got.Verdict != VerdictPass {
+		t.Fatalf("expected writable task with acceptance to pass, got %s %s", got.State, got.Verdict)
+	}
+}
+
+func TestReadonlyDirtyFailsVerification(t *testing.T) {
+	r := newRig(t)
+	one := 1
+	task := r.enqueue(EnqueueInput{
+		Title:             "Readonly dirty worktree guard",
+		PermissionProfile: PermissionReadonly,
+		AcceptanceCommand: "true",
+		MaxRetries:        &one,
+	})
+	r.tick()
+	wt := r.task(task.ID).Exec.Worktree
+	if err := os.WriteFile(filepath.Join(wt, "README.md"), []byte("unauthorized edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.hub.turnEnds("session-1", "u1", "Checked everything.")
+	r.tick()
+	r.tick()
+	r.waitAccepted(task.ID, 1)
+	r.tick()
+
+	got := r.task(task.ID)
+	if got.State != StateFailed || got.Verdict != VerdictFail || got.FailureReason != "readonly_dirty" || got.RetriesLeft != one {
+		t.Fatalf("expected terminal readonly_dirty failure, got state=%s verdict=%s reason=%q retries_left=%d", got.State, got.Verdict, got.FailureReason, got.RetriesLeft)
+	}
+	if got.Reports[0].Dirty == nil || !*got.Reports[0].Dirty || !slices.Contains(artifactKinds(got), "worktree") {
+		t.Fatalf("missing dirty worktree evidence: %+v", got.Reports[0])
+	}
+	if want := []string{"todo_1/session-1"}; !slices.Equal(r.hub.detached, want) {
+		t.Fatalf("detached %v, want %v", r.hub.detached, want)
+	}
+}
+
+func TestWatchStartingTimeout(t *testing.T) {
+	r := newRig(t)
+	zero := 0
+	task := r.enqueue(EnqueueInput{Title: "Starting timeout", MaxRetries: &zero})
+	r.tick()
+	r.hub.set("session-1", func(s *hubSession) { s.Starting = true })
+	deadline := r.task(task.ID).Exec.PhaseSince.Add(5 * time.Minute)
+	r.now = deadline.Add(-2 * dispatchInterval)
+	r.tick()
+	if got := r.task(task.ID); got.State != StateRunning {
+		t.Fatalf("session stopped before the startup deadline: %s", got.State)
+	}
+	r.tick()
+
+	got := r.task(task.ID)
+	if got.State != StateFailed || got.FailureReason != "infra_error" || !strings.Contains(got.Reports[0].Message, "启动超时") {
+		t.Fatalf("expected starting timeout failure, got state=%s reason=%q reports=%+v", got.State, got.FailureReason, got.Reports)
+	}
+}
+
+type hubWithWatchErrors struct {
+	*fakeHub
+	sessionErr, lastTurnErr error
+}
+
+func (h *hubWithWatchErrors) Session(ctx context.Context, machineID, sessionID string) (*hubSession, error) {
+	if h.sessionErr != nil {
+		return nil, h.sessionErr
+	}
+	return h.fakeHub.Session(ctx, machineID, sessionID)
+}
+
+func (h *hubWithWatchErrors) LastTurn(ctx context.Context, machineID, sessionID string, readReply bool) (hubTurn, error) {
+	if h.lastTurnErr != nil {
+		return hubTurn{}, h.lastTurnErr
+	}
+	return h.fakeHub.LastTurn(ctx, machineID, sessionID, readReply)
+}
+
+func TestWatchTimesOutWhenSessionOrTurnCannotBeRead(t *testing.T) {
+	readErr := errors.New("hub temporarily unavailable")
+	for _, tc := range []struct {
+		name                    string
+		sessionErr, lastTurnErr error
+	}{
+		{name: "session error", sessionErr: readErr},
+		{name: "last turn error", lastTurnErr: readErr},
+		{name: "missing session"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			r.cfg.TaskTimeoutMinutes = 3
+			zero := 0
+			task := r.enqueue(EnqueueInput{MaxRetries: &zero})
+			r.tick()
+			deadline := r.task(task.ID).Exec.PhaseSince.Add(r.cfg.taskTimeout())
+			r.d.api = &hubWithWatchErrors{fakeHub: r.hub, sessionErr: tc.sessionErr, lastTurnErr: tc.lastTurnErr}
+			if tc.lastTurnErr != nil {
+				r.hub.turnEnds("session-1", "u1", "Done.")
+			} else if tc.sessionErr == nil {
+				r.hub.mu.Lock()
+				delete(r.hub.sessions, "session-1")
+				r.hub.mu.Unlock()
+			}
+			r.tick()
+			r.tick()
+			if got := r.task(task.ID); got.State != StateRunning || len(r.hub.interrupts) != 0 {
+				t.Fatalf("attempt stopped before deadline: state=%s interrupts=%v", got.State, r.hub.interrupts)
+			}
+
+			r.now = deadline.Add(-dispatchInterval)
+			r.tick()
+			got := r.task(task.ID)
+			if got.State != StateFailed || got.FailureReason != "timeout" || !slices.Equal(r.hub.interrupts, []string{"session-1"}) {
+				t.Fatalf("expected task deadline to end the attempt: state=%s reason=%q interrupts=%v", got.State, got.FailureReason, r.hub.interrupts)
+			}
+		})
+	}
+}
+
+func TestLauncherProbeTimeoutCachedAsUnreachable(t *testing.T) {
+	r := newRig(t)
+	r.nodes.fail["ats.probe_launcher"] = errors.New("context deadline exceeded")
+	st := r.d.launcherProbe(context.Background(), testMachine, "magpie-nas-claude", true)
+	if st.reachable || !strings.Contains(st.err, "probe timeout") {
+		t.Fatalf("expected timeout probe to mark launcher unreachable, got %+v", st)
+	}
+
+	// Within launcherProbeTTL, negative cache holds even if fail is cleared.
+	delete(r.nodes.fail, "ats.probe_launcher")
+	r.now = r.now.Add(10 * time.Second)
+	st = r.d.launcherProbe(context.Background(), testMachine, "magpie-nas-claude", true)
+	if st.reachable {
+		t.Fatalf("expected cached unreachable within TTL, got %+v", st)
+	}
+
+	// After TTL, unknown method (legacy node) stays compatible/reachable without negative cache.
+	r.now = r.now.Add(launcherProbeTTL)
+	r.nodes.fail["ats.probe_launcher"] = errors.New("unknown method: ats.probe_launcher")
+	st = r.d.launcherProbe(context.Background(), testMachine, "magpie-nas-claude", true)
+	if !st.reachable {
+		t.Fatalf("expected unknown method to stay reachable, got %+v", st)
+	}
+}
+
+func TestPrepareMachineRepoErrorFailsOverToAlternateMachine(t *testing.T) {
+	r := newRig(t)
+	r.hub.machines = []hubMachine{
+		{ID: "m1", Name: "M1", Online: true},
+		{ID: "m4", Name: "M4", Online: true},
+	}
+	r.cfg.Machines = []string{"m1", "m4"}
+	if err := r.q.SetMachines([]MachineSlot{
+		{Name: "m1", Title: "M1", Online: true, MaxSlots: 1},
+		{Name: "m4", Title: "M4", Online: true, MaxSlots: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.d.nodes = nodeCallFunc(func(ctx context.Context, machine, method string, params, out any) error {
+		if machine == "m1" && method == "ats.prepare" {
+			return errors.New("repo_missing: /srv/missing/repo")
+		}
+		return r.nodes.Call(ctx, machine, method, params, out)
+	})
+
+	zero := 0
+	task := r.enqueue(EnqueueInput{Title: "Repo failover", MaxRetries: &zero})
+	r.tick()
+
+	got := r.task(task.ID)
+	if got.State != StateQueued || got.FailureReason != "machine_repo_error" || got.AttemptNo != 1 {
+		t.Fatalf("expected machine_repo_error failover after m1 prepare error, got state=%s reason=%q attempt=%d", got.State, got.FailureReason, got.AttemptNo)
+	}
+
+	r.tick()
+	got = r.task(task.ID)
+	if got.State != StateRunning || got.Exec == nil || got.Exec.MachineID != "m4" {
+		t.Fatalf("expected attempt 2 to run on m4, got state=%s exec=%+v", got.State, got.Exec)
+	}
+}
+
+func TestPrepareDistinguishesMissingRefFromFetchFailure(t *testing.T) {
+	for _, tc := range []struct {
+		class, diagnostic string
+		brokenRemote      bool
+	}{
+		{class: "rejected", diagnostic: "ref_not_found:"},
+		{class: "infra_error", diagnostic: "fetch_failed:", brokenRemote: true},
+	} {
+		t.Run(tc.class, func(t *testing.T) {
+			r := newRig(t)
+			remote := r.repo
+			if tc.brokenRemote {
+				remote = filepath.Join(r.root, "missing.git")
+			}
+			runGit(t, r.repo, "remote", "add", "origin", remote)
+			zero := 0
+			task := r.enqueue(EnqueueInput{BaseSHA: "refs/heads/missing", MaxRetries: &zero})
+			r.tick()
+			got := r.task(task.ID)
+			if got.State != StateFailed || got.FailureReason != tc.class || !strings.Contains(got.Reports[0].Message, tc.diagnostic) {
+				t.Fatalf("expected %s/%s, got state=%s reason=%s reports=%+v", tc.class, tc.diagnostic, got.State, got.FailureReason, got.Reports)
+			}
+		})
+	}
+}
+
+func TestEffectiveTierPropagatedToAttempt(t *testing.T) {
+	q := newSchedulerTestQueue(t, 1)
+	if err := q.SetQuotaStatus(QuotaStatus{
+		Provider:     "test",
+		RemainingPct: 12,
+		TierRemainingPct: map[string]float64{
+			TierStrong:   10,
+			TierStandard: 50,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task := mustEnqueue(t, q, EnqueueInput{
+		Title:      "Downgraded tier attempt",
+		Priority:   PriorityP1,
+		Difficulty: DifficultyHard,
+	})
+	plan := q.PlanSchedule(testStart)
+	if len(plan.AdmittedCandidates) != 1 || plan.AdmittedCandidates[0].EffectiveTier != TierStandard {
+		t.Fatalf("expected EffectiveTier downgrade to standard, got %+v", plan.AdmittedCandidates)
+	}
+	_, atts, _, err := q.DispatchNext(1, testStart)
+	if err != nil || len(atts) != 1 {
+		t.Fatalf("DispatchNext: %v %v", atts, err)
+	}
+	if atts[0].TaskID != task.ID || atts[0].ModelTier != TierStandard {
+		t.Fatalf("attempt ModelTier = %q, want %q", atts[0].ModelTier, TierStandard)
+	}
 }

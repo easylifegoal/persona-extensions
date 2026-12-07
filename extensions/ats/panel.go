@@ -98,30 +98,41 @@ func (c ExtConfig) model(tier string) string {
 	return strings.TrimSpace(c.ModelStandard)
 }
 
-func (c ExtConfig) launcherFor(machineID string) string {
-	return launcherForSpec(c.Launcher, machineID)
+func (c ExtConfig) launcherFor(machineKeys ...string) string {
+	return launcherForSpec(c.Launcher, machineKeys...)
 }
 
-func (c ExtConfig) launchersFor(machineID string) []string {
-	return launchersForSpec(c.Launcher, machineID)
+func (c ExtConfig) launchersFor(machineKeys ...string) []string {
+	return launchersForSpec(c.Launcher, machineKeys...)
 }
 
-func launcherForSpec(spec, machineID string) string {
-	if candidates := launchersForSpec(spec, machineID); len(candidates) > 0 {
+func launcherForSpec(spec string, machineKeys ...string) string {
+	if candidates := launchersForSpec(spec, machineKeys...); len(candidates) > 0 {
 		return candidates[0]
 	}
 	return ""
 }
 
-func launchersForSpec(spec, machineID string) []string {
-	target := strings.TrimSpace(machineID)
+func launchersForSpec(spec string, machineKeys ...string) []string {
+	matchesTarget := func(k string) bool {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			return false
+		}
+		for _, target := range machineKeys {
+			if t := strings.TrimSpace(target); t != "" && strings.EqualFold(k, t) {
+				return true
+			}
+		}
+		return false
+	}
 	parts := strings.FieldsFunc(spec, func(r rune) bool {
 		return r == ',' || r == ';' || r == '\n'
 	})
 	var machine, defaults []string
 	for _, entry := range parts {
 		if k, v, ok := strings.Cut(entry, "="); ok {
-			if target != "" && strings.EqualFold(strings.TrimSpace(k), target) {
+			if matchesTarget(k) {
 				machine = append(machine, v)
 			}
 		} else {

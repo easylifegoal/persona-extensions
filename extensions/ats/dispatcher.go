@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +43,7 @@ const (
 	launcherProbeTimeout    = 5 * time.Second
 	launcherProbeTTL        = 30 * time.Second
 	breakerCooldown         = 3 * time.Minute
+	startingTimeout         = 5 * time.Minute
 	gatewayStartupWindow    = 30 * time.Second
 	autoContinueGrace       = 45 * time.Second
 	maxAutoContinues        = 2
@@ -143,7 +145,7 @@ func (d *dispatcher) tick(ctx context.Context) {
 			moved = true
 		}
 	}
-	leased, _, _, err := d.q.DispatchNext(8, d.now())
+	leased, _, _, err := d.q.dispatchNext(8, d.now(), d.taskLauncherReady(d.cfg()))
 	if err == nil {
 		for _, t := range leased {
 			d.advance(ctx, t)
@@ -197,7 +199,7 @@ func (d *dispatcher) refreshMachines(ctx context.Context) {
 		if !slot.Online {
 			continue
 		}
-		candidates := cfg.launchersFor(slot.Name)
+		candidates := cfg.launchersFor(slot.Name, slot.Title)
 		if len(candidates) == 0 {
 			continue
 		}
@@ -258,6 +260,17 @@ func (d *dispatcher) resolveHealthyLauncher(ctx context.Context, machineID strin
 	return "", true, strings.Join(failures, "；")
 }
 
+func isProbeTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "deadline exceeded") || strings.Contains(lower, "timed out") || strings.Contains(lower, "i/o timeout")
+}
+
 func (d *dispatcher) launcherProbe(ctx context.Context, machineID, launcher string, allowProbe bool) launcherProbeState {
 	key := machineID + "\x00" + launcher
 	d.probeMu.Lock()
@@ -281,8 +294,16 @@ func (d *dispatcher) launcherProbe(ctx context.Context, machineID, launcher stri
 	if current := d.probeCache[key]; !current.reachable && now.Before(current.until) {
 		return current
 	}
-	// 旧版节点可能缺少此方法。RPC 的其他错误也交由 ats.prepare 处理。
-	if err != nil || (res.Reachable && res.Skipped) {
+	if err != nil {
+		if isProbeTimeoutErr(err) {
+			st = launcherProbeState{until: now.Add(launcherProbeTTL), err: "probe timeout: " + firstLinePreview(err.Error(), 200)}
+			d.probeCache[key] = st
+			return st
+		}
+		// Older nodes may lack the probe method. Leave other RPC errors to prepare.
+		return launcherProbeState{reachable: true}
+	}
+	if res.Reachable && res.Skipped {
 		return launcherProbeState{reachable: true}
 	}
 	st = launcherProbeState{reachable: res.Reachable, until: now.Add(launcherProbeTTL)}
@@ -304,27 +325,84 @@ func (d *dispatcher) invalidateProbe(machineID, launcher, detail string) {
 	d.probeMu.Unlock()
 }
 
+func (d *dispatcher) machineKeys(machineID string) []string {
+	if d.q != nil {
+		for _, m := range d.q.Machines() {
+			if strings.EqualFold(m.Name, machineID) {
+				return []string{m.Name, m.Title}
+			}
+		}
+	}
+	return []string{machineID}
+}
+
+func taskLauncherCandidates(cfg ExtConfig, spec, agentType string, machineKeys ...string) []string {
+	if candidates := launchersForSpec(spec, machineKeys...); len(candidates) > 0 {
+		return candidates
+	}
+	if agentType == AgentClaude {
+		return cfg.launchersFor(machineKeys...)
+	}
+	// Pass the engine as the launcher so the hub picks its native launcher.
+	return []string{agentType}
+}
+
+// taskLauncherReady snapshots config before scheduling. Its callback only reads the probe cache under the queue lock.
+func (d *dispatcher) taskLauncherReady(cfg ExtConfig) func(*Task, MachineSlot) bool {
+	return func(t *Task, slot MachineSlot) bool {
+		candidates := taskLauncherCandidates(cfg, t.Launcher, effectiveAgentType(t.AgentType), slot.Name, slot.Title)
+		if len(candidates) == 0 {
+			return true
+		}
+		now := d.now()
+		d.probeMu.Lock()
+		defer d.probeMu.Unlock()
+		for _, launcher := range candidates {
+			st := d.probeCache[slot.Name+"\x00"+launcher]
+			if !now.Before(st.until) || st.reachable {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+func (d *dispatcher) resolveTaskLauncher(ctx context.Context, cfg ExtConfig, t *Task, machineID, agentType string, probe bool) (string, bool, string) {
+	candidates := taskLauncherCandidates(cfg, t.Launcher, agentType, d.machineKeys(machineID)...)
+	allowProbe := probe && agentType != "agy" && (agentType == AgentClaude || strings.TrimSpace(t.Launcher) != "")
+	return d.resolveHealthyLauncher(ctx, machineID, candidates, allowProbe)
+}
+
+func isMachineRepoError(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "repo_not_allowed") ||
+		strings.Contains(lower, "ref_not_found") ||
+		strings.Contains(lower, "repo_missing") ||
+		strings.Contains(lower, "not a git repository") ||
+		strings.Contains(lower, "no such file or directory") ||
+		strings.Contains(lower, "repo:")
+}
+
+func (d *dispatcher) hasUntriedRepoAlternate(t *Task, failedMachine string, cfg ExtConfig) bool {
+	for _, m := range d.q.Machines() {
+		if m.isHealthyAlternate(t.Machine, failedMachine, false) &&
+			(len(cfg.Machines) == 0 || slices.Contains(cfg.Machines, m.Name)) &&
+			!machineExcludedByRepoError(t, m.Name) {
+			return true
+		}
+	}
+	return false
+}
+
 // prepare checks the worktree out and starts the agent session in it.
 func (d *dispatcher) prepare(ctx context.Context, t *Task, att Attempt) bool {
 	e := t.Exec
 	cfg := d.cfg()
 	agentType := effectiveAgentType(att.Harness, t.AgentType)
-	candidates := launchersForSpec(t.Launcher, e.MachineID)
-	if len(candidates) == 0 {
-		if agentType == AgentClaude {
-			candidates = cfg.launchersFor(e.MachineID)
-		} else {
-			// 只指定引擎时，Hub 仍可能选用默认的 Claude 启动器。
-			candidates = []string{agentType}
-		}
-	}
-	launcher, allUnreachable, detail := d.resolveHealthyLauncher(ctx, e.MachineID, candidates, len(candidates) > 0 && (agentType == AgentClaude || strings.TrimSpace(t.Launcher) != ""))
+	launcher, allUnreachable, detail := d.resolveTaskLauncher(ctx, cfg, t, e.MachineID, agentType, true)
 	if allUnreachable {
 		d.finish(ctx, t, att, outcome{state: StateFailed, errClass: "gateway_unreachable", message: "所有候选启动器网关不可达：" + detail})
 		return true
-	}
-	if launcher == "" {
-		launcher = launcherForSpec(t.Launcher, e.MachineID)
 	}
 	readonly := t.PermissionProfile != PermissionDefault
 	prev := lastFailedReport(t)
@@ -350,11 +428,15 @@ func (d *dispatcher) prepare(ctx context.Context, t *Task, att Attempt) bool {
 		err = call(t.Workspace.BaseSHA)
 	}
 	if err != nil {
-		// What the task asks for is wrong (not what the computer is doing right now): another attempt would
-		// fail the same way.
 		msg := err.Error()
-		permanent := strings.Contains(msg, "repo_not_allowed") || strings.Contains(msg, "ref_not_found") || strings.Contains(msg, "repo:")
-		d.finish(ctx, t, att, outcome{state: StateFailed, errClass: classIf(permanent, "rejected", "infra_error"), message: "准备工作目录失败：" + msg})
+		errClass := "infra_error"
+		if !strings.Contains(msg, "fetch_failed:") && isMachineRepoError(msg) {
+			errClass = "rejected"
+			if strings.TrimSpace(t.Machine) == "" && d.hasUntriedRepoAlternate(t, e.MachineID, cfg) {
+				errClass = "machine_repo_error"
+			}
+		}
+		d.finish(ctx, t, att, outcome{state: StateFailed, errClass: errClass, message: "准备工作目录失败：" + msg})
 		return true
 	}
 	updated, err := d.q.UpdateExec(t.ID, t.FenceToken, d.now(), func(e *Execution) {
@@ -470,10 +552,16 @@ func errorClassInWords(class string) string {
 		return "the work did not pass (the acceptance command failed, or the agent's turn ended in an error)"
 	case "incomplete":
 		return "the agent reported the work is not done"
+	case "empty_reply":
+		return "the agent ended its turn without any reply text"
+	case "readonly_dirty":
+		return "the agent modified the worktree during a read-only task"
 	case "timeout":
 		return "it ran out of time"
 	case "infra_error":
 		return "the computer or the agent session failed, not necessarily the work"
+	case "machine_repo_error":
+		return "the repository or ref was unavailable on that computer"
 	case hostHookFailureClass:
 		return "a tool hook could not run in the agent runtime on that computer"
 	case "rate_limited":
@@ -931,15 +1019,21 @@ func (d *dispatcher) readSession(ctx context.Context, machineID, sessionID strin
 // watch reads the session's state: waiting for the user, still working, or done with its turn.
 func (d *dispatcher) watch(ctx context.Context, t *Task, att Attempt) bool {
 	e := t.Exec
-	now := d.now()
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	s, err := d.readSession(cctx, e.MachineID, e.SessionID)
 	cancel()
+	now := d.now()
+	elapsed := now.Sub(e.PhaseSince)
+	timeout := d.cfg().taskTimeout()
+	if (err != nil || s == nil) && elapsed >= timeout {
+		d.timeoutAttempt(ctx, t, att, timeout)
+		return true
+	}
 	if err != nil {
 		return false // the hub is briefly unreachable: look again next round
 	}
 	if s == nil {
-		if now.Sub(e.PhaseSince) > lostSessionAfter {
+		if elapsed > lostSessionAfter {
 			d.finish(ctx, t, att, outcome{state: StateFailed, errClass: "lost", message: "Agent 会话不见了（被关闭或电脑重装）"})
 			return true
 		}
@@ -953,8 +1047,6 @@ func (d *dispatcher) watch(ctx context.Context, t *Task, att Attempt) bool {
 		t = updated
 		e = t.Exec
 	}
-	elapsed := now.Sub(e.PhaseSince)
-	timeout := d.cfg().taskTimeout()
 	working := s.State == "working" || s.BackgroundWorking
 	resumed := working && e.ContinuedAt != nil && s.UpdatedAt != e.ContinuedErrorAt
 	// Hub 可能先报会话恢复，再清除上轮的错误文本。
@@ -968,6 +1060,10 @@ func (d *dispatcher) watch(ctx context.Context, t *Task, att Attempt) bool {
 		}
 		return true
 	case s.Starting:
+		if elapsed >= startingTimeout {
+			d.finish(ctx, t, att, outcome{state: StateFailed, errClass: "infra_error", message: "Agent 会话启动超时"})
+			return true
+		}
 		return false
 	case s.TurnError != "" && !continuationWorking:
 		if e.ContinuedAt != nil && now.Sub(*e.ContinuedAt) < autoContinueGrace && s.UpdatedAt == e.ContinuedErrorAt {
@@ -1033,6 +1129,10 @@ func (d *dispatcher) watch(ctx context.Context, t *Task, att Attempt) bool {
 		turn, err := d.api.LastTurn(rctx, e.MachineID, e.SessionID, true)
 		cancel()
 		if err != nil {
+			if d.now().Sub(e.PhaseSince) >= timeout {
+				d.timeoutAttempt(ctx, t, att, timeout)
+				return true
+			}
 			return false
 		}
 		if turn.HookError != "" {
@@ -1062,6 +1162,15 @@ func (d *dispatcher) watch(ctx context.Context, t *Task, att Attempt) bool {
 				state: StateFailed, verdict: VerdictFail, errClass: "incomplete",
 				message: "Agent 报告任务尚未完成：" + firstLinePreview(cmpOr(missing, "closeout status=not_done"), 200),
 				summary: sum, fullReply: reply,
+			})
+			return true
+		}
+		if strings.TrimSpace(stripCloseoutTag(reply)) == "" && (t.PermissionProfile != PermissionDefault || t.Acceptance == nil || strings.TrimSpace(t.Acceptance.Command) == "") {
+			d.finish(ctx, t, att, outcome{
+				state:    StateFailed,
+				verdict:  VerdictFail,
+				errClass: "empty_reply",
+				message:  "Agent 结束本轮但未产出任何正文回复，拒绝进入验收",
 			})
 			return true
 		}
@@ -1135,7 +1244,8 @@ func (d *dispatcher) handleTurnError(ctx context.Context, t *Task, att Attempt, 
 		msg = "Agent 的登录失效了：" + text + "。在那台电脑上重新登录后再重试。"
 	}
 	mayContinue := class == "stream_interrupted" ||
-		(class == "gateway_error" && (now.Sub(e.PhaseSince) >= gatewayStartupWindow || e.ContinueCount > 0))
+		(class == "gateway_error" && !isConnLevelGatewayError(s.TurnError) &&
+			(now.Sub(e.PhaseSince) >= gatewayStartupWindow || e.ContinueCount > 0))
 	if mayContinue && e.ContinueCount < maxAutoContinues && remaining > 0 {
 		mctx, cancel := context.WithTimeout(ctx, min(10*time.Second, remaining))
 		err := d.api.SendMessage(mctx, e.MachineID, e.SessionID, autoContinuePrompt)
@@ -1161,6 +1271,26 @@ func (d *dispatcher) handleTurnError(ctx context.Context, t *Task, att Attempt, 
 		d.invalidateProbe(e.MachineID, e.Launcher, s.TurnError)
 	}
 	d.finish(ctx, t, att, outcome{state: StateFailed, errClass: class, message: msg, turnErrorResetsAt: s.TurnErrorResetsAt})
+}
+
+var closeoutTagPattern = regexp.MustCompile(`(?is)<closeout\b[^>]*>.*?</closeout>`)
+
+func stripCloseoutTag(reply string) string {
+	return closeoutTagPattern.ReplaceAllString(reply, "")
+}
+
+func isConnLevelGatewayError(text string) bool {
+	lower := strings.ToLower(text)
+	for _, phrase := range []string{
+		"connection refused", "no route to host", "dial tcp", "i/o timeout",
+		"connection reset", "network is unreachable", "no internet route",
+		"ehostunreach", "enetunreach", "econnrefused", "etimedout",
+	} {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *dispatcher) interruptSession(ctx context.Context, e *Execution) {
@@ -1202,6 +1332,8 @@ func turnErrorClass(kind, text string) string {
 	switch {
 	case kind == "usage_limit":
 		return "rate_limited"
+	case has("location is not supported", "region is not supported"):
+		return "gateway_error"
 	case has("selected model", "invalid model", "model_not_found", "unknown model") ||
 		has("model") && has("not exist", "not found", "have access", "no access", "not available", "not supported"):
 		return "config_error" // the configured model is not there: every attempt fails the same way
@@ -1211,8 +1343,7 @@ func turnErrorClass(kind, text string) string {
 		return "rate_limited"
 	case has("mid-response", "connection lost", "unexpected eof", "stream closed", "stream ended", "response.failed", "before its last event"):
 		return "stream_interrupted"
-	case has("502", "503", "504", "bad gateway", "gateway timeout", "service unavailable", "inference gateway",
-		"connection refused", "connection reset", "no route to host", "dial tcp", "i/o timeout"):
+	case isConnLevelGatewayError(s) || has("502", "503", "504", "bad gateway", "gateway timeout", "service unavailable", "inference gateway"):
 		return "gateway_error"
 	case has("overloaded"):
 		return "rate_limited"
@@ -1460,14 +1591,20 @@ func (d *dispatcher) finish(ctx context.Context, t *Task, att Attempt, out outco
 		d.mu.Unlock()
 	}
 	arts, releasedHeadSHA, relDirty := d.cleanup(ctx, t, att.AttemptNo, false)
-	todoDetachPending := false
-	if out.state != StateSucceeded && t.Exec != nil {
-		todoDetachPending = !d.detachTodoSession(ctx, t.ID, att.AttemptNo, t.TodoID(), t.Exec.MachineID, t.Exec.SessionID)
-	}
 	out.headSHA = cmpOr(releasedHeadSHA, out.headSHA)
 	// 验收发现的修改需要保留为证据，即使释放时已自动提交。
 	if relDirty != nil && (out.dirty == nil || *relDirty) {
 		out.dirty = boolPtr(*relDirty)
+	}
+	if out.state == StateSucceeded && out.verdict == VerdictPass && t.PermissionProfile != PermissionDefault && out.dirty != nil && *out.dirty {
+		out.state = StateFailed
+		out.verdict = VerdictFail
+		out.errClass = "readonly_dirty"
+		out.message = strings.TrimSpace("只读任务修改了工作区，拒绝判为通过；已保留工作区证据。\n" + out.message)
+	}
+	todoDetachPending := false
+	if out.state != StateSucceeded && t.Exec != nil {
+		todoDetachPending = !d.detachTodoSession(ctx, t.ID, att.AttemptNo, t.TodoID(), t.Exec.MachineID, t.Exec.SessionID)
 	}
 	out.artifacts = mergeCommit(out.artifacts, releasedHeadSHA, t.Exec)
 	if t.Exec != nil && t.Exec.SessionID != "" {

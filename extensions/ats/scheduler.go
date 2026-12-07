@@ -31,6 +31,24 @@ func (m MachineSlot) matches(name string) bool {
 	return name == "" || strings.EqualFold(m.Name, name) || strings.EqualFold(m.Title, name)
 }
 
+func (m MachineSlot) isHealthyAlternate(requiredMachine, failedMachine string, scopeDegraded bool) bool {
+	return m.Name != failedMachine && m.Online && m.MaxSlots > 0 &&
+		(!scopeDegraded || !m.Degraded) && m.matches(strings.TrimSpace(requiredMachine))
+}
+
+func taskUsesGlobalDefaultLauncher(t *Task) bool {
+	return effectiveAgentType(t.AgentType) == AgentClaude && strings.TrimSpace(t.Launcher) == ""
+}
+
+func machineExcludedByRepoError(t *Task, machineName string) bool {
+	for _, att := range t.Attempts {
+		if att.Machine == machineName && att.State == StateFailed && att.ErrorClass == "machine_repo_error" {
+			return true
+		}
+	}
+	return false
+}
+
 // FreeSlots returns the number of unoccupied slots on an online machine.
 func (m MachineSlot) FreeSlots() int {
 	if !m.Online || m.MaxSlots <= m.RunningSlots {
@@ -162,12 +180,12 @@ func priorityBaseScore(priority string) float64 {
 
 // PlanSchedule computes the offline-compute-style multi-factor schedule plan without mutating task state.
 func (q *Queue) PlanSchedule(now time.Time) SchedulePlan {
-	q.mu.RLock()
-	defer q.mu.RUnlock()
-	return q.planScheduleLocked(now)
+	return q.planSchedule(now, nil)
 }
 
-func (q *Queue) planScheduleLocked(now time.Time) SchedulePlan {
+func (q *Queue) planSchedule(now time.Time, launcherReady func(*Task, MachineSlot) bool) SchedulePlan {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
 	if now.IsZero() {
 		now = time.Now().UTC()
 	} else {
@@ -324,7 +342,7 @@ func (q *Queue) planScheduleLocked(now time.Time) SchedulePlan {
 		}
 		c.EffectiveTier = effTier
 
-		mIdx, mWhy := pickMachineSlot(simMachines, t, cooling, simLastDispatched)
+		mIdx, mWhy := pickTaskMachineSlot(simMachines, t, cooling, simLastDispatched, launcherReady)
 		if mIdx < 0 {
 			c.Admitted = false
 			c.HoldReason = mWhy
@@ -446,6 +464,14 @@ func (q *Queue) coolingHookHostsLocked(now time.Time) map[hookHost]bool {
 }
 
 func pickMachineSlot(machines []MachineSlot, t *Task, cooling map[hookHost]bool, lastDispatched map[string]time.Time) (int, string) {
+	return pickTaskMachineSlot(machines, t, cooling, lastDispatched, nil)
+}
+
+func pickTaskMachineSlot(machines []MachineSlot, t *Task, cooling map[hookHost]bool, lastDispatched map[string]time.Time, launcherReady func(*Task, MachineSlot) bool) (int, string) {
+	return pickMachineSlotWhere(machines, t, cooling, lastDispatched, launcherReady, taskUsesGlobalDefaultLauncher(t))
+}
+
+func pickMachineSlotWhere(machines []MachineSlot, t *Task, cooling map[hookHost]bool, lastDispatched map[string]time.Time, launcherReady func(*Task, MachineSlot) bool, scopeDegraded bool) (int, string) {
 	reqName := strings.TrimSpace(t.Machine)
 	runtime := effectiveAgentType(t.AgentType)
 	bestIdx := -1
@@ -455,6 +481,8 @@ func pickMachineSlot(machines []MachineSlot, t *Task, cooling map[hookHost]bool,
 	foundOnline := false
 	foundHealthy := false
 	foundUsable := false
+	foundRepoEligible := false
+	foundReachable := false
 
 	for i, m := range machines {
 		if !m.matches(reqName) {
@@ -469,14 +497,23 @@ func pickMachineSlot(machines []MachineSlot, t *Task, cooling map[hookHost]bool,
 			continue
 		}
 		foundUsable = true
-		if !m.Degraded && m.MaxSlots > 0 {
+		if machineExcludedByRepoError(t, m.Name) {
+			continue
+		}
+		foundRepoEligible = true
+		if launcherReady != nil && !launcherReady(t, m) {
+			continue
+		}
+		foundReachable = true
+		degraded := scopeDegraded && m.Degraded
+		if !degraded && m.MaxSlots > 0 {
 			foundHealthy = true
 		}
 		if m.FreeSlots() <= 0 {
 			continue
 		}
 		penalty := m.LoadRatio()
-		if m.Degraded {
+		if degraded {
 			penalty += 10.0
 		}
 		for _, att := range t.Attempts {
@@ -491,13 +528,13 @@ func pickMachineSlot(machines []MachineSlot, t *Task, cooling map[hookHost]bool,
 		if worker := t.LastFailedWorker; worker != "" && (strings.EqualFold(m.Name, worker) || strings.HasPrefix(strings.ToLower(worker), strings.ToLower(m.Name)+":")) {
 			penalty += 0.35
 		}
-		if bestIdx < 0 || preferMachineSlot(m, machines[bestIdx], penalty, bestPenalty, lastDispatched) {
+		if bestIdx < 0 || preferMachineSlotWhere(m, machines[bestIdx], penalty, bestPenalty, lastDispatched, scopeDegraded) {
 			bestPenalty = penalty
 			bestIdx = i
 		}
 	}
 
-	if bestIdx >= 0 && (!foundHealthy || !machines[bestIdx].Degraded) {
+	if bestIdx >= 0 && (!foundHealthy || !scopeDegraded || !machines[bestIdx].Degraded) {
 		return bestIdx, ""
 	}
 	if reqName != "" && !foundMachine {
@@ -512,12 +549,18 @@ func pickMachineSlot(machines []MachineSlot, t *Task, cooling map[hookHost]bool,
 	if !foundUsable {
 		return -1, "host_hook_cooldown"
 	}
+	if !foundRepoEligible {
+		return -1, "no_repo_eligible_machine"
+	}
+	if !foundReachable {
+		return -1, "no_reachable_launcher"
+	}
 	return -1, "no_free_machine_slots"
 }
 
-func preferMachineSlot(m, best MachineSlot, penalty, bestPenalty float64, lastDispatched map[string]time.Time) bool {
+func preferMachineSlotWhere(m, best MachineSlot, penalty, bestPenalty float64, lastDispatched map[string]time.Time, scopeDegraded bool) bool {
 	// 失败权重可累加超过 10，健康状态仍优先。
-	if m.Degraded != best.Degraded {
+	if scopeDegraded && m.Degraded != best.Degraded {
 		return !m.Degraded
 	}
 	if math.Abs(penalty-bestPenalty) >= 1e-9 {
@@ -536,10 +579,14 @@ func preferMachineSlot(m, best MachineSlot, penalty, bestPenalty float64, lastDi
 
 // DispatchNext plans and leases up to maxCount ready tasks according to the multi-factor schedule plan.
 func (q *Queue) DispatchNext(maxCount int, now time.Time) ([]*Task, []*Attempt, SchedulePlan, error) {
+	return q.dispatchNext(maxCount, now, nil)
+}
+
+func (q *Queue) dispatchNext(maxCount int, now time.Time, launcherReady func(*Task, MachineSlot) bool) ([]*Task, []*Attempt, SchedulePlan, error) {
 	if maxCount <= 0 {
 		maxCount = 1
 	}
-	plan := q.PlanSchedule(now)
+	plan := q.planSchedule(now, launcherReady)
 	if plan.AdmissionMode == AdmissionPausedQuota || len(plan.AdmittedCandidates) == 0 {
 		return nil, nil, plan, nil
 	}
@@ -551,13 +598,13 @@ func (q *Queue) DispatchNext(maxCount int, now time.Time) ([]*Task, []*Attempt, 
 			break
 		}
 		workerID := fmt.Sprintf("%s:worker-%s", cand.TargetMachine, cand.EffectiveTier)
-		t, att, err := q.LeaseTask(cand.TaskID, workerID, cand.TargetMachine, now)
+		t, att, err := q.leaseTaskForTier(cand.TaskID, workerID, cand.TargetMachine, cand.EffectiveTier, now)
 		if err != nil {
 			continue
 		}
 		leasedTasks = append(leasedTasks, t)
 		leasedAttempts = append(leasedAttempts, att)
 	}
-	updatedPlan := q.PlanSchedule(now)
+	updatedPlan := q.planSchedule(now, launcherReady)
 	return leasedTasks, leasedAttempts, updatedPlan, nil
 }

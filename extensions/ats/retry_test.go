@@ -47,6 +47,12 @@ func TestTurnErrorClass(t *testing.T) {
 		{"", "no route to host", "gateway_error"},
 		{"", "dial tcp", "gateway_error"},
 		{"", "i/o timeout", "gateway_error"},
+		{"", "connect EHOSTUNREACH", "gateway_error"},
+		{"", "network is unreachable", "gateway_error"},
+		{"", "FAILED_PRECONDITION (code 400): User location is not supported for the API use.", "gateway_error"},
+		{"", "location is not supported", "gateway_error"},
+		{"", "region is not supported", "gateway_error"},
+		{"", "Model request failed: region is not supported", "gateway_error"},
 		// Words that only look like the above.
 		{"", "the limited edition build failed to generate", "task_failed"},
 		{"", "could not read the author field of the commit", "task_failed"},

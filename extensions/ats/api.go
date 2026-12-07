@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -229,6 +230,8 @@ type taskBrief struct {
 	Priority      string     `json:"priority,omitempty"`
 	Permission    string     `json:"permission_profile,omitempty"`
 	AgentType     string     `json:"agent_type,omitempty"`
+	Machine       string     `json:"machine,omitempty"`
+	HoldReason    string     `json:"hold_reason,omitempty"`
 	AttemptNo     int        `json:"attempt_no,omitempty"`
 	Phase         string     `json:"phase,omitempty"`
 	RunsOn        string     `json:"runs_on,omitempty"`
@@ -239,9 +242,10 @@ type taskBrief struct {
 }
 
 // briefTask is the short form of v. withTodo is false for a list of one to-do's tasks, which all have its id.
-func briefTask(v taskView, withTodo bool) taskBrief {
-	b := taskBrief{ID: v.ID, Title: v.Title, State: v.State, FailureReason: v.FailureReason, Phase: v.Phase, RunsOn: v.RunsOn,
-		Waiting: v.Waiting, NotBefore: v.NotBefore, SubmittedAt: v.SubmittedAt, FinishedAt: v.FinishedAt}
+func briefTask(v taskView, withTodo bool, holdReason string) taskBrief {
+	b := taskBrief{ID: v.ID, Title: v.Title, State: v.State, FailureReason: v.FailureReason, Machine: v.Machine,
+		HoldReason: holdReason, Phase: v.Phase, RunsOn: v.RunsOn, Waiting: v.Waiting, NotBefore: v.NotBefore,
+		SubmittedAt: v.SubmittedAt, FinishedAt: v.FinishedAt}
 	if v.State == StateSucceeded || v.Verdict != VerdictUnverified {
 		b.Verdict = v.Verdict
 	}
@@ -307,15 +311,44 @@ func (a *atsApp) listTasks(w http.ResponseWriter, r *http.Request) {
 		tasks = tasks[:limit]
 		out["next"] = taskCursor(tasks[limit-1])
 	}
+	a.mu.Lock()
+	d, cfg := a.disp, a.cfg
+	a.mu.Unlock()
+	var ready func(*Task, MachineSlot) bool
+	if d != nil {
+		ready = d.taskLauncherReady(cfg)
+	}
+	plan := q.planSchedule(a.now(), ready)
+	holds := make(map[string]string, len(plan.DeferredCandidates))
+	for _, c := range plan.DeferredCandidates {
+		if c.HoldReason != "" {
+			holds[c.TaskID] = c.HoldReason
+		}
+	}
 	views := make([]any, 0, len(tasks))
 	for _, t := range tasks {
 		if v := viewTask(t, promptNone); full {
 			views = append(views, v)
 		} else {
-			views = append(views, briefTask(v, f.TodoID == ""))
+			views = append(views, briefTask(v, f.TodoID == "", holds[t.ID]))
 		}
 	}
-	plan := q.PlanSchedule(a.now())
+	machinesOut := make([]map[string]any, 0, len(plan.Machines))
+	for _, m := range plan.Machines {
+		entry := map[string]any{
+			"name":    m.Name,
+			"online":  m.Online,
+			"running": m.RunningSlots,
+			"max":     m.MaxSlots,
+		}
+		if m.Title != "" {
+			entry["title"] = m.Title
+		}
+		if m.Degraded {
+			entry["degraded"] = true
+		}
+		machinesOut = append(machinesOut, entry)
+	}
 	out["tasks"] = views
 	out["scheduler"] = map[string]any{
 		"admission":           plan.AdmissionMode,
@@ -324,6 +357,7 @@ func (a *atsApp) listTasks(w http.ResponseWriter, r *http.Request) {
 		"counts_by_state":     plan.CountsByState,
 		"queued_by_priority":  plan.QueuedByPriority,
 		"computers":           len(plan.Machines),
+		"machines":            machinesOut,
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -491,10 +525,29 @@ func (a *atsApp) postTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	res, err := a.q().Enqueue(in)
+	q := a.q()
+	res, err := q.Enqueue(in)
 	if err != nil {
 		writeError(w, err)
 		return
+	}
+	status := http.StatusCreated
+	if !res.Created {
+		status = http.StatusOK
+	}
+	resp := map[string]any{"created": res.Created, "task": viewTask(res.Task, promptNone)}
+	if res.Created {
+		machines := q.Machines()
+		var warnings []string
+		if warn := pinnedMachineFullWarning(machines, res.Task.Machine); warn != "" {
+			warnings = append(warnings, warn)
+		}
+		if warn := unmatchedLauncherWarning(machines, res.Task.Launcher); warn != "" {
+			warnings = append(warnings, warn)
+		}
+		if len(warnings) > 0 {
+			resp["warning"] = strings.Join(warnings, "; ")
+		}
 	}
 	a.mu.Lock()
 	d := a.disp
@@ -502,11 +555,72 @@ func (a *atsApp) postTask(w http.ResponseWriter, r *http.Request) {
 	if d != nil {
 		d.poke()
 	}
-	status := http.StatusCreated
-	if !res.Created {
-		status = http.StatusOK
+	writeJSON(w, status, resp)
+}
+
+func unmatchedLauncherWarning(machines []MachineSlot, spec string) string {
+	spec = strings.TrimSpace(spec)
+	if spec == "" || len(machines) == 0 {
+		return ""
 	}
-	writeJSON(w, status, map[string]any{"created": res.Created, "task": viewTask(res.Task, promptNone)})
+	parts := strings.FieldsFunc(spec, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n'
+	})
+	hasDefault := false
+	var keys []string
+	for _, entry := range parts {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			hasDefault = true
+			continue
+		}
+		if k = strings.TrimSpace(k); k != "" {
+			keys = append(keys, k)
+		}
+	}
+	if hasDefault || len(keys) == 0 {
+		return ""
+	}
+	for _, k := range keys {
+		for _, m := range machines {
+			if m.matches(k) {
+				return ""
+			}
+		}
+	}
+	return "launcher_keys_unmatched: " + strings.Join(keys, ", ")
+}
+
+func pinnedMachineFullWarning(machines []MachineSlot, reqMachine string) string {
+	target := strings.TrimSpace(reqMachine)
+	if target == "" || len(machines) == 0 {
+		return ""
+	}
+	pinnedFull := false
+	var freeOthers []string
+	for _, m := range machines {
+		if !m.Online {
+			continue
+		}
+		if m.matches(target) {
+			if m.FreeSlots() > 0 {
+				return ""
+			}
+			pinnedFull = true
+			continue
+		}
+		if free := m.FreeSlots(); free > 0 {
+			freeOthers = append(freeOthers, fmt.Sprintf("%s(%d)", m.Name, free))
+		}
+	}
+	if !pinnedFull || len(freeOthers) == 0 {
+		return ""
+	}
+	return "machine_full_others_free: " + strings.Join(freeOthers, ", ")
 }
 
 // enqueueInput checks a request to queue a task. A task always belongs to a to-do, runs in a repository under a
@@ -547,11 +661,34 @@ func (a *atsApp) enqueueInput(req enqueueRequest) (EnqueueInput, error) {
 			return EnqueueInput{}, badRequest("invalid_tags", "the %s label is set from todo_id", PersonaTodoLabel)
 		}
 	}
+	launcher := req.Launcher
+	if agent := strings.ToLower(strings.TrimSpace(req.AgentType)); (agent == "agy" || agent == AgentCodex) &&
+		!strings.ContainsFunc(req.Launcher, func(r rune) bool { return r < 0x20 || r == 0x7f }) &&
+		strings.EqualFold(strings.TrimSpace(req.Launcher), agent) {
+		// Passing launcher=agy / launcher=codex is redundant and would otherwise be treated as an override.
+		launcher = ""
+	}
+	if machine := strings.TrimPrefix(strings.TrimSpace(req.Machine), "machine="); machine != "" {
+		if q := a.q(); q != nil {
+			machines := q.Machines()
+			if len(machines) > 0 && !slices.ContainsFunc(machines, func(m MachineSlot) bool { return m.matches(machine) }) {
+				names := make([]string, 0, len(machines))
+				for _, m := range machines {
+					if m.Title != "" && !strings.EqualFold(m.Title, m.Name) {
+						names = append(names, m.Name+"("+m.Title+")")
+					} else {
+						names = append(names, m.Name)
+					}
+				}
+				return EnqueueInput{}, badRequest("unknown_machine", "machine %q is not registered (%s)", machine, strings.Join(names, ", "))
+			}
+		}
+	}
 	return EnqueueInput{
 		IdempotencyKey: strings.TrimSpace(req.IdempotencyKey), Title: strings.TrimSpace(req.Title), Prompt: req.Prompt,
 		Repo: repo, BaseSHA: req.Ref, QoS: strings.TrimSpace(req.QoS), Pool: strings.TrimSpace(req.Pool),
 		Priority: req.Priority, Difficulty: req.Difficulty, ModelTier: req.ModelTier, Machine: req.Machine, AgentType: req.AgentType,
-		Model: req.Model, Launcher: req.Launcher,
+		Model: req.Model, Launcher: launcher,
 		AcceptanceCommand: req.Acceptance, PermissionProfile: req.PermissionProfile, Labels: req.Labels, Tags: req.Tags,
 		Source:      AssistantSource,
 		ExternalRef: &ExternalRef{System: AssistantSource, ID: PersonaSystemID, Conversation: todo},

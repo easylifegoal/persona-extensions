@@ -357,10 +357,11 @@ func resolveCommit(ctx context.Context, repo, ref string) (string, error) {
 	if err != nil || strings.TrimSpace(remotes) == "" {
 		return "", fmt.Errorf("ref_not_found: %s names no commit in the repository", ref)
 	}
-	_, _ = git(ctx, repo, "fetch", "--all", "--prune", "--quiet")
+	_, fetchAllErr := git(ctx, repo, "fetch", "--all", "--prune", "--quiet")
 	if sha, err := git(ctx, repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil && sha != "" {
 		return sha, nil
 	}
+	var targetedFetchErr error
 	if ref != "HEAD" {
 		// 禁用远端的引用映射，使定向 fetch 只记录 FETCH_HEAD。
 		if _, ferr := git(ctx, repo, "fetch", "--no-tags", "--quiet", "--refmap=", "origin", "--", ref); ferr == nil {
@@ -370,7 +371,15 @@ func resolveCommit(ctx context.Context, repo, ref string) (string, error) {
 			if sha, err := git(ctx, repo, "rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}"); err == nil && sha != "" {
 				return sha, nil
 			}
+		} else {
+			targetedFetchErr = ferr
 		}
+	}
+	if fetchAllErr != nil && targetedFetchErr != nil {
+		return "", fmt.Errorf("fetch_failed: %w", targetedFetchErr)
+	}
+	if fetchAllErr != nil && ref == "HEAD" {
+		return "", fmt.Errorf("fetch_failed: %w", fetchAllErr)
 	}
 	return "", fmt.Errorf("ref_not_found: %s names no commit in the repository", ref)
 }

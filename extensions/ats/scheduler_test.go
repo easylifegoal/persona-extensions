@@ -220,3 +220,71 @@ func TestScheduleRemembersAllFailedMachines(t *testing.T) {
 		now = *got.NotBefore
 	}
 }
+
+func TestSchedulerDegradedScopedAndLauncherReadyFilter(t *testing.T) {
+	q := newTestQueue(t, DefaultQueueConfig())
+	if err := q.SetMachines([]MachineSlot{
+		{Name: "node-1", Title: "m1", Online: true, MaxSlots: 1},
+		{Name: "node-4", Title: "m4", Online: true, Degraded: true, MaxSlots: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	occupy := mustEnqueue(t, q, EnqueueInput{Title: "occupy-node-1", Machine: "node-1"})
+	if _, _, err := q.LeaseTask(occupy.ID, "worker-1", "node-1", testStart); err != nil {
+		t.Fatal(err)
+	}
+	defaultClaude := mustEnqueue(t, q, EnqueueInput{Title: "default-claude", AgentType: AgentClaude})
+	agyTask := mustEnqueue(t, q, EnqueueInput{Title: "agy-task", AgentType: "agy"})
+	customClaude := mustEnqueue(t, q, EnqueueInput{Title: "custom-claude", AgentType: AgentClaude, Launcher: "m4=studio-launcher"})
+
+	plan := q.planSchedule(testStart, nil)
+	admitted := map[string]string{}
+	for _, c := range plan.AdmittedCandidates {
+		admitted[c.TaskID] = c.TargetMachine
+	}
+	if admitted[agyTask.ID] != "node-4" {
+		t.Fatalf("agy task should ignore global Claude Degraded, admitted=%v", admitted)
+	}
+	if admitted[customClaude.ID] != "node-4" {
+		t.Fatalf("custom launcher task should ignore global Claude Degraded, admitted=%v", admitted)
+	}
+	if _, ok := admitted[defaultClaude.ID]; ok {
+		t.Fatalf("default Claude task should skip Degraded node-4 when node-1 is full, admitted=%v", admitted)
+	}
+
+	held := map[string]string{}
+	for _, c := range plan.DeferredCandidates {
+		held[c.TaskID] = c.HoldReason
+	}
+	if held[defaultClaude.ID] != "no_free_machine_slots" {
+		t.Fatalf("defaultClaude hold_reason = %q, want no_free_machine_slots", held[defaultClaude.ID])
+	}
+
+	// launcherReady=false on node-4 hard-excludes free node-4 while waiting on full reachable node-1.
+	planBlockedNode4 := q.planSchedule(testStart, func(_ *Task, slot MachineSlot) bool {
+		return slot.Name != "node-4"
+	})
+	if len(planBlockedNode4.AdmittedCandidates) != 0 {
+		t.Fatalf("expected 0 admitted when launcherReady blocks node-4, got %+v", planBlockedNode4.AdmittedCandidates)
+	}
+	heldNode4 := map[string]string{}
+	for _, c := range planBlockedNode4.DeferredCandidates {
+		heldNode4[c.TaskID] = c.HoldReason
+	}
+	if heldNode4[agyTask.ID] != "no_free_machine_slots" || heldNode4[customClaude.ID] != "no_free_machine_slots" {
+		t.Fatalf("expected no_free_machine_slots while waiting on full reachable node-1, got %+v", heldNode4)
+	}
+
+	// When no reachable launcher exists on any online machine, hold_reason reports no_reachable_launcher.
+	planAllBlocked := q.planSchedule(testStart, func(_ *Task, _ MachineSlot) bool { return false })
+	if len(planAllBlocked.AdmittedCandidates) != 0 {
+		t.Fatalf("expected 0 admitted when no launcher is reachable, got %+v", planAllBlocked.AdmittedCandidates)
+	}
+	heldAll := map[string]string{}
+	for _, c := range planAllBlocked.DeferredCandidates {
+		heldAll[c.TaskID] = c.HoldReason
+	}
+	if heldAll[agyTask.ID] != "no_reachable_launcher" || heldAll[customClaude.ID] != "no_reachable_launcher" {
+		t.Fatalf("expected no_reachable_launcher holds, got %+v", heldAll)
+	}
+}

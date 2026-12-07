@@ -26,13 +26,13 @@ var tokenBudgets = map[string]struct{ Bytes, Tokens int }{
 	"skill.desc": {205, 100},
 	"gate.desc":  {125, 52},
 	// Read once per skill load: SKILL.md without its frontmatter (the description is counted in skill.desc).
-	"skill.body": {3996, 1662},
+	"skill.body": {4375, 1811},
 
 	// HTTP API answers.
-	"list.todo":        {859, 238},
-	"list.all":         {4781, 1373},
-	"list.full":        {9354, 2516},
-	"list.page2":       {1514, 437},
+	"list.todo":        {982, 269},
+	"list.all":         {5018, 1432},
+	"list.full":        {9439, 2537},
+	"list.page2":       {1637, 467},
 	"task.get":         {1617, 498},
 	"task.full":        {3353, 1080},
 	"evidence":         {1703, 473},
@@ -43,8 +43,8 @@ var tokenBudgets = map[string]struct{ Bytes, Tokens int }{
 
 	// Flows. composite: skill body + list + get + evidence (4 calls). flow.list_evidence: skill body + list +
 	// evidence, the common "is it done" path of the skill's rule 2 (3 calls).
-	"composite":          {8175, 2871},
-	"flow.list_evidence": {6558, 2373},
+	"composite":          {8677, 3050},
+	"flow.list_evidence": {7060, 2552},
 
 	// Written back to the to-do: question, choice and reason, as its reader sees them.
 	"wb.pass":       {630, 253},

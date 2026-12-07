@@ -773,3 +773,31 @@ func TestOutcomeIsWrittenToTheTodoOnce(t *testing.T) {
 		t.Fatal("a writer without the todos.write scope says it may write")
 	}
 }
+
+func TestEnqueueAndLeaseRollbackOnSaveError(t *testing.T) {
+	q := newTestQueue(t, DefaultQueueConfig())
+	queued := mustEnqueue(t, q, EnqueueInput{Title: "Will fail lease save"})
+
+	badPath := filepath.Join(t.TempDir(), "missing", "tasks.json")
+	orig := q.dataFile
+	q.dataFile = badPath
+
+	if _, err := q.Enqueue(EnqueueInput{Title: "Will fail enqueue save", Prompt: "Do the thing"}); err == nil {
+		t.Fatal("expected Enqueue to fail when dataFile dir does not exist")
+	}
+	if tasks, err := q.ListTasks(TaskFilter{}); err != nil || len(tasks) != 1 || tasks[0].ID != queued.ID {
+		t.Errorf("Enqueue left dirty task after save failure: %+v %v", tasks, err)
+	}
+
+	if _, _, err := q.LeaseTask(queued.ID, "worker-1", testMachine, testStart); err == nil {
+		t.Fatal("expected LeaseTask to fail when dataFile dir does not exist")
+	}
+	q.dataFile = orig
+	got, err := q.GetTask(queued.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != StateQueued || got.AttemptNo != 0 || got.FenceToken != 0 || len(got.Attempts) != 0 {
+		t.Fatalf("LeaseTask left dirty in-memory state after save failure: %+v", got)
+	}
+}

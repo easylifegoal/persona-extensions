@@ -1210,3 +1210,11 @@ func TestQueueEmptyDetailFilterSearchAndBadge(t *testing.T) {
 	}
 	checked(t, res.View)
 }
+
+func TestLaunchersForSpecMatchesDisplayName(t *testing.T) {
+	got := launchersForSpec("fallback,studio=local,m1=remote|lan", "node-abc", "Studio")
+	want := []string{"local", "fallback"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("launchersForSpec with hub ID + display name = %v, want %v", got, want)
+	}
+}
