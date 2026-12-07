@@ -1415,6 +1415,12 @@ func (c *Curator) keepObservation(u *Unit, o schema.Observation, r observation, 
 		run.Counts["obs_rejected:"+r.rej]++
 		return
 	}
+	if c.applicabilityMergeMode() == ApplicabilityMergeOn && r.e != nil && nv.Vt != nil && r.e.Vt == nil {
+		// Ensure incoming valid-time bounds are placed on the incoming sighting
+		// before Observe runs applicability merge judgment.
+		vt := *nv.Vt
+		r.e.Vt = &vt
+	}
 	id := c.Observe(r.e, run.ID)
 	if id == "" {
 		run.Counts["obs_tombstoned"]++
@@ -1425,8 +1431,9 @@ func (c *Curator) keepObservation(u *Unit, o schema.Observation, r observation, 
 	// evidence but does not own envelope conflict resolution (the settle_v2
 	// switch and Succeed/fuse logic are WP-1.4). Fill kind/vt/qual only where
 	// the stored entry still lacks them, so the contract fields reach updated
-	// entries too; an existing envelope is never overwritten here. The
-	// observation-level chg/unc flags travel with the appended evidence rows.
+	// entries too; an existing envelope is never overwritten here. Under
+	// applicability_merge=on, Vt is decided prior to merge and never back-filled
+	// onto an existing host afterward.
 	c.fillExtractV2Envelope(id, nv)
 	run.Counts["obs_kept"]++
 	run.Counts["obs:"+facet]++
@@ -1435,6 +1442,8 @@ func (c *Curator) keepObservation(u *Unit, o schema.Observation, r observation, 
 // fillExtractV2Envelope back-fills missing WP-1.3 envelope fields on a stored
 // entry after a sighting merge. It is conservative first-writer-wins and never
 // changes an existing kind/vt/qual (that is settlement semantics, WP-1.4).
+// Under applicability_merge=on, Vt is never back-filled onto a host after merge
+// so a later bounded sighting cannot retroactively expire an unbounded host.
 //
 // Every write goes through c.mutateEntry (store.MutateEntry): when a COW
 // snapshot has been published and the entry belongs to a published generation
@@ -1453,7 +1462,7 @@ func (c *Curator) fillExtractV2Envelope(id string, nv extractObsNorm) {
 	// Read-only need check against the current map pointer; the actual write
 	// target is the COW-writable copy returned by mutateEntry.
 	needKind := nv.Kind != "" && existing.Kind == ""
-	needVT := nv.Vt != nil && existing.Vt == nil
+	needVT := c.applicabilityMergeMode() != ApplicabilityMergeOn && nv.Vt != nil && existing.Vt == nil
 	needQual := nv.Qual != "" && existing.Qual == ""
 	if !needKind && !needVT && !needQual {
 		return

@@ -250,7 +250,7 @@ func TestApplicabilityMergeCurateBaselineGolden(t *testing.T) {
 		c.Now = func() time.Time { return fixedNow }
 		id1 := c.Observe(&entry.Entry{
 			Facet: entry.Interaction, Grain: entry.Action, Text: "Attach rollback steps before config edits",
-			Scopes: []entry.Scope{{Kind: entry.ScopeProject, Name: "WorkspaceAlpha"}},
+			Scopes:   []entry.Scope{{Kind: entry.ScopeProject, Name: "WorkspaceAlpha"}},
 			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/obs-1", Day: "2026-11-10", Workspace: "WorkspaceAlpha", Who: entry.WhoSelf, Role: "user", Quote: "Attach rollback steps before config edits"}},
 		}, "run-obs-1")
 		id2 := c.Observe(&entry.Entry{
