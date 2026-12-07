@@ -14,7 +14,7 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
+	settlepkg "github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -350,9 +350,9 @@ func patternHasExplicitUnlimitedPlace(st *store.State, ids []string) bool {
 			continue
 		}
 		legacyDefault := hasGlobalScope(e.Scopes) && !entryHasExplicitGlobal(e)
-		in := settle.ApplicabilityFromEntry(e, legacyDefault, nil, nil)
-		app := settle.ComputeApplicability(in)
-		if app.Place.Value == settle.TriUnlimited {
+		in := settlepkg.ApplicabilityFromEntry(e, legacyDefault, nil, nil)
+		app := settlepkg.ComputeApplicability(in)
+		if app.Place.Value == settlepkg.TriUnlimited {
 			return true
 		}
 	}

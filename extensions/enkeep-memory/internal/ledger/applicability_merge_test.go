@@ -41,13 +41,25 @@ func TestApplicabilityMergeLedgerCompactsPreserveConditions(t *testing.T) {
 			Origin:    OriginUserAuthored,
 			FirstSeen: "2026-11-12", LastEvidenceAt: "2026-12-02",
 		}
+		s.Rules["lr-cond-3"] = &LedgerRule{
+			ID:        "lr-cond-3",
+			Kind:      KindRule,
+			Scope:     "global",
+			Status:    StatusActive,
+			Text:      "In chat channels when the user asks for an update, reply directly in-channel with full conclusions and evidence rather than pointing only to local files.",
+			Exception: "Attachments larger than 2 MB may be sent as a file link alongside the summary.",
+			Origin:    OriginUserAuthored,
+			FirstSeen: "2026-11-12", LastEvidenceAt: "2026-12-02",
+		}
 		var seenPrompt string
+		longPreservingCompact := "In chat channels when asked for an update, reply directly in-channel with full conclusions and evidence (except >2 MB attachments sent as a file link alongside the summary)."
 		m := &rawMapModel{fn: func(_ context.Context, _ int, r model.Request, _ mapInput) (string, error) {
 			seenPrompt = r.System
 			out := mapOutput{
 				Compacts: []mapCompact{
 					{RuleID: "lr-cond-1", CompactText: "Present a rollback plan first."},
 					{RuleID: "lr-cond-2", CompactText: "In chat channels, reply directly with full conclusions and evidence (except >2 MB files sent as link plus summary)."},
+					{RuleID: "lr-cond-3", CompactText: longPreservingCompact},
 				},
 			}
 			b, _ := json.Marshal(out)
@@ -67,8 +79,12 @@ func TestApplicabilityMergeLedgerCompactsPreserveConditions(t *testing.T) {
 			t.Fatalf("lr-cond-1 lost condition or exception: %q", r1)
 		}
 		r2 := s.Rules["lr-cond-2"].CompactText
-		if strings.HasSuffix(r2, "…") || !strings.Contains(r2, "link plus summary") {
-			t.Fatalf("lr-cond-2 was truncated: %q", r2)
+		if strings.HasSuffix(r2, "…") || !strings.Contains(r2, "asks for an update") || !strings.Contains(r2, "2 MB") {
+			t.Fatalf("lr-cond-2 lost condition or was truncated: %q", r2)
+		}
+		r3 := s.Rules["lr-cond-3"].CompactText
+		if r3 != longPreservingCompact {
+			t.Fatalf("lr-cond-3 long condition-preserving compact should stay verbatim without 80-rune truncation:\ngot:  %q\nwant: %q", r3, longPreservingCompact)
 		}
 	}
 

@@ -143,13 +143,23 @@ func TestApplicabilityMergeScopeAndSettleE1(t *testing.T) {
 		return c.St.S.Entries[into.ID]
 	}
 
-	// 1. Seed workspace + defaulted global (both orders) -> keeps workspace, E1 Place != TriUnlimited.
+	behaviorWS := func(id, ws string) *entry.Entry {
+		return &entry.Entry{
+			ID: id, Facet: entry.Interaction, Grain: entry.Action,
+			Text: "Keep handbook notes in " + ws, Status: entry.Stable, Origin: entry.Behavior,
+			Scopes: []entry.Scope{{Kind: entry.ScopeProject, Name: ws}},
+			First:  "2026-11-01", Last: "2026-11-01", Count: 1,
+			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/" + id, Day: "2026-11-01", Workspace: ws, Who: entry.WhoSelf, Role: "user", Quote: "Keep handbook notes"}},
+		}
+	}
+
+	// 1. Seed/behavior workspace + defaulted global (both merge orders) -> keeps workspace, E1 Place != TriUnlimited.
 	for _, tc := range []struct {
 		name       string
 		into, from *entry.Entry
 	}{
 		{"seed_then_defaulted", seedWS("a1", "WorkspaceAlpha"), defaultedGlobal("b1")},
-		{"defaulted_then_seed", defaultedGlobal("b2"), seedWS("a2", "WorkspaceAlpha")},
+		{"defaulted_then_behavior_ws", defaultedGlobal("b2"), behaviorWS("a2", "WorkspaceAlpha")},
 	} {
 		got := mergeInOn(tc.into, tc.from)
 		if hasGlobalScope(got.Scopes) {
@@ -162,6 +172,13 @@ func TestApplicabilityMergeScopeAndSettleE1(t *testing.T) {
 		if app.Place.Value == settle.TriUnlimited {
 			t.Fatalf("%s: E1 Place.Value = %q, must not be unlimited", tc.name, app.Place.Value)
 		}
+	}
+	// Verify accumulateScopesScoped directly is order-independent even for seed + defaulted.
+	if s1, d1 := accumulateScopesScoped(scopePartyOf(seedWS("p1", "WorkspaceAlpha")), scopePartyOf(defaultedGlobal("p2"))); hasGlobalScope(s1) || d1 {
+		t.Fatalf("seed+defaulted accumulateScopesScoped = (%+v, %v)", s1, d1)
+	}
+	if s2, d2 := accumulateScopesScoped(scopePartyOf(defaultedGlobal("p3")), scopePartyOf(seedWS("p4", "WorkspaceAlpha"))); hasGlobalScope(s2) || d2 {
+		t.Fatalf("defaulted+seed accumulateScopesScoped = (%+v, %v)", s2, d2)
 	}
 
 	// 2. Seed workspace + pre-daily/21 behavior global -> keeps workspace, E1 Place != TriUnlimited;
@@ -204,7 +221,7 @@ func TestApplicabilityMergeScopeAndSettleE1(t *testing.T) {
 		into, from *entry.Entry
 	}{
 		{"seed_then_explicit", seedWS("a5", "ProjectAlpha"), explicitGlobal("b5")},
-		{"explicit_then_seed", explicitGlobal("b6"), seedWS("a6", "ProjectAlpha")},
+		{"explicit_then_behavior_ws", explicitGlobal("b6"), behaviorWS("a6", "ProjectAlpha")},
 	} {
 		got := mergeInOn(tc.into, tc.from)
 		if !hasGlobalScope(got.Scopes) || !hasConcreteScope(got.Scopes) {
@@ -474,8 +491,14 @@ func TestApplicabilityMergeThresholdsAndShadowReport(t *testing.T) {
 				Vt: &entry.ValidTime{F: "2026-12-20", P: entry.VTPrecDay, B: entry.VTBasisStated},
 			},
 			{
-				ID: "th-validto-exp", Facet: entry.Workflow, Grain: entry.Action, Type: "process",
+				ID: "th-workflow-exp", Facet: entry.Workflow, Grain: entry.Action, Type: "process",
 				Text: "Freeze schema migrations until Dec 1", Status: entry.Stable,
+				Origin: entry.SelfReport, First: "2026-11-01", Last: "2026-11-01", Count: 1,
+				Vt: &entry.ValidTime{F: "2026-11-01", T: "2026-12-01", P: entry.VTPrecDay, B: entry.VTBasisStated},
+			},
+			{
+				ID: "th-validto-exp", Facet: entry.Workflow, Grain: entry.Action, Type: "process",
+				Text: "Legacy ValidTo migration freeze until Dec 1", Status: entry.Stable,
 				Origin: entry.SelfReport, First: "2026-11-01", Last: "2026-11-01", Count: 1,
 				ValidFrom: "2026-11-01", ValidTo: "2026-12-01",
 			},
@@ -503,6 +526,7 @@ func TestApplicabilityMergeThresholdsAndShadowReport(t *testing.T) {
 		}
 	}
 	checkOn("th-guard-exp", entry.Retired)
+	checkOn("th-workflow-exp", entry.Retired)
 	checkOn("th-validto-exp", entry.Retired)
 	checkOn("th-future-vt", entry.Candidate)
 	checkOn("th-guard-open", entry.Stable)

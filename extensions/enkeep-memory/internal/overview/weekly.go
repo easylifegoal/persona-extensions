@@ -483,15 +483,6 @@ func (r *Runner) Weekly(ctx context.Context, st *store.State, s *State, week, cu
 // synthesize asks for the principles behind one facet's candidates, grouped into compact cognitive clusters and
 // grounded in user quotes, and writes them into s: a proposal extending an existing principle adds its members there.
 func (r *Runner) synthesize(ctx context.Context, st *store.State, s *State, run *Run, f entry.Facet, cands []candidate, cutoff, now string) ([]string, error) {
-	mode := r.applicabilityMergeMode()
-	preExistingIDs := map[string]bool{}
-	preExistingUsed := map[string]bool{}
-	for id, p := range s.Patterns {
-		preExistingIDs[id] = true
-		if p != nil && p.Used() {
-			preExistingUsed[id] = true
-		}
-	}
 	var touched []string
 	batches := clusterCandidates(cands)
 	for _, batch := range batches {

@@ -59,7 +59,8 @@ func TestApplicabilityMergeContractsPromptSelection(t *testing.T) {
 		return model.Response{Text: `{"contracts":[]}`, Model: "stub"}, nil
 	})
 	i1 := action("i1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-14", "show rollback plan before shared config edits")
-	i1.Count = 4
+	i1.Count = 6
+	i1.Flags = []string{"durable"}
 	i1.Leverage = &entry.Leverage{Reach: entry.ReachProject, Horizon: entry.HorizonLasting}
 	st := state(i1)
 
@@ -154,10 +155,12 @@ func TestApplicabilityMergeSingleSceneOrdinaryBehaviorGapAndExistingPreserved(t 
 
 	// Single-scene ordinary behavior rule (two weeks in ProjectAlpha only).
 	b1 := action("ord1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-10", "run linter before staging config edits in ProjectAlpha")
-	b1.Count = 4
+	b1.Count = 6
+	b1.Flags = []string{"durable"}
 	b1.Leverage = &entry.Leverage{Reach: entry.ReachProject, Horizon: entry.HorizonLasting}
 	b2 := action("ord2", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-24", "check linter output before ProjectAlpha config edits")
-	b2.Count = 3
+	b2.Count = 6
+	b2.Flags = []string{"durable"}
 	b2.Leverage = &entry.Leverage{Reach: entry.ReachProject, Horizon: entry.HorizonLasting}
 
 	// Existing single-scene used pattern (already in overview-state.json before switch).
@@ -308,10 +311,12 @@ func TestApplicabilityMergeOverviewShadowCounts(t *testing.T) {
 
 	// Single-scene ordinary behavior rule passing legacy gate via 2 weeks.
 	b1 := action("sh1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-10", "check staging metrics first in ProjectAlpha")
-	b1.Count = 4
+	b1.Count = 6
+	b1.Flags = []string{"durable"}
 	b1.Leverage = &entry.Leverage{Reach: entry.ReachProject, Horizon: entry.HorizonLasting}
 	b2 := action("sh2", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-24", "verify staging metrics before ProjectAlpha deploy")
-	b2.Count = 3
+	b2.Count = 6
+	b2.Flags = []string{"durable"}
 	b2.Leverage = &entry.Leverage{Reach: entry.ReachProject, Horizon: entry.HorizonLasting}
 
 	// Single-scene user-owned rule (direct_carried).

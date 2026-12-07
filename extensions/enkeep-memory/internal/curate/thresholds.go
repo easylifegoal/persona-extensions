@@ -239,7 +239,7 @@ func SettleWithMode(s *store.State, e *entry.Entry, t Tally, today, mode string)
 // (matching settle_v2); already-Stable entries without a reached end or recent
 // counter-examples remain Stable.
 func settleScoped(s *store.State, e *entry.Entry, t Tally, today string) (Decision, bool) {
-	if e.Status == entry.Retired || !e.Live() && e.Status != "" {
+	if e.Status == entry.Retired || e.Deleted || e.MergedInto != "" {
 		return Decision{e.Status, "not live"}, false
 	}
 	if EntryAllHistoryEvidence(e) {
@@ -258,6 +258,9 @@ func settleScoped(s *store.State, e *entry.Entry, t Tally, today string) (Decisi
 				return Decision{Status: entry.Candidate, Why: "valid-time start not yet reached"}, false
 			}
 		}
+	}
+	if !e.Live() && e.Status != "" {
+		return Decision{e.Status, "not live"}, false
 	}
 
 	clock := entry.ClockOf(e)
