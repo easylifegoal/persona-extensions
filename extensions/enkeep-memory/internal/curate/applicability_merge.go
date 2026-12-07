@@ -337,6 +337,11 @@ func entryHasDirectUserEvidence(e *entry.Entry) bool {
 //   - extracted at daily/21+ with at least one direct human user evidence row;
 //   - ScopeGlobal coexists with concrete scopes (which can only result from an
 //     explicit-global union under applicability_merge=on, never legacy collapse).
+func originVersionDailyAtLeast(originVersion string, n int) bool {
+	prompt, _, _ := strings.Cut(strings.TrimSpace(originVersion), "@")
+	return schema.DailyAtLeast(prompt, n)
+}
+
 func EntryHasExplicitGlobal(e *entry.Entry) bool {
 	if e == nil || !hasGlobalScope(e.Scopes) || e.ScopeDefaulted || EntryAllHistoryEvidence(e) {
 		return false
@@ -344,7 +349,7 @@ func EntryHasExplicitGlobal(e *entry.Entry) bool {
 	if e.Origin == entry.SelfReport || e.Origin == entry.FromOnboarding || e.Pinned {
 		return true
 	}
-	if schema.DailyAtLeast(e.OriginVersion, 21) && entryHasDirectUserEvidence(e) {
+	if originVersionDailyAtLeast(e.OriginVersion, 21) && entryHasDirectUserEvidence(e) {
 		return true
 	}
 	if hasConcreteScope(e.Scopes) {

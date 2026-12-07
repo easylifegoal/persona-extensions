@@ -10,7 +10,6 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/verify"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
@@ -376,7 +375,7 @@ func mergeSightingDeltaWithMode(c *Curator, old, e *entry.Entry, day string, wit
 	if withScopes {
 		if mode == ApplicabilityMergeOn {
 			old.Scopes, old.ScopeDefaulted = accumulateScopesScoped(oldParty, newParty)
-			if newParty.ExplicitGlobal && !schema.DailyAtLeast(old.OriginVersion, 21) && schema.DailyAtLeast(e.OriginVersion, 21) {
+			if newParty.ExplicitGlobal && !originVersionDailyAtLeast(old.OriginVersion, 21) && originVersionDailyAtLeast(e.OriginVersion, 21) {
 				old.OriginVersion = e.OriginVersion
 			}
 		} else {
@@ -1580,7 +1579,7 @@ func (c *Curator) Merge(fromID, intoID, why, run string) error {
 	}
 	if mode == ApplicabilityMergeOn {
 		into.Scopes, into.ScopeDefaulted = accumulateScopesScoped(intoParty, fromParty)
-		if fromParty.ExplicitGlobal && !schema.DailyAtLeast(into.OriginVersion, 21) && schema.DailyAtLeast(from.OriginVersion, 21) {
+		if fromParty.ExplicitGlobal && !originVersionDailyAtLeast(into.OriginVersion, 21) && originVersionDailyAtLeast(from.OriginVersion, 21) {
 			into.OriginVersion = from.OriginVersion
 		}
 	} else {

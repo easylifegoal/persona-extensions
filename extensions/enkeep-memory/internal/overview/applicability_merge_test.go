@@ -104,9 +104,14 @@ func TestApplicabilityMergeTightenedGate(t *testing.T) {
 	singleExplicitGlobal := action("seg1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-12", "never fabricate measurements anywhere")
 	singleExplicitGlobal.Origin = entry.SelfReport
 	singleExplicitGlobal.Scopes = []entry.Scope{{Kind: entry.ScopeGlobal}}
+	singleDaily21Explicit := action("sd21", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-12", "always show evidence everywhere")
+	singleDaily21Explicit.OriginVersion = "daily/21@ruleset"
+	singleDaily21Explicit.Scopes = []entry.Scope{{Kind: entry.ScopeGlobal}}
+	singleDaily21Explicit.Evidence[0].SessionClass = entry.SessionDirectHuman
+	singleDaily21Explicit.Evidence[0].Authority = entry.AuthDirectSelfStatement
 	crossBeta := action("cb1", entry.Interaction, "ProjectBeta", entry.SrcAsk, "2026-11-22", "summarize risks before edits")
 
-	st := state(singleBehavior, singleBehavior2, singleUserOwned, singleSeed, singleDefaultedGlobal, singleExplicitGlobal, crossBeta)
+	st := state(singleBehavior, singleBehavior2, singleUserOwned, singleSeed, singleDefaultedGlobal, singleExplicitGlobal, singleDaily21Explicit, crossBeta)
 
 	// 1. Hard single-scene contract -> blocked.
 	pHard := &Pattern{ID: "ov:hard", Facet: string(entry.Interaction), Kind: KindContract, Hard: true, EvidenceIDs: []string{"sb1", "sb2"}}
@@ -128,10 +133,14 @@ func TestApplicabilityMergeTightenedGate(t *testing.T) {
 	if g, _, _ := evaluateScopedGate(st, pDef, ""); g != GateScenes {
 		t.Fatalf("single-scene defaulted-global contract gateScoped = %q, want %q", g, GateScenes)
 	}
-	// 5. E1 explicit unlimited single-scene contract -> passes.
+	// 5. E1 explicit unlimited single-scene contract -> passes (both SelfReport and daily/21@ruleset direct-human).
 	pExp := &Pattern{ID: "ov:exp", Facet: string(entry.Interaction), Kind: KindContract, EvidenceIDs: []string{"seg1"}}
 	if g, _, _ := evaluateScopedGate(st, pExp, ""); g != "" {
 		t.Fatalf("explicit-global contract gateScoped = %q, want pass", g)
+	}
+	pExp21 := &Pattern{ID: "ov:exp21", Facet: string(entry.Interaction), Kind: KindContract, EvidenceIDs: []string{"sd21"}}
+	if g, _, _ := evaluateScopedGate(st, pExp21, ""); g != "" {
+		t.Fatalf("daily/21@ruleset explicit-global contract gateScoped = %q, want pass", g)
 	}
 	// 6. Cross-scene contract -> passes.
 	pCross := &Pattern{ID: "ov:cross", Facet: string(entry.Interaction), Kind: KindContract, EvidenceIDs: []string{"sb1", "cb1"}}

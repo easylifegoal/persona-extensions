@@ -319,6 +319,11 @@ func entryHasDirectHumanEvidence(e *entry.Entry) bool {
 	return false
 }
 
+func originVersionDailyAtLeast(originVersion string, n int) bool {
+	prompt, _, _ := strings.Cut(strings.TrimSpace(originVersion), "@")
+	return schema.DailyAtLeast(prompt, n)
+}
+
 // entryHasExplicitGlobal matches curate.EntryHasExplicitGlobal so both packages
 // agree on what counts as a direct user-stated explicit global scope.
 func entryHasExplicitGlobal(e *entry.Entry) bool {
@@ -328,7 +333,7 @@ func entryHasExplicitGlobal(e *entry.Entry) bool {
 	if e.Origin == entry.SelfReport || e.Origin == entry.FromOnboarding || e.Pinned {
 		return true
 	}
-	if schema.DailyAtLeast(e.OriginVersion, 21) && entryHasDirectHumanEvidence(e) {
+	if originVersionDailyAtLeast(e.OriginVersion, 21) && entryHasDirectHumanEvidence(e) {
 		return true
 	}
 	if hasConcreteScope(e.Scopes) {
