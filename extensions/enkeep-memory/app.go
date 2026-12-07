@@ -167,6 +167,7 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	if err != nil {
 		return nil, err
 	}
+	cfg.ApplicabilityMerge = foldConfiguredApplicabilityMerge(cfg.ApplicabilityMerge)
 	info := in.Info()
 	dir := info.DataDir
 	if dir == "" { // a hub always gives one; without it (tests, a remote run) the state lives in a fresh temp dir
@@ -501,6 +502,7 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	if err != nil {
 		return err
 	}
+	cfg.ApplicabilityMerge = foldConfiguredApplicabilityMerge(cfg.ApplicabilityMerge)
 	a.c.SetPauseBackground(cfg.PauseBackground)
 	a.mu.Lock()
 	a.c.Cfg.DailyAt = cfg.DailyAt
@@ -1695,19 +1697,36 @@ var (
 	applicabilityMergeOnFoldedWarn sync.Once
 )
 
+func noteApplicabilityMergeOnFolded() {
+	applicabilityMergeOnFolded.Add(1)
+	applicabilityMergeOnFoldedWarn.Do(func() {
+		log.Printf("enkeep-memory: applicability_merge=on is not available yet; running shadow")
+	})
+}
+
+// foldConfiguredApplicabilityMerge runs a configured applicability_merge on as
+// shadow; any other value is kept as given. The app applies it right after
+// parsing the configuration (at start and on every update), so the curator
+// and every other reader of the configuration get the folded value.
+func foldConfiguredApplicabilityMerge(raw string) string {
+	if curate.NormalizeApplicabilityMerge(raw) != curate.ApplicabilityMergeOn {
+		return raw
+	}
+	noteApplicabilityMergeOnFolded()
+	return curate.ApplicabilityMergeShadow
+}
+
 // applicabilityMergeMode is the applicability_merge the app runs. on is not
-// open yet: written in the configuration or the environment it runs as shadow,
-// so every package the app hands this mode to gets shadow.
+// open yet: the configured value was folded when it was parsed, and an on from
+// the environment is folded here too, so every package the app hands this
+// mode to gets shadow.
 func (a *app) applicabilityMergeMode() string {
 	mode := (curate.Config{}).ApplicabilityMergeMode()
 	if a != nil && a.c != nil {
 		mode = a.c.Cfg.ApplicabilityMergeMode()
 	}
 	if mode == curate.ApplicabilityMergeOn {
-		applicabilityMergeOnFolded.Add(1)
-		applicabilityMergeOnFoldedWarn.Do(func() {
-			log.Printf("enkeep-memory: applicability_merge=on is not available yet; running shadow")
-		})
+		noteApplicabilityMergeOnFolded()
 		return curate.ApplicabilityMergeShadow
 	}
 	return mode

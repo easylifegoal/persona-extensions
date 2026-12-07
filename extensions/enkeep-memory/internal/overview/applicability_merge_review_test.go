@@ -358,6 +358,9 @@ func TestApplicabilityMergeRevivedContractThroughWeekly(t *testing.T) {
 	if p.Created != "2026-09-15T00:00:00Z" {
 		t.Fatalf("revived contract got a new creation time through the weekly pass: %q", p.Created)
 	}
+	if !slices.Contains(p.EvidenceIDs, "rw1") || p.Lifecycle == Retired {
+		t.Fatalf("weekly did not revive the contract: %+v", p)
+	}
 }
 
 // A single-scene pattern the legacy gate lets in (a user-owned contract) and

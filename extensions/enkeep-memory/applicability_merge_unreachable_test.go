@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -39,6 +40,29 @@ func TestApplicabilityMergeAppRunsOnAsShadow(t *testing.T) {
 	overview.SetExitApplicabilityMerge(a.applicabilityMergeMode())
 	if got := overview.ExitClass(st, p); got != off {
 		t.Fatalf("exits configured from configuration on: class %q, off %q", got, off)
+	}
+
+	// Folded where the configuration is parsed, so the curator reads shadow
+	// too: at start and on every update.
+	folded = applicabilityMergeOnFolded.Load()
+	cfg.ApplicabilityMerge = foldConfiguredApplicabilityMerge(cfg.ApplicabilityMerge)
+	if got := cfg.ApplicabilityMergeMode(); got != curate.ApplicabilityMergeShadow {
+		t.Fatalf("folded configuration on: Cfg.ApplicabilityMergeMode() = %q, want shadow", got)
+	}
+	if applicabilityMergeOnFolded.Load() <= folded {
+		t.Fatal("a folded configuration on was not counted")
+	}
+	for _, raw := range []string{curate.ApplicabilityMergeOff, curate.ApplicabilityMergeShadow, ""} {
+		if got := foldConfiguredApplicabilityMerge(raw); got != raw {
+			t.Fatalf("fold changed configured %q to %q", raw, got)
+		}
+	}
+	u := &app{c: &curate.Curator{}}
+	if err := u.UpdateConfig(json.RawMessage(`{"applicability_merge":"on"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := u.c.Cfg.ApplicabilityMergeMode(); got != curate.ApplicabilityMergeShadow {
+		t.Fatalf("configuration update to on: curator mode %q, want shadow", got)
 	}
 
 	t.Setenv(curate.ApplicabilityMergeEnv, curate.ApplicabilityMergeOn)
