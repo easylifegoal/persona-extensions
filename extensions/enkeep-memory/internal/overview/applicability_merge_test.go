@@ -149,6 +149,8 @@ func TestApplicabilityMergeTightenedGate(t *testing.T) {
 	ab1.Origin = entry.SelfReport
 	ab2 := global("ab2", entry.SrcAbout, "2026-11-13", "never invent numbers")
 	ab2.Origin = entry.SelfReport
+	// The same channel and scene, from an entry with no basis of its own.
+	an1 := global("an1", entry.SrcAbout, "2026-11-14", "never guess figures")
 	// First-run answers, account-wide by their channel: a derived basis.
 	ob1 := global("ob1", entry.SrcAsk, "2026-11-12", "never paste secrets into chats")
 	ob1.Origin = entry.FromOnboarding
@@ -185,7 +187,7 @@ func TestApplicabilityMergeTightenedGate(t *testing.T) {
 	be2 := claim("be2", "2026-11-14", "ask before deleting files")
 	cb1 := action("cb1", entry.Interaction, "ProjectBeta", entry.SrcAsk, "2026-11-22", "summarize risks before edits")
 
-	st := state(sb1, sb2, su1, ss1, sdg1, ab1, ab2, ob1, ob2, sd1, sd2, sg1, sg2, be1, be2, cb1)
+	st := state(sb1, sb2, su1, ss1, sdg1, ab1, ab2, an1, ob1, ob2, sd1, sd2, sg1, sg2, be1, be2, cb1)
 	contract := func(id string, ev ...string) *Pattern {
 		return &Pattern{ID: id, Facet: string(entry.Interaction), Kind: KindContract, Hard: true, EvidenceIDs: ev}
 	}
@@ -204,7 +206,7 @@ func TestApplicabilityMergeTightenedGate(t *testing.T) {
 		{"confirmed global seeds of this system, two sources", contract("ov:sd", "sd1", "sd2"), ""},
 		{"stated global behavior is unknown", contract("ov:sg", "sg1", "sg2"), GateScenes},
 		{"behavior claiming everywhere with nothing stored is unknown", contract("ov:be", "be1", "be2"), GateScenes},
-		{"one entry without a basis keeps the scene gate", contract("ov:mix", "ab1", "sg2"), GateScenes},
+		{"one entry without a basis keeps the scene gate", contract("ov:mix", "ab1", "an1"), GateScenes},
 		{"cross scene", contract("ov:cross", "sb1", "cb1"), ""},
 		{"ops runbook", &Pattern{ID: "ov:ops", Facet: string(entry.Tools), Kind: KindOpsRunbook, EvidenceIDs: []string{"sb1"}}, ""},
 	}
