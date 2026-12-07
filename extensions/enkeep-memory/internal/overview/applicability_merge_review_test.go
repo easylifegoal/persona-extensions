@@ -258,56 +258,36 @@ func TestApplicabilityMergeMonthlyWithdrawalRecordsLifecycle(t *testing.T) {
 }
 
 // A retired contract proposed again under on keeps its old evidence and
-// counters (their union with the new members), as the legacy sync does.
+// counters (their union with the new members) at the sync, as the legacy sync
+// does; a later counter-example review recounts counters as it does for any
+// pattern.
 func TestApplicabilityMergeRevivedContractKeepsOldEvidence(t *testing.T) {
 	clearApplicabilityEnv(t)
 	b1 := action("rv1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-10", "run linter before ProjectAlpha config edits")
 	b2 := action("rv2", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-24", "check linter output before ProjectAlpha config edits")
-	for _, b := range []*entry.Entry{b1, b2} {
-		b.Count = 6
-		b.Flags = []string{"durable"}
-		b.Leverage = &entry.Leverage{Reach: entry.ReachProject, Horizon: entry.HorizonLasting}
-	}
 	old := action("rvold", entry.Interaction, "ProjectBeta", entry.SrcAsk, "2026-09-10", "lint config first")
 	oc := action("rvoc", entry.Interaction, "ProjectBeta", entry.SrcAsk, "2026-09-12", "skipped the lint step once")
 	st := state(b1, b2, old, oc)
 	s := newState()
-	s.Weeks["2026-W48"] = &Run{Period: "2026-W48", At: "2026-11-30T00:00:00Z"}
 	const sit, ch, text = "ProjectAlpha config edits", "Run linter first", "Run linter before ProjectAlpha config edits"
 	id := patternID(string(entry.Interaction), sit, ch, text)
 	s.Patterns[id] = &Pattern{ID: id, Facet: string(entry.Interaction), Kind: KindContract, Lifecycle: Retired,
 		Text: text, Situation: sit, Choice: ch, EvidenceIDs: []string{"rvold"}, CounterIDs: []string{"rvoc"},
 		Created: "2026-09-15T00:00:00Z"}
-	m := stubFnModel(func(_ context.Context, r model.Request) (model.Response, error) {
-		if r.Step == "overview_contracts" {
-			var in contractInput
-			_ = json.Unmarshal([]byte(r.User), &in)
-			var ids []string
-			for _, rl := range in.Rules {
-				if strings.Contains(rl.Text, "linter") {
-					ids = append(ids, rl.ID)
-				}
-			}
-			out := contractOutput{}
-			if len(ids) > 0 {
-				out.Contracts = []contractProposal{{Rules: ids, Polarity: PolarityCheck, Text: text, Situation: sit, Choice: ch, Reason: "seen again"}}
-			}
-			b, _ := json.Marshal(out)
-			return model.Response{Text: string(b)}, nil
-		}
-		return model.Response{Text: `{}`}, nil
-	})
-	r := &Runner{M: m, Lang: "en", Now: func() time.Time { return time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC) },
-		ApplicabilityMerge: ApplicabilityMergeOn, StateDir: t.TempDir()}
-	if _, err := r.Weekly(context.Background(), st, s, "2026-W49", ""); err != nil {
-		t.Fatal(err)
-	}
+	r := &Runner{Lang: "en", Now: func() time.Time { return now }, ApplicabilityMerge: ApplicabilityMergeOn, StateDir: t.TempDir()}
+	run := &Run{Period: "2026-W48", Counts: map[string]int{}}
+	local := map[string]*entry.Entry{"r1": b1, "r2": b2}
+	props := []contractProposal{{Rules: []string{"r1", "r2"}, Polarity: PolarityCheck, Text: text, Situation: sit, Choice: ch, Reason: "seen again"}}
+	r.applyContractProposalsScoped(st, s, local, map[string]*Pattern{}, props, "", stamp(now), "en", run)
 	p := s.Patterns[id]
 	if p == nil || !slices.Contains(p.EvidenceIDs, "rvold") || !slices.Contains(p.CounterIDs, "rvoc") {
 		t.Fatalf("revived contract lost its old evidence or counters: %+v", p)
 	}
-	if !slices.Contains(p.EvidenceIDs, "rv1") {
+	if !slices.Contains(p.EvidenceIDs, "rv1") || !slices.Contains(p.EvidenceIDs, "rv2") {
 		t.Fatalf("revived contract misses its new members: %+v", p.EvidenceIDs)
+	}
+	if p.Created != "2026-09-15T00:00:00Z" {
+		t.Fatalf("revived contract got a new creation time: %q", p.Created)
 	}
 }
 
