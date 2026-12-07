@@ -7,12 +7,8 @@ package curate
 // model calls.
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
-	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -108,33 +104,14 @@ func snapAllCurateEntries(st *store.State) []weeklyEntrySnap {
 	return out
 }
 
-func emitOrCompareExtraCurateGolden(t *testing.T, tag, relPath string, got []byte) {
+func compareExtraCurateGolden(t *testing.T, tag, relPath string, got []byte) {
 	t.Helper()
 	want, err := os.ReadFile(relPath)
-	if err == nil {
-		if string(want) != string(got) {
-			t.Fatalf("%s baseline mismatch (got %d bytes, want %d bytes)", tag, len(got), len(want))
-		}
-		return
-	}
-	if !os.IsNotExist(err) {
+	if err != nil {
 		t.Fatalf("read golden %s: %v", relPath, err)
 	}
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	_, _ = gz.Write(got)
-	_ = gz.Close()
-	enc := base64.StdEncoding.EncodeToString(buf.Bytes())
-	const chunkSize = 420
-	total := (len(enc) + chunkSize - 1) / chunkSize
-	for i := 0; i < total; i++ {
-		start := i * chunkSize
-		end := min(start+chunkSize, len(enc))
-		part := enc[start:end]
-		idx := i
-		t.Run(fmt.Sprintf("emit_%s_%02d_of_%02d", tag, idx, total), func(t *testing.T) {
-			t.Fatalf("GOLDEN_%s_%02d/%02d:%s", tag, idx, total, part)
-		})
+	if string(want) != string(got) {
+		t.Fatalf("%s baseline mismatch (got %d bytes, want %d bytes)", tag, len(got), len(want))
 	}
 }
 
@@ -178,7 +155,7 @@ func TestApplicabilityMergeCurateExtraBaselineGolden(t *testing.T) {
 			Text: "Verify rollback checklist before production rollout", Situation: "Production deploy", Choice: "Confirm rollback steps",
 			Status: entry.Stable, Origin: entry.Behavior, Count: 2, First: "2026-11-22", Last: "2026-12-02",
 			ActiveDays: []string{"2026-11-22", "2026-12-02"},
-			Scopes:     []entry.Scope{{Kind: entry.ScopeGlobal}}, ScopeDefaulted: true, OriginVersion: "daily/21@rules/5",
+			Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}}, ScopeDefaulted: true, OriginVersion: "daily/21@rules/5",
 			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/j4", Day: "2026-12-02", Who: entry.WhoSelf, Role: "user", Quote: "Confirm rollback steps first"}},
 		}
 		c.St.S.Entries["abs-ext"] = &entry.Entry{
@@ -217,7 +194,7 @@ func TestApplicabilityMergeCurateExtraBaselineGolden(t *testing.T) {
 			Text: "Show diff summary first general", Status: entry.Stable, Origin: entry.Behavior,
 			Parent: "cls-from", First: "2026-11-15", Last: "2026-11-15", Count: 1,
 			OriginVersion: "daily/21@rules/5",
-			Scopes:        []entry.Scope{{Kind: entry.ScopeGlobal}}, ScopeDefaulted: true,
+			Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}}, ScopeDefaulted: true,
 			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/cm2", Day: "2026-11-15", Who: entry.WhoSelf, Role: "user", Quote: "Show diff summary first"}},
 		}
 		c.St.S.Entries["act-cnt"] = &entry.Entry{
@@ -283,7 +260,7 @@ func TestApplicabilityMergeCurateExtraBaselineGolden(t *testing.T) {
 			Text: "Run verification before deploy", Situation: "Before deploying", Choice: "Verify first",
 			Status: entry.Candidate, Origin: entry.Behavior, OriginVersion: "daily/21@rules/5",
 			First: "2026-12-01", Last: "2026-12-01", Count: 1,
-			Scopes:   []entry.Scope{{Kind: entry.ScopeGlobal}}, ScopeDefaulted: true,
+			Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}}, ScopeDefaulted: true,
 			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/nc1", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user", Quote: "Run verification before deploy"}},
 		}
 		c.St.S.Entries[actNew.ID] = actNew
@@ -318,7 +295,7 @@ func TestApplicabilityMergeCurateExtraBaselineGolden(t *testing.T) {
 			Text: "Attach rollback plan step 2", Status: entry.Candidate, Origin: entry.Behavior,
 			Parent: "cls-rec", First: "2026-11-20", Last: "2026-11-20", Count: 1,
 			OriginVersion: "daily/21@rules/5",
-			Scopes:        []entry.Scope{{Kind: entry.ScopeGlobal}}, ScopeDefaulted: true,
+			Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}}, ScopeDefaulted: true,
 			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/sr2", Day: "2026-11-20", Who: entry.WhoSelf, Role: "user", Quote: "Attach rollback plan"}},
 		}
 		clsRec := &entry.Entry{
@@ -347,5 +324,5 @@ func TestApplicabilityMergeCurateExtraBaselineGolden(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = append(got, '\n')
-	emitOrCompareExtraCurateGolden(t, "CURATE_EXTRA", filepath.Join("testdata", "applicability_merge_curate_extra_baseline.json"), got)
+	compareExtraCurateGolden(t, "CURATE_EXTRA", filepath.Join("testdata", "applicability_merge_curate_extra_baseline.json"), got)
 }

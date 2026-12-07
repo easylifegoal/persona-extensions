@@ -7,14 +7,10 @@ package ledger
 // English fixtures only, zero real model calls.
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -31,33 +27,14 @@ type ledgerExtraBaselineSnapshot struct {
 	ModelMergeRules        []ledgerBaselineRuleSnap `json:"model_merge_rules"`
 }
 
-func emitOrCompareExtraLedgerGolden(t *testing.T, tag, relPath string, got []byte) {
+func compareExtraLedgerGolden(t *testing.T, tag, relPath string, got []byte) {
 	t.Helper()
 	want, err := os.ReadFile(relPath)
-	if err == nil {
-		if string(want) != string(got) {
-			t.Fatalf("%s baseline mismatch (got %d bytes, want %d bytes)", tag, len(got), len(want))
-		}
-		return
-	}
-	if !os.IsNotExist(err) {
+	if err != nil {
 		t.Fatalf("read golden %s: %v", relPath, err)
 	}
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	_, _ = gz.Write(got)
-	_ = gz.Close()
-	enc := base64.StdEncoding.EncodeToString(buf.Bytes())
-	const chunkSize = 420
-	total := (len(enc) + chunkSize - 1) / chunkSize
-	for i := 0; i < total; i++ {
-		start := i * chunkSize
-		end := min(start+chunkSize, len(enc))
-		part := enc[start:end]
-		idx := i
-		t.Run(fmt.Sprintf("emit_%s_%02d_of_%02d", tag, idx, total), func(t *testing.T) {
-			t.Fatalf("GOLDEN_%s_%02d/%02d:%s", tag, idx, total, part)
-		})
+	if string(want) != string(got) {
+		t.Fatalf("%s baseline mismatch (got %d bytes, want %d bytes)", tag, len(got), len(want))
 	}
 }
 
@@ -69,14 +46,15 @@ func TestApplicabilityMergeLedgerExtraBaselineGolden(t *testing.T) {
 	{
 		s := NewState()
 		s.Rules["lr-off-long"] = &LedgerRule{
-			ID:        "lr-off-long",
-			Kind:      KindRule,
-			Scope:     "project:ProjectAlpha",
-			Status:    StatusActive,
-			Text:      "When preparing schema migrations in ProjectAlpha staging, always generate a dry-run diff and attach rollback notes before execution.",
-			Exception: "Skip dry-run only for read-only index stats queries.",
-			Origin:    OriginUserAuthored,
-			FirstSeen: "2026-11-10", LastEvidenceAt: "2026-12-01",
+			ID:             "lr-off-long",
+			Kind:           KindRule,
+			Scope:          "project:ProjectAlpha",
+			Status:         StatusActive,
+			Text:           "When preparing schema migrations in ProjectAlpha staging, always generate a dry-run diff and attach rollback notes before execution.",
+			Exception:      "Skip dry-run only for read-only index stats queries.",
+			Origin:         OriginUserAuthored,
+			FirstSeen:      "2026-11-10",
+			LastEvidenceAt: "2026-12-01",
 		}
 		s.Rules["lr-off-poles"] = &LedgerRule{
 			ID:        "lr-off-poles",
@@ -89,8 +67,9 @@ func TestApplicabilityMergeLedgerExtraBaselineGolden(t *testing.T) {
 				{When: "routine checks", Choice: "execute directly"},
 				{When: "release tags", Choice: "ask first"},
 			},
-			Origin:    OriginUserAuthored,
-			FirstSeen: "2026-11-12", LastEvidenceAt: "2026-12-02",
+			Origin:         OriginUserAuthored,
+			FirstSeen:      "2026-11-12",
+			LastEvidenceAt: "2026-12-02",
 		}
 		if _, err := Map(context.Background(), &store.State{}, s, MapOptions{
 			Lang: "en", Now: fixedNow, AsOfDay: "2026-12-06",
@@ -107,23 +86,25 @@ func TestApplicabilityMergeLedgerExtraBaselineGolden(t *testing.T) {
 	{
 		s := NewState()
 		s.Rules["lr-m1"] = &LedgerRule{
-			ID:        "lr-m1",
-			Kind:      KindRule,
-			Scope:     "project:ProjectAlpha",
-			Status:    StatusActive,
-			Text:      "When modifying shared config files in ProjectAlpha, present a rollback plan first.",
-			Exception: "Emergency security patches may apply first and report after.",
-			Origin:    OriginUserAuthored,
-			FirstSeen: "2026-11-10", LastEvidenceAt: "2026-12-01",
+			ID:             "lr-m1",
+			Kind:           KindRule,
+			Scope:          "project:ProjectAlpha",
+			Status:         StatusActive,
+			Text:           "When modifying shared config files in ProjectAlpha, present a rollback plan first.",
+			Exception:      "Emergency security patches may apply first and report after.",
+			Origin:         OriginUserAuthored,
+			FirstSeen:      "2026-11-10",
+			LastEvidenceAt: "2026-12-01",
 		}
 		s.Rules["lr-m2"] = &LedgerRule{
-			ID:        "lr-m2",
-			Kind:      KindRule,
-			Scope:     "project:ProjectBeta",
-			Status:    StatusActive,
-			Text:      "Before editing staging settings in ProjectBeta, present rollback instructions.",
-			Origin:    OriginUserAuthored,
-			FirstSeen: "2026-11-12", LastEvidenceAt: "2026-12-02",
+			ID:             "lr-m2",
+			Kind:           KindRule,
+			Scope:          "project:ProjectBeta",
+			Status:         StatusActive,
+			Text:           "Before editing staging settings in ProjectBeta, present rollback instructions.",
+			Origin:         OriginUserAuthored,
+			FirstSeen:      "2026-11-12",
+			LastEvidenceAt: "2026-12-02",
 		}
 		var sentSystem string
 		m := &rawMapModel{fn: func(_ context.Context, _ int, r model.Request, _ mapInput) (string, error) {
@@ -159,5 +140,5 @@ func TestApplicabilityMergeLedgerExtraBaselineGolden(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = append(got, '\n')
-	emitOrCompareExtraLedgerGolden(t, "LEDGER_EXTRA", filepath.Join("testdata", "applicability_merge_ledger_extra_baseline.json"), got)
+	compareExtraLedgerGolden(t, "LEDGER_EXTRA", filepath.Join("testdata", "applicability_merge_ledger_extra_baseline.json"), got)
 }
