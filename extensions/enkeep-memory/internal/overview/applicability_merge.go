@@ -9,13 +9,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	settlepkg "github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
@@ -45,20 +45,6 @@ const (
 	maxPeriodicCitations = 32
 )
 
-// Applicability basis flags, written on entries at birth by the curation and
-// only read here. Readers match the name plus version as a prefix (a flag may
-// carry a further ":<evidence ref>" suffix); applies:merged-unstated:v1 is a
-// record of a merge, never a basis.
-const (
-	FlagStatedGlobalV1   = "applies:stated-global:v1"
-	FlagBornAboutMeV1    = "applies:born-about-me:v1"
-	FlagBornOnboardingV1 = "applies:born-onboarding:v1"
-	FlagBornSeedGlobalV1 = "applies:born-seed-global:v1"
-	FlagMergedUnstatedV1 = "applies:merged-unstated:v1"
-)
-
-var applicabilityBasisFlags = []string{FlagStatedGlobalV1, FlagBornAboutMeV1, FlagBornOnboardingV1, FlagBornSeedGlobalV1}
-
 // NormalizeApplicabilityMerge canonicalizes raw into off | shadow | on.
 func NormalizeApplicabilityMerge(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
@@ -83,28 +69,6 @@ func (r *Runner) applicabilityMergeMode() string {
 		return resolveApplicabilityMerge("")
 	}
 	return resolveApplicabilityMerge(r.ApplicabilityMerge)
-}
-
-// sameTextGroupSuffix matches the "-ap<N>" suffix the curation gives a sibling
-// entry that kept the same text apart because its applicability differs.
-var sameTextGroupSuffix = regexp.MustCompile(`-ap[1-9][0-9]*$`)
-
-// sameTextGroupID is the id of the same-text group an entry belongs to: its id
-// without a trailing "-ap<N>". Off and shadow never create such siblings.
-func sameTextGroupID(id string) string {
-	return sameTextGroupSuffix.ReplaceAllString(id, "")
-}
-
-// hasFlagVersion reports whether flags holds name (name plus version) exactly or
-// followed by ":<suffix>".
-func hasFlagVersion(flags []string, name string) bool {
-	for _, f := range flags {
-		f = strings.TrimSpace(f)
-		if f == name || strings.HasPrefix(f, name+":") {
-			return true
-		}
-	}
-	return false
 }
 
 // PeriodicCitation is a structured evidence reference written to periodic
@@ -249,14 +213,6 @@ func appendSidecarJSONL(dir, name string, rec any) error {
 	return cerr
 }
 
-func hasGlobalScope(scopes []entry.Scope) bool {
-	return slices.ContainsFunc(scopes, func(s entry.Scope) bool { return s.Kind == entry.ScopeGlobal })
-}
-
-func hasConcreteScope(scopes []entry.Scope) bool {
-	return slices.ContainsFunc(scopes, func(s entry.Scope) bool { return s.Kind != "" && s.Kind != entry.ScopeGlobal })
-}
-
 func entryAllHistoryEvidence(e *entry.Entry) bool {
 	if e == nil || len(e.Evidence) == 0 {
 		return false
@@ -313,44 +269,14 @@ func entryOrMembersAllHistory(st *store.State, e *entry.Entry, depth int) bool {
 	return anyMember
 }
 
-// onlyGlobalOrNoScope: the entry's own scopes are empty or only global.
-func onlyGlobalOrNoScope(e *entry.Entry) bool {
-	return !hasConcreteScope(e.Scopes)
-}
-
-// entryHasGlobalBasis reports whether the entry's global scope rests on a
-// recorded basis: a basis flag written at birth, or, for an entry from before
-// such flags, a birth channel that is account-wide by itself (about me,
-// onboarding, a confirmed seed imported as global) with no concrete scope of its
-// own. A stated-global flag is never derived; without it the entry is unknown.
-// Pinning, a concrete scope next to global, a defaulted global, older prompts
-// and the history lane are never a basis.
-func entryHasGlobalBasis(e *entry.Entry) bool {
-	if e == nil {
-		return false
-	}
-	for _, f := range applicabilityBasisFlags {
-		if hasFlagVersion(e.Flags, f) {
-			return true
-		}
-	}
-	if !onlyGlobalOrNoScope(e) || entryAllHistoryEvidence(e) {
-		return false
-	}
-	switch e.Origin {
-	case entry.SelfReport, entry.FromOnboarding:
-		return true
-	case entry.Seed:
-		return isConfirmedSeed(e) && hasGlobalScope(e.Scopes) && !e.ScopeDefaulted
-	}
-	return false
-}
-
 // entryPlaceUnlimited asks the shared applicability calculation whether the
 // entry's place is unlimited, telling it the global scope is a legacy default
-// unless the entry has a recorded basis for it.
-func entryPlaceUnlimited(e *entry.Entry) bool {
-	legacyDefault := hasGlobalScope(e.Scopes) && !entryHasGlobalBasis(e)
+// unless the entry (or, for a class or abstract entry, one of its members) has
+// a recorded basis for it. The basis rules and birth flags are the curation's
+// (versioned flags matched by prefix plus version; the merge record is never a
+// basis), read through curate.EntryLegacyDefaultGlobalInState.
+func entryPlaceUnlimited(st *store.State, e *entry.Entry) bool {
+	legacyDefault := curate.EntryLegacyDefaultGlobalInState(st, e)
 	in := settlepkg.ApplicabilityFromEntry(e, legacyDefault, nil, nil)
 	return settlepkg.ComputeApplicability(in).Place.Value == settlepkg.TriUnlimited
 }
@@ -370,7 +296,7 @@ func patternHasExplicitUnlimitedPlace(st *store.State, ids []string) bool {
 			continue
 		}
 		seen++
-		if !entryPlaceUnlimited(e) {
+		if !entryPlaceUnlimited(st, e) {
 			return false
 		}
 	}
@@ -415,7 +341,7 @@ func countScoped(st *store.State, ids []string, cutoff string) tally {
 	groupSize := map[string]int{}
 	for _, id := range ids {
 		if e := st.Entries[id]; e != nil && e.Live() {
-			groupSize[sameTextGroupID(id)]++
+			groupSize[curate.SameTextGroupID(id)]++
 		}
 	}
 	for _, id := range ids {
@@ -423,7 +349,7 @@ func countScoped(st *store.State, ids []string, cutoff string) tally {
 		if e == nil || !e.Live() || entryAllHistoryEvidence(e) {
 			continue
 		}
-		g := sameTextGroupID(id)
+		g := curate.SameTextGroupID(id)
 		if isUserOwned(e) {
 			t.hasUserOwned = true
 		}

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
@@ -156,17 +157,22 @@ func TestApplicabilityMergeTightenedGate(t *testing.T) {
 	sg2 := global("sg2", entry.SrcAssistant, "2026-11-14", "show evidence in every answer")
 	sg2.OriginVersion = "daily/21@ruleset"
 	fl1 := global("fl1", entry.SrcAssistant, "2026-11-12", "cite the source everywhere")
-	fl1.Flags = []string{FlagStatedGlobalV1 + ":unit/fl1"}
+	fl1.Flags = []string{curate.FlagAppliesStatedGlobalPref + "unit/fl1@2026-11-12"}
 	fl2 := global("fl2", entry.SrcAssistant, "2026-11-14", "cite sources in every reply")
-	fl2.Flags = []string{"durable", FlagStatedGlobalV1}
+	fl2.Flags = []string{"durable", curate.FlagAppliesStatedGlobalPref + "unit/fl2@2026-11-14"}
 	// A later judgement version, and the merge record, are not a v1 basis.
 	fv2 := global("fv2", entry.SrcAssistant, "2026-11-12", "cite the source in all places")
 	fv2.Flags = []string{"applies:stated-global:v2:unit/fv2"}
 	fmu := global("fmu", entry.SrcAssistant, "2026-11-14", "cite sources wherever asked")
-	fmu.Flags = []string{FlagMergedUnstatedV1}
+	fmu.Flags = []string{curate.FlagAppliesMergedUnstated}
+	// A stated-global flag without its evidence reference is not a basis.
+	fb1 := global("fb1", entry.SrcAssistant, "2026-11-12", "quote the source everywhere")
+	fb1.Flags = []string{"applies:stated-global:v1"}
+	fb2 := global("fb2", entry.SrcAssistant, "2026-11-14", "quote sources in every reply")
+	fb2.Flags = []string{"applies:stated-global:v1"}
 	cb1 := action("cb1", entry.Interaction, "ProjectBeta", entry.SrcAsk, "2026-11-22", "summarize risks before edits")
 
-	st := state(sb1, sb2, su1, ss1, sdg1, ab1, ab2, sg1, sg2, fl1, fl2, fv2, fmu, cb1)
+	st := state(sb1, sb2, su1, ss1, sdg1, ab1, ab2, sg1, sg2, fl1, fl2, fv2, fmu, fb1, fb2, cb1)
 	contract := func(id string, ev ...string) *Pattern {
 		return &Pattern{ID: id, Facet: string(entry.Interaction), Kind: KindContract, Hard: true, EvidenceIDs: ev}
 	}
@@ -185,6 +191,7 @@ func TestApplicabilityMergeTightenedGate(t *testing.T) {
 		{"stated global with the v1 flag", contract("ov:fl", "fl1", "fl2"), ""},
 		{"one entry without a basis keeps the scene gate", contract("ov:mix", "fl1", "sg2"), GateScenes},
 		{"other version and merge record are no basis", contract("ov:fv", "fv2", "fmu"), GateScenes},
+		{"stated global flag without its reference is no basis", contract("ov:fb", "fb1", "fb2"), GateScenes},
 		{"cross scene", contract("ov:cross", "sb1", "cb1"), ""},
 		{"ops runbook", &Pattern{ID: "ov:ops", Facet: string(entry.Tools), Kind: KindOpsRunbook, EvidenceIDs: []string{"sb1"}}, ""},
 	}
@@ -207,7 +214,7 @@ func TestApplicabilityMergeProfileCoreFactAndRuleClasses(t *testing.T) {
 		t.Fatalf("fact-class profile core gate = %q, want pass", g)
 	}
 	// A self fact with a workspace scope still follows the person.
-	if !entryPlaceUnlimited(fw) {
+	if !entryPlaceUnlimited(st, fw) {
 		t.Fatal("a self fact with a project scope must stay unlimited in place")
 	}
 	rule := &Pattern{ID: "ov:pc-rule", Facet: string(entry.Persona), Kind: KindProfileCore, RuleType: "identity", EvidenceIDs: []string{"pr1"}}
@@ -242,9 +249,6 @@ func TestApplicabilityMergeSameTextSiblingsCountAsOneSource(t *testing.T) {
 	p := &Pattern{ID: "ov:sib", Facet: string(entry.Interaction), Kind: KindContract, EvidenceIDs: ids}
 	if g, _, _ := evaluateScopedGate(st, p, ""); g != GateSources {
 		t.Fatalf("sibling-only contract gate = %q, want %q", g, GateSources)
-	}
-	if sameTextGroupID("cx-rw-ap12") != "cx-rw" || sameTextGroupID("cx-ap0") != "cx-ap0" {
-		t.Fatal("sameTextGroupID must strip only a trailing -ap<N>, N from 1")
 	}
 }
 
