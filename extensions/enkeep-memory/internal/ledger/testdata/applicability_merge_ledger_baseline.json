@@ -1,0 +1,25 @@
+{
+  "map_prompt_sha256": "ebcb0ccdb7341da6ff48f048e35abd544f84eccb5d9ad74cee24bacb70036267",
+  "map_prompt_bytes": 3491,
+  "offline_rules": [],
+  "model_rules": [
+    {
+      "id": "lr-cond-1",
+      "kind": "rule",
+      "scope": "project:ProjectAlpha",
+      "status": "active",
+      "text": "When modifying shared config files in ProjectAlpha, present a rollback plan first.",
+      "compact_text": "Present a rollback plan first.",
+      "exception": "Emergency security patches may apply first and report after."
+    },
+    {
+      "id": "lr-cond-2",
+      "kind": "rule",
+      "scope": "global",
+      "status": "active",
+      "text": "In chat channels when the user asks for an update, reply directly in-channel with full conclusions and evidence rather than pointing only to local files.",
+      "compact_text": "In chat channels, reply directly with full conclusions and evidence (except \u003e2 …",
+      "exception": "Attachments larger than 2 MB may be sent as a file link alongside the summary."
+    }
+  ]
+}

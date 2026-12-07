@@ -7,12 +7,8 @@ package curate
 // English fixtures only, zero real model calls.
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
-	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -142,33 +138,14 @@ type thresholdResultSnap struct {
 	Ask    bool         `json:"ask"`
 }
 
-func emitOrCompareBaselineGolden(t *testing.T, tag, relPath string, got []byte) {
+func compareBaselineGolden(t *testing.T, tag, relPath string, got []byte) {
 	t.Helper()
 	want, err := os.ReadFile(relPath)
-	if err == nil {
-		if string(want) != string(got) {
-			t.Fatalf("%s baseline mismatch (got %d bytes, want %d bytes)", tag, len(got), len(want))
-		}
-		return
-	}
-	if !os.IsNotExist(err) {
+	if err != nil {
 		t.Fatalf("read golden %s: %v", relPath, err)
 	}
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	_, _ = gz.Write(got)
-	_ = gz.Close()
-	enc := base64.StdEncoding.EncodeToString(buf.Bytes())
-	const chunkSize = 420
-	total := (len(enc) + chunkSize - 1) / chunkSize
-	for i := 0; i < total; i++ {
-		start := i * chunkSize
-		end := min(start+chunkSize, len(enc))
-		part := enc[start:end]
-		idx := i
-		t.Run(fmt.Sprintf("chunk_%02d", idx), func(t *testing.T) {
-			t.Fatalf("GOLDREC|%s|%02d|%02d|%s", tag, idx, total, part)
-		})
+	if string(want) != string(got) {
+		t.Fatalf("%s baseline mismatch (got %d bytes, want %d bytes)", tag, len(got), len(want))
 	}
 }
 
@@ -468,5 +445,5 @@ func TestApplicabilityMergeCurateBaselineGolden(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = append(got, '\n')
-	emitOrCompareBaselineGolden(t, "curate", filepath.Join("testdata", "applicability_merge_curate_baseline.json"), got)
+	compareBaselineGolden(t, "curate", filepath.Join("testdata", "applicability_merge_curate_baseline.json"), got)
 }
