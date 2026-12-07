@@ -683,14 +683,14 @@ func TestDecideApplicabilityMergeTableAndReasons(t *testing.T) {
 				Place: settle.Place{System: settle.SystemPersona, Project: "WorkspaceAlpha"},
 				Now:   "2026-12-06",
 			})
-			if !mAlpha.Include {
+			if !mAlpha.Shown {
 				t.Fatalf("WorkspaceAlpha dropped after 60-row trim! LimitedTo=%+v match=%+v", app.Place.LimitedTo, mAlpha)
 			}
 			mBeta := settle.Match(app, settle.SessionFacts{
 				Place: settle.Place{System: settle.SystemPersona, Project: "WorkspaceBeta"},
 				Now:   "2026-12-06",
 			})
-			if !mBeta.Include {
+			if !mBeta.Shown {
 				t.Fatalf("WorkspaceBeta dropped after 60-row trim! LimitedTo=%+v match=%+v", app.Place.LimitedTo, mBeta)
 			}
 		})
