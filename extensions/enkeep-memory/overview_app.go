@@ -239,6 +239,7 @@ func (a *app) overviewRefresh(st *store.State) {
 		changed = overview.RefreshWithOptions(st, s, time.Now(), overview.RefreshOptions{
 			ApplicabilityMerge: a.applicabilityMergeMode(),
 			StateDir:           stateDir,
+			Logf:               a.logf,
 		})
 		return changed, nil
 	})

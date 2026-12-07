@@ -230,6 +230,7 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 		// Four calls at once in the daily pass: what the project's limit allows (model.LimitConcurrent, design v2
 		// §4.7); every call still waits for a turn of the shared limiter, reruns behind the scheduled passes.
 		Workers: model.LimitConcurrent}
+	overview.SetExitApplicabilityMerge(a.applicabilityMergeMode())
 	a.c.SetPauseBackground(cfg.PauseBackground)
 	a.ensurePostWeeklyHooks()
 	a.openOverview(st.Dir) // before the first snapshot: its light refresh runs on every one
@@ -549,6 +550,7 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		// The cached portrait was built under the previous mode (guardrail source
 		// spaces differ between off and on), so drop it and the memory caches; the
 		// next read rebuilds under the new mode.
+		overview.SetExitApplicabilityMerge(cfg.ApplicabilityMerge)
 		a.portraitMu.Lock()
 		a.portraitSnap = nil
 		a.portraitMu.Unlock()

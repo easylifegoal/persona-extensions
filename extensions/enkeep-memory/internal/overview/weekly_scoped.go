@@ -84,9 +84,11 @@ func (r *Runner) endPeriodic(st *store.State, s *State, run *Run, startUsed map[
 }
 
 // synthesizeScoped is synthesize under on: the scoped prompt, and the
-// tightened gate for what it makes. A proposal for an existing live pattern
-// becomes a suggestion; a new principle (or a retired one seen again) is made a
-// candidate with its gate counted by recountScoped.
+// tightened gate for what it makes. A proposal for a stock pattern becomes a
+// suggestion; a new principle, an existing candidate (which takes the new
+// members) or a retired one seen again is a candidate with its gate counted by
+// recountScoped, promoted after its counter-example review when it passes.
+// Members bring their live same-text siblings.
 func (r *Runner) synthesizeScoped(ctx context.Context, st *store.State, s *State, run *Run, f entry.Facet, cands []candidate, cutoff, now string) ([]string, error) {
 	var touched []string
 	batches := clusterCandidates(cands)
@@ -167,9 +169,10 @@ func (r *Runner) synthesizeScoped(ctx context.Context, st *store.State, s *State
 			if p == nil {
 				p = s.Patterns[id]
 			}
-			if p != nil && p.Lifecycle != Retired && p.Lifecycle != EraClosed {
-				// An existing pattern is not extended: its new members go to a
-				// suggestion, and its evidence, text and conditions stay.
+			members = expandSameText(st, members)
+			if p != nil && isStock(p) && p.Lifecycle != EraClosed {
+				// A pattern in use (or withdrawn) is not extended: its new members go
+				// to a suggestion, and its evidence, text and conditions stay.
 				r.emit(run, "synth", st, periodicEmit{Pass: pass, Period: run.Period, Day: day, TargetID: p.ID,
 					EvidenceIDs: union(slices.Clone(p.EvidenceIDs), members...), Summary: "periodic principle extension candidate",
 					Action: "extend_principle", RelatedIDs: members, Reason: prop.Reason, SuggestBasis: members})
@@ -180,7 +183,9 @@ func (r *Runner) synthesizeScoped(ctx context.Context, st *store.State, s *State
 				s.Patterns[id] = p
 				run.Counts["new"]++
 			}
-			p.Lifecycle, p.Withdrawn = Candidate, "" // seen again: back for the gate
+			// A candidate takes the new members directly (it is in no exit); a
+			// retired or era-closed pattern seen again is back as a candidate.
+			p.Lifecycle, p.Withdrawn = Candidate, ""
 			if p.Kind == "" {
 				p.Kind = KindPrinciple
 			}
@@ -218,9 +223,9 @@ func (r *Runner) synthesizeScoped(ctx context.Context, st *store.State, s *State
 // isStock) keeps the legacy settlement of its counts and lifecycle (counters
 // recorded, drift and withdrawal on the old gate); an exception, an overturn and
 // both poles only become suggestions, and its categories and source space may
-// only narrow. Any other pattern (a new or older candidate) is not moved: one
-// that passed the tightened gate and was not overturned gets a promote
-// suggestion.
+// only narrow. Any other pattern (a new or older candidate) is settled by
+// settleCandidateScoped: promoted when it passes the tightened gate and its
+// counter-example review.
 func (r *Runner) settleScoped(st *store.State, run *Run, byID map[string]*Pattern, local map[string]map[string]string,
 	verdicts map[string]counterVerdict, end, cutoff, now string) {
 	pass, day := passOf(run), dayOfStamp(now)
@@ -244,7 +249,7 @@ func (r *Runner) settleScoped(st *store.State, run *Run, byID map[string]*Patter
 			withEntryBasedExemption(p, func() {
 				settle(st, p, counters, "", false, v.Reason, end, cutoff, answered || len(local[pid]) == 0)
 			})
-			widened := narrowOnly(p, prevCats, prevOrigin)
+			widened := narrowOnly(st, p, prevCats, prevOrigin)
 			p.UpdatedAt = now
 			switch {
 			case v.Overturned:
@@ -263,37 +268,92 @@ func (r *Runner) settleScoped(st *store.State, run *Run, byID map[string]*Patter
 			}
 			continue
 		}
-		switch {
-		case v.Overturned:
+		settleCandidateScoped(st, p, counters, exception, v.Overturned, v.Reason, end, cutoff, answered || len(local[pid]) == 0)
+		p.UpdatedAt = now
+		if v.Overturned {
 			r.emit(run, "counter", st, periodicEmit{Pass: pass, Period: run.Period, Day: day, TargetID: p.ID,
 				EvidenceIDs: union(slices.Clone(counters), p.EvidenceIDs...), Summary: "counter-example review overturned a candidate",
 				RelatedIDs: counters, Reason: v.Reason})
-		case p.Gate == "" && !p.IsOpsRunbook() && (answered || len(local[pid]) == 0):
-			_, t, live := evaluateScopedGate(st, p, cutoff)
-			reason := "tightened universal gate passed"
-			if exception != "" {
-				reason += "; exception: " + exception
-			}
-			r.emit(run, "counter", st, periodicEmit{Pass: pass, Period: run.Period, Day: day, TargetID: p.ID,
-				EvidenceIDs: live, Summary: "candidate passes the tightened universal gate and its counter-example review",
-				Action: SuggestionPromoteUniversal, RelatedIDs: counters, Scenes: patternScenesFromTally(t), Reason: reason})
 		}
 	}
 }
 
-// shadowCounterSettle records, for shadow, which patterns the legacy counter
-// settlement changed in a way on would only have suggested.
+// reasonOverturned starts the reason of a candidate its counter-example review
+// overturned; a refresh does not promote such a candidate.
+const reasonOverturned = "overturned by counter-examples"
+
+// settleCandidateScoped is the legacy settle for a pattern that is not stock,
+// under on: the tightened gate (recountScoped) instead of the old one, and the
+// guardrail exemption judged by backing entries. A candidate that passes and
+// was not overturned is promoted (drifting, scoped or core, as legacy); an
+// overturned one stays a candidate (it is in no exit) with the reason kept.
+func settleCandidateScoped(st *store.State, p *Pattern, counters []string, exception string, overturned bool, reason, end, cutoff string, checked bool) {
+	p.CounterIDs = counters
+	recountScoped(st, p, cutoff)
+	if p.Gate != "" {
+		p.Lifecycle = Candidate
+		return
+	}
+	if !checked {
+		p.Lifecycle, p.Reason = Candidate, "counter-search not answered"
+		return
+	}
+	if reason != "" {
+		p.Reason = strings.TrimSpace(reason)
+	}
+	if overturned {
+		p.Lifecycle, p.Reason = Candidate, strings.TrimSpace(reasonOverturned+": "+p.Reason)
+		return
+	}
+	p.CounterRatio = 0
+	if n := len(counters); n > 0 {
+		p.CounterRatio = float64(n) / float64(n+p.SourcesCount)
+	}
+	recent := 0
+	since := addDays(end, -recentDays)
+	for _, id := range counters {
+		if e := st.Entries[id]; e != nil && e.Last >= since {
+			recent++
+		}
+	}
+	if x := strings.TrimSpace(exception); x != "" {
+		p.Exception = x
+	}
+	var exempt bool
+	withEntryBasedExemption(p, func() { exempt = patternIsGuardrailExempt(st, p) })
+	switch {
+	case !exempt && p.CounterRatio >= driftRatio && recent*2 >= len(counters):
+		p.Lifecycle = Drifting
+	case p.Exception != "" || len(p.Poles) >= 2:
+		p.Lifecycle = Scoped
+	default:
+		p.Lifecycle = Core
+	}
+}
+
+// promoteScoped puts a candidate that is not stock, passes the tightened gate
+// and was not overturned into use (scoped with an exception or two poles, core
+// otherwise). It reports whether it did.
+func promoteScoped(p *Pattern) bool {
+	if p == nil || isStock(p) || p.Lifecycle != Candidate || p.Gate != "" || strings.HasPrefix(p.Reason, reasonOverturned) {
+		return false
+	}
+	if p.Exception != "" || len(p.Poles) >= 2 {
+		p.Lifecycle = Scoped
+	} else {
+		p.Lifecycle = Core
+	}
+	return true
+}
+
+// shadowCounterSettle records, for shadow, which stock patterns the legacy
+// counter settlement changed in a way on would only have suggested (candidates
+// are settled under on too, by the tightened gate).
 func shadowCounterSettle(x *overviewShadow, byID map[string]*Pattern, before map[string]Pattern, verdicts map[string]counterVerdict) {
 	for pid, p := range byID {
 		b := before[pid]
-		if isStock(&b) {
-			if verdicts[pid].Overturned || p.Exception != b.Exception || len(p.Poles) != len(b.Poles) {
-				x.avoided("counter_settle", p.ID)
-			}
-			continue
-		}
-		if p.Lifecycle != b.Lifecycle {
-			x.avoided("counter_promote", p.ID)
+		if isStock(&b) && (verdicts[pid].Overturned || p.Exception != b.Exception || len(p.Poles) != len(b.Poles)) {
+			x.avoided("counter_settle", p.ID)
 		}
 	}
 }
@@ -359,4 +419,3 @@ func recountScoped(st *store.State, p *Pattern, cutoff string) {
 	}
 	p.Subjects = subjects(st, live)
 }
-

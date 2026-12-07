@@ -389,6 +389,9 @@ func (r *Runner) Weekly(ctx context.Context, st *store.State, s *State, week, cu
 			} else {
 				cands = candidatesInShard(st, f, sh.from, sh.until, cutoff, includeOldOwned, nil)
 			}
+			if r.applicabilityMergeMode() == ApplicabilityMergeOn {
+				cands = groupCandidates(st, cands, cutoff)
+			}
 			run.Counts["items_"+string(f)] += len(cands)
 			if len(cands) < 3 {
 				continue

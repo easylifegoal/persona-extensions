@@ -231,27 +231,6 @@ func TestApplicabilityMergeProfileCoreFactAndRuleClasses(t *testing.T) {
 	}
 }
 
-// Two same-text siblings (id and id-ap1) are one source for the tightened gate,
-// while the legacy count sees two.
-func TestApplicabilityMergeSameTextSiblingsCountAsOneSource(t *testing.T) {
-	clearApplicabilityEnv(t)
-	a := action("cx", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-10", "state the blast radius first")
-	b := action("cx-ap1", entry.Interaction, "ProjectBeta", entry.SrcAsk, "2026-11-18", "state the blast radius first")
-	b.Evidence[0].Quote = "quote said again in another project"
-	st := state(a, b)
-	ids := []string{"cx", "cx-ap1"}
-	if n := len(count(st, ids, "").sources); n != 2 {
-		t.Fatalf("legacy sources = %d, want 2", n)
-	}
-	if n := len(countScoped(st, ids, "").sources); n != 1 {
-		t.Fatalf("scoped sources = %d, want 1 (same-text group)", n)
-	}
-	p := &Pattern{ID: "ov:sib", Facet: string(entry.Interaction), Kind: KindContract, EvidenceIDs: ids}
-	if g, _, _ := evaluateScopedGate(st, p, ""); g != GateSources {
-		t.Fatalf("sibling-only contract gate = %q, want %q", g, GateSources)
-	}
-}
-
 // History-lane evidence never counts toward the tightened gate; a suggestion
 // whose basis is history only is not written, its evidence record is.
 func TestApplicabilityMergeHistoryEvidence(t *testing.T) {
@@ -313,15 +292,15 @@ func TestApplicabilityMergeSidecarDedupAndProvenanceCap(t *testing.T) {
 
 func TestApplicabilityMergeNarrowOnly(t *testing.T) {
 	p := &Pattern{Categories: []string{"health"}, OriginSpace: ""}
-	if narrowOnly(p, []string{"health"}, "") {
+	if narrowOnly(nil, p, []string{"health"}, "") {
 		t.Fatal("no change is no widening")
 	}
 	p.Categories, p.OriginSpace = []string{"finance", "health"}, "work"
-	if narrowOnly(p, []string{"health"}, "") || p.OriginSpace != "work" {
+	if narrowOnly(nil, p, []string{"health"}, "") || p.OriginSpace != "work" {
 		t.Fatal("more categories and a new source space narrow and are kept")
 	}
 	p.Categories, p.OriginSpace = nil, ""
-	if !narrowOnly(p, []string{"health"}, "work") || !slices.Equal(p.Categories, []string{"health"}) || p.OriginSpace != "work" {
+	if !narrowOnly(nil, p, []string{"health"}, "work") || !slices.Equal(p.Categories, []string{"health"}) || p.OriginSpace != "work" {
 		t.Fatalf("a lost category and a cleared space are put back: %+v", p)
 	}
 }

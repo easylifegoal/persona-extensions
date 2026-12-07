@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
@@ -21,13 +22,14 @@ import (
 //go:embed profile_core_scoped.md
 var profileCoreScopedPrompt string
 
-// syncProfileCoreScoped is SyncProfileCore under on. New items take the
-// tightened gate (gateScoped): every live backing entry a fact about the user
-// passes once backed; anything else is judged like a contract. An item that
-// does not pass stays a candidate. An existing item is neither extended nor
-// re-judged; its new members go to a suggestion.
+// syncProfileCoreScoped is SyncProfileCore under on. New items and candidates
+// take the tightened gate (gateScoped): every live backing entry a fact about
+// the user passes once backed; anything else is judged like a contract. An item
+// that does not pass stays a candidate. A stock item is neither extended nor
+// re-judged; its new members go to a suggestion. Candidates are selected by
+// profileCoreCandidatesScoped (a same-text group is one candidate).
 func (r *Runner) syncProfileCoreScoped(ctx context.Context, st *store.State, s *State, run *Run, cutoff, now string) ([]string, error) {
-	cands := profileCoreCandidates(st, cutoff)
+	cands := profileCoreCandidatesScoped(st, cutoff)
 	run.Counts["profile_core_candidates"] = len(cands)
 	if len(cands) == 0 {
 		return nil, nil
@@ -119,9 +121,10 @@ func (r *Runner) syncProfileCoreScoped(ctx context.Context, st *store.State, s *
 		if p == nil {
 			p = s.Patterns[id]
 		}
-		if p != nil && p.Lifecycle != Retired {
-			// An existing item is not extended or re-judged: its new members go to
-			// a suggestion.
+		members = expandSameText(st, members)
+		if p != nil && isStock(p) && p.Lifecycle != EraClosed {
+			// A stock item is not extended or re-judged: its new members go to a
+			// suggestion. A candidate takes them directly.
 			r.emit(run, "profile_core", st, periodicEmit{Pass: passOf(run), Period: run.Period, Day: dayOfStamp(now), TargetID: p.ID,
 				EvidenceIDs: union(slices.Clone(p.EvidenceIDs), members...), Summary: "profile core extension candidate",
 				Action: "extend_profile_core", RelatedIDs: members, Reason: prop.Reason, SuggestBasis: members})
@@ -132,6 +135,7 @@ func (r *Runner) syncProfileCoreScoped(ctx context.Context, st *store.State, s *
 			s.Patterns[id] = p
 			run.Counts["profile_core_new"]++
 		}
+		p.Lifecycle, p.Withdrawn = Candidate, ""
 		p.Kind = KindProfileCore
 		p.Facet = string(entry.Persona)
 		p.RuleType = strings.TrimSpace(prop.Kind) // shown only; never part of a decision under on
@@ -158,4 +162,83 @@ func (r *Runner) syncProfileCoreScoped(ctx context.Context, st *store.State, s *
 		s.ProfileCoreSig = sig
 	}
 	return touched, nil
+}
+
+// profileCoreCandidatesScoped is profileCoreCandidates under on: a same-text
+// group is one candidate (its first entry in id order stands for it) and its
+// weeks and scenes are the union over the group.
+func profileCoreCandidatesScoped(st *store.State, cutoff string) []candidate {
+	var out []candidate
+	idx := sameTextIndex(st)
+	seen := map[string]bool{}
+	ids := make([]string, 0, len(st.Entries))
+	for id := range st.Entries {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		e := st.Entries[id]
+		guardrail := entry.IsGuardrailExempt(e)
+		if e == nil || !e.Live() || (e.Facet != entry.Persona && !guardrail) {
+			continue
+		}
+		if e.Inferred || entry.IsAssistantNote(e.Origin) || entry.IsUntrustedAgentOnly(e) || entry.IsEphemeral(e) || (!guardrail && entry.IsOpsRunbookEntry(e)) {
+			continue
+		}
+		if len(entry.PayloadCategories(entry.Persona, e.PayloadTexts()...)) > 0 {
+			continue
+		}
+		if !guardrail && (e.OriginSpace != "" || len(e.Cats()) > 0) {
+			continue
+		}
+		if cutoff != "" && e.First >= cutoff {
+			continue
+		}
+		if e.Grain == entry.Action {
+			if p := st.Entries[e.Parent]; p != nil && p.Live() {
+				continue
+			}
+		}
+		owned := isUserOwned(e)
+		directAllowed := owned || guardrail || isConfirmedSeed(e)
+		if !directAllowed && e.Status != entry.Stable {
+			continue
+		}
+		if !usable(st, e) && !directAllowed {
+			continue
+		}
+		t := count(st, groupOf(idx, e.ID), cutoff)
+		if !directAllowed {
+			if len(t.weeks) < MinWeeks || !t.crossScene() {
+				continue
+			}
+		}
+		g := curate.SameTextGroupID(e.ID)
+		if seen[g] {
+			continue
+		}
+		seen[g] = true
+		out = append(out, candidate{e: e, t: t})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		ao, bo := isUserOwned(a.e), isUserOwned(b.e)
+		if ao != bo {
+			return ao
+		}
+		if sa, sb := a.t.sceneCount(), b.t.sceneCount(); sa != sb {
+			return sa > sb
+		}
+		if len(a.t.weeks) != len(b.t.weeks) {
+			return len(a.t.weeks) > len(b.t.weeks)
+		}
+		if a.e.Count != b.e.Count {
+			return a.e.Count > b.e.Count
+		}
+		return a.e.ID < b.e.ID
+	})
+	if len(out) > profileCoreCandMost {
+		out = out[:profileCoreCandMost]
+	}
+	return out
 }

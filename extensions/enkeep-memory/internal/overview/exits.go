@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
@@ -419,8 +420,7 @@ func ExitsWithState(st *store.State, s *State) []memsrc.Extra {
 		x := memsrc.Entry{Text: clip(Text(p), memsrc.MaxText), Facet: p.Facet, Status: "active", Subjects: EnrichSubjects(p)}
 		kind := ""
 		l1Kind := ""
-		guardExempt := exitIsGuardrailExempt(st, p)
-		boundaryProfileExempt := !guardExempt && patternIsGuardrailExempt(st, p)
+		guardExempt, boundaryProfileExempt := exitExemptions(st, p)
 		if guardExempt {
 			// Pure anti-misread guardrail: exempt from sensitive-category eviction and routed to Band 1A [界].
 			x.ID = "ov:guardrail:" + hex
@@ -500,8 +500,7 @@ func ExitClass(st *store.State, p *Pattern) string {
 	if patternIsUntrustedAgentOnly(st, p) {
 		return ExitClassUntrusted
 	}
-	guardExempt := exitIsGuardrailExempt(st, p)
-	boundaryProfileExempt := !guardExempt && patternIsGuardrailExempt(st, p)
+	guardExempt, boundaryProfileExempt := exitExemptions(st, p)
 	switch {
 	case guardExempt:
 		return ExitClassGuardrail
@@ -551,4 +550,34 @@ func ExitsRecallOnly(st *store.State, s *State) []memsrc.Extra {
 		out[i].Hard = false
 	}
 	return out
+}
+
+// exitMode is the configured applicability_merge for the exits, set by the
+// app; the environment override still wins (resolveApplicabilityMerge).
+var exitMode atomic.Value
+
+// SetExitApplicabilityMerge records the configured applicability_merge for the
+// exits.
+func SetExitApplicabilityMerge(mode string) {
+	exitMode.Store(NormalizeApplicabilityMerge(mode))
+}
+
+func exitApplicabilityMerge() string {
+	v, _ := exitMode.Load().(string)
+	return resolveApplicabilityMerge(v)
+}
+
+// exitExemptions are the pure-guardrail and boundary-profile exemptions of a
+// used pattern. Under on the model-given RuleType takes no part: they are
+// judged on a copy without it, by the payload and the backing entries (with no
+// state, no entry can grant them). Off and shadow are the legacy calls.
+func exitExemptions(st *store.State, p *Pattern) (guard, boundary bool) {
+	if exitApplicabilityMerge() == ApplicabilityMergeOn {
+		cp := *p
+		cp.RuleType = ""
+		p = &cp
+	}
+	guard = exitIsGuardrailExempt(st, p)
+	boundary = !guard && patternIsGuardrailExempt(st, p)
+	return guard, boundary
 }

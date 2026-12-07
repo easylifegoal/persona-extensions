@@ -94,7 +94,7 @@ func RefreshWithOptions(st *store.State, s *State, now time.Time, opts RefreshOp
 // legacy maintenance (merges followed first, then gone, withdraw and restore on
 // the old gate); the tightened gate only writes suggestions for them and never
 // goes into their Gate. Candidates take the tightened gate, merges followed
-// before gone; one that passes it gets a promote suggestion.
+// before gone; one that passes it (and was not overturned) is promoted.
 func refreshScoped(st *store.State, s *State, now time.Time, opts RefreshOptions) bool {
 	r := &Runner{StateDir: opts.StateDir, Logf: opts.Logf, ApplicabilityMerge: ApplicabilityMergeOn}
 	day := stampDay(now)
@@ -125,11 +125,19 @@ func refreshScoped(st *store.State, s *State, now time.Time, opts RefreshOptions
 			case p.Withdrawn != "" && p.Gate == "" && p.Lifecycle == Candidate:
 				p.Lifecycle, p.Withdrawn, p.Reason = p.Withdrawn, "", "evidence restored"
 			}
-			if p.Used() {
-				if sg, t, live := evaluateScopedGate(st, p, ""); sg != "" {
+			if p.Lifecycle != Retired {
+				sg, t, live := evaluateScopedGate(st, p, "")
+				switch {
+				case p.Used() && sg != "":
 					r.emit(nil, "refresh", st, periodicEmit{Pass: "overview_refresh", Period: day, Day: day, TargetID: p.ID,
 						EvidenceIDs: live, Summary: "used pattern does not pass the tightened universal gate",
 						Action: gateSuggestion(sg), Scenes: patternScenesFromTally(t), Reason: "tightened universal gate: " + sg})
+				case !p.Used() && sg == "" && !p.IsOpsRunbook():
+					// Stock out of use by the legacy gate that the tightened gate
+					// would let in: the re-judgement is a suggestion.
+					r.emit(nil, "refresh", st, periodicEmit{Pass: "overview_refresh", Period: day, Day: day, TargetID: p.ID,
+						EvidenceIDs: live, Summary: "withdrawn pattern passes the tightened universal gate",
+						Action: SuggestionPromoteUniversal, Scenes: patternScenesFromTally(t), Reason: "tightened universal gate passed"})
 				}
 			}
 			if widened && p.Lifecycle != Retired {
@@ -141,11 +149,8 @@ func refreshScoped(st *store.State, s *State, now time.Time, opts RefreshOptions
 			recountScoped(st, p, "")
 			if gone(st, p) {
 				p.Lifecycle, p.Reason = Retired, "its evidence is gone"
-			} else if p.Gate == "" && !p.IsOpsRunbook() {
-				_, t, live := evaluateScopedGate(st, p, "")
-				r.emit(nil, "refresh", st, periodicEmit{Pass: "overview_refresh", Period: day, Day: day, TargetID: p.ID,
-					EvidenceIDs: live, Summary: "candidate passes the tightened universal gate",
-					Action: SuggestionPromoteUniversal, Scenes: patternScenesFromTally(t), Reason: "tightened universal gate passed"})
+			} else if promoteScoped(p) {
+				p.Reason = "tightened universal gate passed"
 			}
 		}
 		if !samePattern(&before, p) {

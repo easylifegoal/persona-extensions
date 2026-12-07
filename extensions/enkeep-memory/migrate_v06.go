@@ -464,9 +464,10 @@ func buildV06Manifest(ls *ledger.State, st *store.State, pt *portrait.Portrait, 
 
 	// [界] dual-source duplicates in a rebuilt portrait, and the ExitTrace / rulebook checks of compiled standing.
 	tombstones := append(slices.Clone(ls.RejectedLineages), portraitTombstones(pt)...)
-	// Built under the default applicability merge (off) on purpose: this rebuild
-	// only counts guardrail duplicates for the migration report, is never saved,
-	// and writes no shadow snapshot.
+	// No applicability merge is passed on purpose: this rebuild only counts
+	// guardrail duplicates for the migration report, is never saved and writes
+	// no shadow snapshot. It runs off unless ENKEEP_APPLICABILITY_MERGE says
+	// otherwise (the environment override wins for every caller).
 	built := portrait.Build(st, portrait.BuildOptions{
 		Now: time.Now().UTC(), Lang: opts.Lang, DataThrough: today, Existing: pt,
 		LedgerItems: ls.ExportResidentWithPolicy(st, today, pol), RejectedLineages: tombstones,

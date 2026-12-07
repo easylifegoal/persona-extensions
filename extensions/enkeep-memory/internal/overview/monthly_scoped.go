@@ -21,8 +21,10 @@ func isStock(p *Pattern) bool {
 // monthlyScoped is Monthly under on. Its steps and order are the legacy ones;
 // the differences: rescued principles go through synthesizeScoped; alike
 // patterns are not merged, the merge is a suggestion; the stock is recounted on
-// the old gate with categories and source space that may only narrow, while
-// candidates take the tightened gate; the counter settlement is settleScoped;
+// the old gate with categories and source space that may only narrow (one
+// leaving use records its lifecycle in Withdrawn), while candidates take the
+// tightened gate; the counter settlement is settleScoped (candidates that pass
+// are promoted);
 // drift is counted as before but retiring is a suggestion, and so is closing
 // the era of a quiet project-bound pattern.
 func (r *Runner) monthlyScoped(ctx context.Context, st *store.State, s *State, month, end string) (*Run, error) {
@@ -36,6 +38,7 @@ func (r *Runner) monthlyScoped(ctx context.Context, st *store.State, s *State, m
 		cands := candidates(st, f, addDays(end, -rescueDays), "", func(e *entry.Entry) bool {
 			return e.Status == entry.Dormant && e.Grain == entry.Class && e.Count >= rescueMinCount
 		})
+		cands = groupCandidates(st, cands, "")
 		run.Counts["rescue_items_"+string(f)] = len(cands)
 		if len(cands) < 3 {
 			continue
@@ -113,7 +116,9 @@ func (r *Runner) monthlyScoped(ctx context.Context, st *store.State, s *State, m
 		if p.Gate == "" {
 			check = append(check, p.ID)
 		} else if p.Used() {
-			p.Lifecycle, p.Reason = Candidate, "no longer through the gate: "+p.Gate
+			// Stock leaving use keeps its lifecycle in Withdrawn, as the refresh
+			// does, so it stays stock and the legacy gate can restore it.
+			p.Withdrawn, p.Lifecycle, p.Reason = p.Lifecycle, Candidate, "no longer through the gate: "+p.Gate
 			touched = union(touched, p.ID)
 		}
 	}
@@ -165,4 +170,3 @@ func (r *Runner) monthlyScoped(ctx context.Context, st *store.State, s *State, m
 	run.Changed = touched
 	return run, nil
 }
-

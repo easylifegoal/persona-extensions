@@ -118,12 +118,12 @@ func (r *Runner) syncContractsScoped(ctx context.Context, st *store.State, s *St
 	return touched, nil
 }
 
-// applyContractProposalsScoped writes the model's proposals under on. An
-// existing live contract is not extended: its new members go to a suggestion.
-// A new contract (or a retired one seen again) is counted by recountScoped and
-// stays a candidate; the counter-example review decides whether it gets a
-// promote suggestion. One diverted to an ops runbook is kept as the legacy rules
-// keep runbooks.
+// applyContractProposalsScoped writes the model's proposals under on. A stock
+// contract is not extended: its new members go to a suggestion. A new contract,
+// an existing candidate (which takes the new members) or a retired one seen
+// again is counted by recountScoped and promoted when it passes the tightened
+// gate, as the legacy sync promotes on the old one. Members bring their live
+// same-text siblings.
 func (r *Runner) applyContractProposalsScoped(st *store.State, s *State, local map[string]*entry.Entry, localP map[string]*Pattern,
 	proposals []contractProposal, cutoff, now, lang string, run *Run) []string {
 	used := map[string]bool{}
@@ -158,13 +158,12 @@ func (r *Runner) applyContractProposalsScoped(st *store.State, s *State, local m
 			continue
 		}
 		facet := string(members[0].Facet)
-		var existing *Pattern
+		var p *Pattern
 		if ext := localP[prop.Extends]; ext != nil && ext.Facet == facet {
-			existing = ext
+			p = ext
 		}
-		if existing == nil {
-			id := patternID(facet, prop.Situation, prop.Choice, text)
-			existing = s.Patterns[id]
+		if p == nil {
+			p = s.Patterns[patternID(facet, prop.Situation, prop.Choice, text)]
 		}
 		var memberIDs, coveredIDs []string
 		for _, e := range members {
@@ -173,35 +172,45 @@ func (r *Runner) applyContractProposalsScoped(st *store.State, s *State, local m
 				coveredIDs = append(coveredIDs, e.ID)
 			}
 		}
-		if existing != nil && existing.Lifecycle != Retired && existing.Lifecycle != EraClosed {
-			r.emit(run, "contract", st, periodicEmit{Pass: passOf(run), Period: run.Period, Day: day, TargetID: existing.ID,
-				EvidenceIDs: union(slices.Clone(existing.EvidenceIDs), memberIDs...), Summary: "contract extension candidate",
+		memberIDs = expandSameText(st, memberIDs)
+		if p != nil && isStock(p) && p.Lifecycle != EraClosed {
+			r.emit(run, "contract", st, periodicEmit{Pass: passOf(run), Period: run.Period, Day: day, TargetID: p.ID,
+				EvidenceIDs: union(slices.Clone(p.EvidenceIDs), memberIDs...), Summary: "contract extension candidate",
 				Action: "extend_contract", RelatedIDs: memberIDs, Reason: prop.Reason, SuggestBasis: memberIDs})
 			continue
 		}
-		id := patternID(facet, prop.Situation, prop.Choice, text)
-		created := now
-		if existing != nil {
-			id, created = existing.ID, existing.Created // a retired contract seen again
+		if p == nil {
+			id := patternID(facet, prop.Situation, prop.Choice, text)
+			p = &Pattern{ID: id, Facet: facet, Kind: KindContract, Lifecycle: Candidate, Created: now}
+			s.Patterns[id] = p
+			run.Counts["contracts_new"]++
 		}
-		p := &Pattern{
-			ID:          id,
-			Facet:       facet,
-			Kind:        KindContract,
-			Lifecycle:   Candidate,
-			Text:        text,
-			Situation:   strings.TrimSpace(prop.Situation),
-			Choice:      strings.TrimSpace(prop.Choice),
-			Polarity:    normalizePolarity(prop.Polarity),
-			Exception:   mergeExceptions("", prop.Exception, members),
-			RuleType:    primaryRuleType(members),
-			EvidenceIDs: memberIDs,
-			CoveredIDs:  coveredIDs,
-			Reason:      strings.TrimSpace(prop.Reason),
-			Created:     created,
-			UpdatedAt:   now,
+		// A candidate takes the new members directly; a retired or era-closed
+		// contract seen again is a candidate again and keeps its old evidence and
+		// counters (their union with the new members), as the legacy sync does.
+		p.Lifecycle, p.Withdrawn = Candidate, ""
+		p.Kind = KindContract
+		p.Text = text
+		if sit := strings.TrimSpace(prop.Situation); sit != "" {
+			p.Situation = sit
 		}
-		sort.Strings(p.CoveredIDs)
+		if ch := strings.TrimSpace(prop.Choice); ch != "" {
+			p.Choice = ch
+		}
+		if pol := normalizePolarity(prop.Polarity); pol != "" {
+			p.Polarity = pol
+		}
+		p.Exception = mergeExceptions(p.Exception, prop.Exception, members)
+		if p.RuleType == "" {
+			p.RuleType = primaryRuleType(members) // shown only; never part of a decision under on
+		}
+		p.EvidenceIDs = union(p.EvidenceIDs, memberIDs...)
+		if len(coveredIDs) > 0 {
+			p.CoveredIDs = union(p.CoveredIDs, coveredIDs...)
+			sort.Strings(p.CoveredIDs)
+		}
+		p.Reason = strings.TrimSpace(prop.Reason)
+		p.UpdatedAt = now
 		var exempt bool
 		withEntryBasedExemption(p, func() { exempt = patternIsGuardrailExempt(st, p) })
 		if !exempt && patternIsOpsRunbook(p) {
@@ -210,19 +219,7 @@ func (r *Runner) applyContractProposalsScoped(st *store.State, s *State, local m
 			run.Counts["contracts_diverted_ops"]++
 		}
 		recountScoped(st, p, cutoff)
-		if p.IsOpsRunbook() && p.Gate == "" {
-			if p.Exception != "" {
-				p.Lifecycle = Scoped
-			} else {
-				p.Lifecycle = Core
-			}
-		} else {
-			p.Lifecycle = Candidate
-		}
-		s.Patterns[id] = p
-		if existing == nil {
-			run.Counts["contracts_new"]++
-		}
+		promoteScoped(p)
 		touched = union(touched, p.ID)
 		run.Counts["contracts_synced"]++
 	}

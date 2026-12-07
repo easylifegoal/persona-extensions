@@ -132,17 +132,35 @@ func periodicRecordID(prefix string, parts ...string) string {
 
 // sidecarKeys is an in-process index of the dedup keys already present in a
 // sidecar file, loaded by one streaming read the first time a file is used and
-// kept current by every append, so a write never rescans the file.
+// kept current by every append, so a write never rescans the file. The index
+// remembers the file's size and modification time after its own last read or
+// write; when another writer has changed the file since (the forget flow
+// rewriting it), the index is read again.
 type sidecarKeys struct {
 	mu    sync.Mutex
-	files map[string]map[string]bool
+	files map[string]*sidecarIndex
 }
 
-var periodicKeys = &sidecarKeys{files: map[string]map[string]bool{}}
+type sidecarIndex struct {
+	keys map[string]bool
+	size int64
+	mod  time.Time
+}
 
-func (x *sidecarKeys) loadLocked(path string) map[string]bool {
-	if keys, ok := x.files[path]; ok {
-		return keys
+var periodicKeys = &sidecarKeys{files: map[string]*sidecarIndex{}}
+
+func sidecarStat(path string) (int64, time.Time) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return -1, time.Time{}
+	}
+	return fi.Size(), fi.ModTime()
+}
+
+func (x *sidecarKeys) loadLocked(path string) *sidecarIndex {
+	size, mod := sidecarStat(path)
+	if idx, ok := x.files[path]; ok && idx.size == size && idx.mod.Equal(mod) {
+		return idx
 	}
 	keys := map[string]bool{}
 	if f, err := os.Open(path); err == nil {
@@ -163,8 +181,9 @@ func (x *sidecarKeys) loadLocked(path string) map[string]bool {
 		}
 		_ = f.Close()
 	}
-	x.files[path] = keys
-	return keys
+	idx := &sidecarIndex{keys: keys, size: size, mod: mod}
+	x.files[path] = idx
+	return idx
 }
 
 // appendOnce appends rec to dir/name unless a record with key is already there.
@@ -176,14 +195,15 @@ func (x *sidecarKeys) appendOnce(dir, name, key string, rec any) (bool, error) {
 	path := filepath.Join(dir, name)
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	keys := x.loadLocked(path)
-	if keys[key] {
+	idx := x.loadLocked(path)
+	if idx.keys[key] {
 		return false, nil
 	}
 	if err := appendSidecarJSONL(dir, name, rec); err != nil {
 		return false, err
 	}
-	keys[key] = true
+	idx.keys[key] = true
+	idx.size, idx.mod = sidecarStat(path)
 	return true, nil
 }
 
@@ -328,8 +348,10 @@ func profileCoreFactClass(st *store.State, live []string) bool {
 }
 
 // countScoped tallies evidence for the tightened gate: history-lane evidence
-// lines are left out (history only goes into provenance), and same-text sibling
-// entries count as one source.
+// lines are left out (history only goes into provenance). Sources are the union
+// of the source keys of every entry, so same-text siblings add their different
+// evidence and one evidence line on two siblings counts once; entries are
+// counted per same-text group (an unquoted group is one unquoted item).
 func countScoped(st *store.State, ids []string, cutoff string) tally {
 	var t tally
 	add := func(list *[]string, s string) {
@@ -337,23 +359,21 @@ func countScoped(st *store.State, ids []string, cutoff string) tally {
 			*list = append(*list, s)
 		}
 	}
-	groupKey := map[string]string{}
-	groupSize := map[string]int{}
-	for _, id := range ids {
-		if e := st.Entries[id]; e != nil && e.Live() {
-			groupSize[curate.SameTextGroupID(id)]++
-		}
-	}
+	groupQuoted := map[string]bool{}
+	var groups []string
 	for _, id := range ids {
 		e := st.Entries[id]
 		if e == nil || !e.Live() || entryAllHistoryEvidence(e) {
 			continue
 		}
 		g := curate.SameTextGroupID(id)
+		if _, ok := groupQuoted[g]; !ok {
+			groupQuoted[g] = false
+			groups = append(groups, g)
+		}
 		if isUserOwned(e) {
 			t.hasUserOwned = true
 		}
-		quoted := false
 		for _, ev := range evidenceOfCurrent(st, e, cutoff) {
 			x := st.Entries[ev.entry]
 			if x != nil {
@@ -368,18 +388,10 @@ func countScoped(st *store.State, ids []string, cutoff string) tally {
 			if !ev.quoted {
 				continue
 			}
-			quoted = true
-			key := ev.key
-			if groupSize[g] > 1 {
-				if k, ok := groupKey[g]; ok {
-					key = k
-				} else {
-					groupKey[g] = key
-				}
-			}
+			groupQuoted[g] = true
 			add(&t.scenes, "s:"+ev.group)
 			add(&t.groups, ev.group)
-			add(&t.sources, key)
+			add(&t.sources, ev.key)
 			add(&t.uniqueQuotes, entry.QuoteNormHash(ev.quoteKey))
 			add(&t.weeks, isoWeek(ev.day))
 			if ev.day > t.last {
@@ -393,12 +405,88 @@ func countScoped(st *store.State, ids []string, cutoff string) tally {
 		if e.Person != "" {
 			add(&t.people, e.Person)
 		}
-		if !quoted {
+	}
+	for _, g := range groups {
+		if !groupQuoted[g] {
 			t.unquoted++
 		}
 	}
 	sort.Strings(t.weeks)
 	return t
+}
+
+// sameTextIndex maps a same-text group id to its live entries, for groups
+// with more than one live entry (siblings exist only under on).
+func sameTextIndex(st *store.State) map[string][]string {
+	idx := map[string][]string{}
+	if st == nil {
+		return idx
+	}
+	for id, e := range st.Entries {
+		if e == nil || !e.Live() {
+			continue
+		}
+		g := curate.SameTextGroupID(id)
+		if g != id {
+			idx[g] = append(idx[g], id)
+		}
+	}
+	for g, ids := range idx {
+		if e := st.Entries[g]; e != nil && e.Live() && !slices.Contains(ids, g) {
+			ids = append(ids, g)
+		}
+		sort.Strings(ids)
+		idx[g] = ids
+	}
+	return idx
+}
+
+// groupOf is the live entries of id's same-text group (id alone without
+// siblings).
+func groupOf(idx map[string][]string, id string) []string {
+	if ids, ok := idx[curate.SameTextGroupID(id)]; ok && len(ids) > 1 {
+		return ids
+	}
+	return []string{id}
+}
+
+// expandSameText adds the live same-text siblings of ids, so a pattern backed
+// by one entry of a group is backed by the whole group.
+func expandSameText(st *store.State, ids []string) []string {
+	idx := sameTextIndex(st)
+	if len(idx) == 0 {
+		return ids
+	}
+	out := slices.Clone(ids)
+	for _, id := range ids {
+		out = union(out, groupOf(idx, id)...)
+	}
+	return out
+}
+
+// groupCandidates turns a candidate list under on into one candidate per
+// same-text group (the first in the list's order stands for the group), with
+// the group's tally (the union of its entries), and sorts it as candidates do.
+func groupCandidates(st *store.State, cands []candidate, cutoff string) []candidate {
+	idx := sameTextIndex(st)
+	if len(idx) == 0 {
+		return cands
+	}
+	seen := map[string]bool{}
+	var out []candidate
+	for _, c := range cands {
+		g := curate.SameTextGroupID(c.e.ID)
+		if seen[g] {
+			continue
+		}
+		seen[g] = true
+		if ids := groupOf(idx, c.e.ID); len(ids) > 1 {
+			c.t = count(st, ids, cutoff)
+		}
+		out = append(out, c)
+	}
+	sortCandidates(out)
+	return out
 }
 
 // evidenceOfCurrent is evidenceOf without history-lane lines.
@@ -702,11 +790,13 @@ func gateSuggestion(sg string) string {
 
 // narrowOnly keeps a used pattern's categories and source space from widening
 // under on: more categories or a newly set space are kept; a lost category or a
-// cleared or changed space is put back. It reports whether it put anything back.
-func narrowOnly(p *Pattern, prevCats []string, prevOrigin string) bool {
+// cleared or changed space is put back. It binds the periodic passes and the
+// model only: a category the user removed from a live backing entry
+// (CatsRemoved) stays removed. It reports whether it put anything back.
+func narrowOnly(st *store.State, p *Pattern, prevCats []string, prevOrigin string) bool {
 	widened := false
 	for _, c := range prevCats {
-		if !slices.Contains(p.Categories, c) {
+		if !slices.Contains(p.Categories, c) && !userRemovedCategory(st, p, c) {
 			p.Categories = append(p.Categories, c)
 			widened = true
 		}
@@ -719,6 +809,20 @@ func narrowOnly(p *Pattern, prevCats []string, prevOrigin string) bool {
 		widened = true
 	}
 	return widened
+}
+
+// userRemovedCategory reports whether the user removed category c from a live
+// entry backing p.
+func userRemovedCategory(st *store.State, p *Pattern, c string) bool {
+	if st == nil {
+		return false
+	}
+	for _, id := range followMerges(st, p.EvidenceIDs) {
+		if e := st.Entries[id]; e != nil && e.Live() && slices.Contains(e.CatsRemoved, c) {
+			return true
+		}
+	}
+	return false
 }
 
 // withEntryBasedExemption runs fn with the model-given RuleType hidden, so
@@ -738,7 +842,7 @@ func withEntryBasedExemption(p *Pattern, fn func()) {
 func recountLegacyOn(st *store.State, p *Pattern, cutoff string) bool {
 	prevCats, prevOrigin := slices.Clone(p.Categories), p.OriginSpace
 	withEntryBasedExemption(p, func() { recount(st, p, cutoff) })
-	return narrowOnly(p, prevCats, prevOrigin)
+	return narrowOnly(st, p, prevCats, prevOrigin)
 }
 
 // overviewShadow collects one shadow pass of this package; every field is a
@@ -748,13 +852,22 @@ type overviewShadow struct {
 	// contracts are the live contracts at the start of the pass; one that ends
 	// it as an ops runbook was diverted by the pass.
 	contracts map[string]bool
+	// stock are the stock patterns at the start of the pass (see isStock): on
+	// extends a candidate directly, so only extending these is avoided.
+	stock map[string]bool
 }
 
 func newOverviewShadow(s *State) *overviewShadow {
-	x := &overviewShadow{mutations: map[string][]string{}, contracts: map[string]bool{}}
+	x := &overviewShadow{mutations: map[string][]string{}, contracts: map[string]bool{}, stock: map[string]bool{}}
 	for id, p := range s.Patterns {
-		if p != nil && p.Lifecycle != Retired && p.IsContract() {
+		if p == nil {
+			continue
+		}
+		if p.Lifecycle != Retired && p.IsContract() {
 			x.contracts[id] = true
+		}
+		if isStock(p) && p.Lifecycle != EraClosed {
+			x.stock[id] = true
 		}
 	}
 	return x
@@ -763,6 +876,17 @@ func newOverviewShadow(s *State) *overviewShadow {
 func (x *overviewShadow) avoided(action string, ids ...string) {
 	if x == nil {
 		return
+	}
+	if strings.HasPrefix(action, "extend_") {
+		var kept []string
+		for _, id := range ids {
+			if x.stock[id] {
+				kept = append(kept, id)
+			}
+		}
+		if ids = kept; len(ids) == 0 {
+			return
+		}
 	}
 	x.mutations[action] = union(x.mutations[action], ids...)
 }
@@ -933,4 +1057,22 @@ func dayOfStamp(now string) string {
 
 func stampDay(t time.Time) string {
 	return t.UTC().Format("2006-01-02")
+}
+
+// sortCandidates orders candidates as candidatesInShard does: most spread
+// first.
+func sortCandidates(out []candidate) {
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if sa, sb := a.t.sceneCount(), b.t.sceneCount(); sa != sb {
+			return sa > sb
+		}
+		if len(a.t.sources) != len(b.t.sources) {
+			return len(a.t.sources) > len(b.t.sources)
+		}
+		if a.t.last != b.t.last {
+			return a.t.last > b.t.last
+		}
+		return a.e.ID < b.e.ID
+	})
 }

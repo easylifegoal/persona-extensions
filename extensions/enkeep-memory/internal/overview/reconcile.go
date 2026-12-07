@@ -93,7 +93,13 @@ func (r *Runner) Reconcile(ctx context.Context, st *store.State, s *State, run *
 			p.Hard = false
 			p.Reason = "ops_runbook: proper-noun/tool guard"
 			p.UpdatedAt = now
-			recount(st, p, cutoff)
+			if r.applicabilityMergeMode() == ApplicabilityMergeOn {
+				// The stock is recounted by the legacy rules with categories and
+				// source space that may only narrow.
+				recountLegacyOn(st, p, cutoff)
+			} else {
+				recount(st, p, cutoff)
+			}
 			touched = union(touched, p.ID)
 			run.Counts["reconcile_ops_diverted"]++
 		}
