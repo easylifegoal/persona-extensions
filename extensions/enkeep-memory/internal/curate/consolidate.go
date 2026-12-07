@@ -1067,6 +1067,10 @@ func classNeedsRecount(s *store.State, e *entry.Entry, t Tally) bool {
 }
 
 func classNeedsRecountWithMode(s *store.State, e *entry.Entry, t Tally, mode string) bool {
+	return classNeedsRecountWithShadow(s, e, t, mode, nil)
+}
+
+func classNeedsRecountWithShadow(s *store.State, e *entry.Entry, t Tally, mode string, shadowCol *curateShadowSettleCollector) bool {
 	if e.Count != len(t.For) || e.Chances != len(t.For)+len(t.Against) {
 		return true
 	}
@@ -1093,6 +1097,10 @@ func classNeedsRecountWithMode(s *store.State, e *entry.Entry, t Tally, mode str
 		}
 	}
 	scopes, defaulted := accumulateScopesForMode(mode, scopePartyOf(e), memberParties...)
+	if NormalizeApplicabilityMerge(mode) == ApplicabilityMergeShadow && shadowCol != nil {
+		scopedScopes, _ := accumulateScopesScoped(scopePartyOf(e), memberParties...)
+		shadowCol.recordClassScopeDiff(e.ID, scopes, scopedScopes)
+	}
 	if !slices.Equal(e.Scopes, scopes) || e.ScopeDefaulted != defaulted {
 		return true
 	}
@@ -1113,8 +1121,14 @@ func (c *Curator) settleSubset(today string, run *store.Run, onlyIDs map[string]
 	effectiveToday := maxDay(today, latestActiveDayOf(s))
 	mode := c.applicabilityMergeMode()
 	ids := sortedKeys(s.Entries)
-	var shadowDiffs, shadowQuietTotal, shadowEndRetired, shadowFutureCand int
-	var shadowQuietByCat map[string]int
+	var shadowCol *curateShadowSettleCollector
+	if mode == ApplicabilityMergeShadow {
+		runID := ""
+		if run != nil {
+			runID = run.ID
+		}
+		shadowCol = newCurateShadowSettleCollector(runID)
+	}
 	for _, g := range []entry.Grain{entry.Action, entry.Class, entry.Abstract} {
 		for _, id := range ids {
 			if onlyIDs != nil && !onlyIDs[id] {
@@ -1136,31 +1150,16 @@ func (c *Curator) settleSubset(today string, run *store.Run, onlyIDs map[string]
 			}
 			t := tally(s, e)
 			recounted := false
-			if g != entry.Action && classNeedsRecountWithMode(s, e, t, mode) {
+			if g != entry.Action && classNeedsRecountWithShadow(s, e, t, mode, shadowCol) {
 				e = c.mutateEntry(id)
 				recountWithMode(s, e, mode)
 				t = tally(s, e)
 				recounted = true
 			}
 			d, ask := SettleWithMode(s, e, t, effectiveToday, mode)
-			if mode == ApplicabilityMergeShadow {
+			if mode == ApplicabilityMergeShadow && shadowCol != nil {
 				scopedDec, _ := settleScoped(s, e, t, effectiveToday)
-				if scopedDec.Status != d.Status {
-					shadowDiffs++
-					if cat, ok := classifyQuietDormancyPrevented(e, d, scopedDec); ok {
-						shadowQuietTotal++
-						if shadowQuietByCat == nil {
-							shadowQuietByCat = map[string]int{}
-						}
-						shadowQuietByCat[cat]++
-					}
-					if scopedDec.Status == entry.Retired && d.Status != entry.Retired {
-						shadowEndRetired++
-					}
-					if scopedDec.Status == entry.Candidate && d.Status == entry.Stable && strings.Contains(scopedDec.Why, "start not yet reached") {
-						shadowFutureCand++
-					}
-				}
+				shadowCol.recordThreshold(e, d, scopedDec)
 			}
 			if g == entry.Abstract && d.Status == entry.Stable && !abstractStable(s, e) {
 				d = Decision{entry.Candidate, "fewer than two stable member classes"}
@@ -1190,8 +1189,8 @@ func (c *Curator) settleSubset(today string, run *store.Run, onlyIDs map[string]
 			}
 		}
 	}
-	if mode == ApplicabilityMergeShadow {
-		c.recordThresholdShadowStats(shadowDiffs, shadowQuietTotal, shadowQuietByCat, shadowEndRetired, shadowFutureCand)
+	if mode == ApplicabilityMergeShadow && shadowCol != nil && !shadowCol.empty() {
+		c.appendCurateShadowSnapshot(shadowCol.snapshot(c.now()))
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
@@ -778,6 +779,81 @@ func (l *LiveDeltaLog) OverlayState(base *State) (*State, []entry.LineageTombsto
 	return st, added, restored
 }
 
+var (
+	stateAppMergeMu    sync.RWMutex
+	stateAppMergeModes = map[weak.Pointer[State]]string{}
+)
+
+// SetStateApplicabilityMerge registers the effective applicability_merge mode
+// ("off" | "shadow" | "on") associated with a State so read-view overlays can
+// avoid widening Leverage.Reach/Horizon under applicability_merge=on while
+// keeping off/shadow byte-identical.
+func SetStateApplicabilityMerge(s *State, mode string) {
+	if s == nil {
+		return
+	}
+	normMode := "off"
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "shadow":
+		normMode = "shadow"
+	case "on":
+		normMode = "on"
+	}
+	wp := weak.Make(s)
+	stateAppMergeMu.Lock()
+	if len(stateAppMergeModes) > 256 {
+		for k := range stateAppMergeModes {
+			if k.Value() == nil {
+				delete(stateAppMergeModes, k)
+			}
+		}
+	}
+	stateAppMergeModes[wp] = normMode
+	stateAppMergeMu.Unlock()
+}
+
+func stateApplicabilityMergeMode(s *State) string {
+	if env := strings.ToLower(strings.TrimSpace(os.Getenv("ENKEEP_APPLICABILITY_MERGE"))); env != "" {
+		switch env {
+		case "shadow":
+			return "shadow"
+		case "on":
+			return "on"
+		default:
+			return "off"
+		}
+	}
+	if s == nil {
+		return "off"
+	}
+	wp := weak.Make(s)
+	stateAppMergeMu.RLock()
+	m := stateAppMergeModes[wp]
+	stateAppMergeMu.RUnlock()
+	if m == "" {
+		return "off"
+	}
+	return m
+}
+
+func sameTextGroupID(id string) string {
+	const suffix = "-ap"
+	idx := strings.LastIndex(id, suffix)
+	if idx <= 0 {
+		return id
+	}
+	num := id[idx+len(suffix):]
+	if len(num) == 0 || num[0] == '0' {
+		return id
+	}
+	for i := 0; i < len(num); i++ {
+		if num[i] < '0' || num[i] > '9' {
+			return id
+		}
+	}
+	return id[:idx]
+}
+
 // ApplyLiveDeltaOverlay deterministically overlays every unapplied event in snap onto an immutable base State
 // (returning base unchanged with zero allocations when nothing in snap is unapplied).
 func ApplyLiveDeltaOverlay(base *State, snap *LiveDeltaSnapshot) (*State, []entry.LineageTombstone, []entry.LineageTombstone) {
@@ -795,6 +871,7 @@ func ApplyLiveDeltaOverlay(base *State, snap *LiveDeltaSnapshot) (*State, []entr
 		return base, nil, nil
 	}
 
+	overlayMode := stateApplicabilityMergeMode(base)
 	out := *base
 	out.Entries = maps.Clone(base.Entries)
 	if out.Entries == nil {
@@ -834,7 +911,7 @@ func ApplyLiveDeltaOverlay(base *State, snap *LiveDeltaSnapshot) (*State, []entr
 			if by == "" {
 				by = "assistant"
 			}
-			markEntry := func(id string) {
+			markOne := func(id string) {
 				if e := mutableEntry(id); e != nil {
 					if n := len(e.Verdicts); n == 0 || e.Verdicts[n-1].Mark != "wrong" {
 						e.Verdicts = append(e.Verdicts, entry.Verdict{
@@ -845,6 +922,20 @@ func ApplyLiveDeltaOverlay(base *State, snap *LiveDeltaSnapshot) (*State, []entr
 						})
 					}
 					e.Updated = ev.At
+				}
+			}
+			markEntry := func(id string) {
+				markOne(id)
+				grp := sameTextGroupID(id)
+				var siblings []string
+				for oid := range out.Entries {
+					if oid != id && sameTextGroupID(oid) == grp {
+						siblings = append(siblings, oid)
+					}
+				}
+				sort.Strings(siblings)
+				for _, oid := range siblings {
+					markOne(oid)
 				}
 			}
 			for _, rawID := range append(slices.Clone(ev.TargetIDs), ev.EvidenceIDs...) {
@@ -870,7 +961,7 @@ func ApplyLiveDeltaOverlay(base *State, snap *LiveDeltaSnapshot) (*State, []entr
 			if by == "" {
 				by = "user"
 			}
-			restoreEntry := func(id string) {
+			restoreOne := func(id string) {
 				if e := mutableEntry(id); e != nil {
 					e.Deleted = false
 					if n := len(e.Verdicts); n > 0 && e.Verdicts[n-1].Mark == "wrong" {
@@ -882,6 +973,20 @@ func ApplyLiveDeltaOverlay(base *State, snap *LiveDeltaSnapshot) (*State, []entr
 						})
 					}
 					e.Updated = ev.At
+				}
+			}
+			restoreEntry := func(id string) {
+				restoreOne(id)
+				grp := sameTextGroupID(id)
+				var siblings []string
+				for oid := range out.Entries {
+					if oid != id && sameTextGroupID(oid) == grp {
+						siblings = append(siblings, oid)
+					}
+				}
+				sort.Strings(siblings)
+				for _, oid := range siblings {
+					restoreOne(oid)
 				}
 			}
 			for _, rawID := range append(slices.Clone(ev.TargetIDs), ev.EvidenceIDs...) {
@@ -911,7 +1016,7 @@ func ApplyLiveDeltaOverlay(base *State, snap *LiveDeltaSnapshot) (*State, []entr
 					continue
 				}
 				old := mutableEntry(cand.ID)
-				mergeOverlayEntry(old, cand, ev.Day, ev.FastHot)
+				mergeOverlayEntry(old, cand, ev.Day, ev.FastHot, overlayMode)
 			} else {
 				if ev.FastHot && entry.PassesBand0SecondaryGate(cand) && ev.Day != "" {
 					entry.SetFastHot(cand, ev.Day)
@@ -957,7 +1062,7 @@ func ApplyLiveDeltaOverlay(base *State, snap *LiveDeltaSnapshot) (*State, []entr
 }
 
 // mergeOverlayEntry merges a Fast-Path sighting onto a cloned overlay entry without double-counting sightings.
-func mergeOverlayEntry(old, e *entry.Entry, day string, fastHot bool) {
+func mergeOverlayEntry(old, e *entry.Entry, day string, fastHot bool, mode string) {
 	seenOcc := map[string]bool{}
 	seenLines := map[string]bool{}
 	for _, ev := range old.Evidence {
@@ -998,7 +1103,11 @@ func mergeOverlayEntry(old, e *entry.Entry, day string, fastHot bool) {
 		old.Flags = append(old.Flags, "durable")
 	}
 	old.MergeCategories(e)
-	old.MergeLeverage(e.Leverage)
+	if mode == "on" {
+		old.MergeLeverageScoped(e.Leverage)
+	} else {
+		old.MergeLeverage(e.Leverage)
+	}
 	if fastHot && entry.PassesBand0SecondaryGate(old) && day != "" {
 		entry.SetFastHot(old, day)
 	}

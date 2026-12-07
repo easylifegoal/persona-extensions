@@ -571,7 +571,9 @@ func (c *Curator) applyMerges(local map[string]*entry.Entry, kinds []mergeKind, 
 			}
 			sit := strings.TrimSpace(k.Situation)
 			t := strings.TrimSpace(k.Text)
-			wouldChange := len(relatedIDs) > 0 || (!userTouched(keep) && sit != "" && sit != keep.Situation)
+			textWouldChange := !userTouched(keep) && t != "" && t != keep.Text && !tombstoned(c.St.S, keep.Facet, t, keep.Person)
+			sitWouldChange := !userTouched(keep) && sit != "" && sit != keep.Situation
+			wouldChange := len(relatedIDs) > 0 || sitWouldChange || textWouldChange
 			if !wouldChange {
 				continue
 			}
@@ -579,6 +581,14 @@ func (c *Curator) applyMerges(local map[string]*entry.Entry, kinds []mergeKind, 
 			period := run.Period
 			if period == "" {
 				period = today
+			}
+			action := "merge_classes"
+			if len(relatedIDs) == 0 {
+				if textWouldChange && !sitWouldChange {
+					action = "reword_class"
+				} else {
+					action = "widen_class_situation"
+				}
 			}
 			evRec := PeriodicEvidenceRecord{
 				ID:         periodicRecordID("pev", "curate_weekly", period, keep.ID, strings.Join(memberIDs, ",")),
@@ -588,18 +598,13 @@ func (c *Curator) applyMerges(local map[string]*entry.Entry, kinds []mergeKind, 
 				Pass:       "curate_weekly",
 				Period:     period,
 				Day:        today,
+				Action:     action,
 				Summary:    "weekly class merge candidate",
 				MemberIDs:  memberIDs,
-				Provenance: cites,
 			}
-			_ = appendSidecarJSONL(c.stateDir(), PeriodicEvidenceFile, evRec)
-			run.Counts["periodic_merge_evidence"]++
+			var sugPtr *PeriodicSuggestionRecord
 			if !allEntriesHistoryOnly(c.St.S, members...) {
-				action := "merge_classes"
-				if len(relatedIDs) == 0 && t == "" {
-					action = "widen_class_situation"
-				}
-				sugRec := PeriodicSuggestionRecord{
+				sugPtr = &PeriodicSuggestionRecord{
 					ID:         periodicRecordID("psg", "curate_weekly", period, keep.ID, action, strings.Join(relatedIDs, ",")),
 					TargetID:   keep.ID,
 					TargetKind: "entry",
@@ -610,9 +615,13 @@ func (c *Curator) applyMerges(local map[string]*entry.Entry, kinds []mergeKind, 
 					Action:     action,
 					RelatedIDs: relatedIDs,
 					Reason:     clip(strings.TrimSpace(k.Reason), 120),
-					Provenance: cites,
 				}
-				_ = appendSidecarJSONL(c.stateDir(), PeriodicSuggestionsFile, sugRec)
+			}
+			evW, sugW := c.recordPeriodicSidecars(&evRec, sugPtr, cites, memberIDs)
+			if evW {
+				run.Counts["periodic_merge_evidence"]++
+			}
+			if sugW {
 				run.Counts["periodic_merge_suggestions"]++
 			}
 			continue

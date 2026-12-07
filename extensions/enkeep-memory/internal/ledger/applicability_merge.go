@@ -1,13 +1,22 @@
 package ledger
 
 import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
+
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
 const (
@@ -15,7 +24,13 @@ const (
 	ApplicabilityMergeShadow     = "shadow"
 	ApplicabilityMergeOn         = "on"
 	ApplicabilityMergeEnv        = "ENKEEP_APPLICABILITY_MERGE"
-	ApplicabilityMergeShadowFile = "applicability-merge-shadow.json"
+	ApplicabilityMergeShadowFile = "applicability-merge-shadow-ledger.jsonl"
+
+	PeriodicEvidenceFile    = "periodic-evidence.jsonl"
+	PeriodicSuggestionsFile = "periodic-suggestions.jsonl"
+	SourceTierPeriodic      = "periodic"
+
+	maxPeriodicProvenance = 20
 )
 
 func resolveApplicabilityMerge(configured string) string {
@@ -33,72 +48,391 @@ func resolveApplicabilityMerge(configured string) string {
 	}
 }
 
-// LedgerShadowDiff records sanitized old-vs-new compact-text preservation
-// counts for internal/ledger under applicability_merge=shadow.
-type LedgerShadowDiff struct {
-	UpdatedAt                   string `json:"updated_at,omitempty"`
-	CompactsConditionsPreserved int    `json:"compacts_conditions_preserved"`
+// LedgerShadowSnapshot is one append-only per-run snapshot line in
+// applicability-merge-shadow-ledger.jsonl (sanitized: rule IDs, counts, and
+// byte deltas only; never read-modify-written across runs or packages).
+type LedgerShadowSnapshot struct {
+	Timestamp                   string   `json:"timestamp"`
+	Kind                        string   `json:"kind"` // "map_offline" | "map_model"
+	FallbackToFullRuleIDs       []string `json:"fallback_to_full_rule_ids,omitempty"`
+	CompactsConditionsPreserved int      `json:"compacts_conditions_preserved"`
+	FallbackBytesDelta          int      `json:"fallback_bytes_delta"`
+	SemanticMergeTargetIDs      []string `json:"semantic_merge_target_ids,omitempty"`
+	SemanticMergesDeferred      int      `json:"semantic_merges_deferred,omitempty"`
 }
 
-func updateLedgerShadowDiff(dir string, now time.Time, delta int) {
-	if strings.TrimSpace(dir) == "" || delta <= 0 {
-		return
-	}
-	path := filepath.Join(dir, ApplicabilityMergeShadowFile)
-	root := map[string]json.RawMessage{}
-	if raw, err := os.ReadFile(path); err == nil && len(raw) > 0 {
-		_ = json.Unmarshal(raw, &root)
-	}
-	var cur LedgerShadowDiff
-	if sec, ok := root["ledger"]; ok && len(sec) > 0 {
-		_ = json.Unmarshal(sec, &cur)
-	}
-	cur.CompactsConditionsPreserved += delta
-	ts := now.UTC().Format(time.RFC3339)
-	cur.UpdatedAt = ts
-	if curBytes, err := json.Marshal(cur); err == nil {
-		root["ledger"] = curBytes
-	}
-	if tsBytes, err := json.Marshal(ts); err == nil {
-		root["updated_at"] = tsBytes
-	}
-	out, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return
-	}
-	out = append(out, '\n')
-	_ = writeLedgerFileAtomic0600(path, out)
+type ledgerShadowCollector struct {
+	kind           string
+	fallbackDeltas map[string]int
+	deferredMerges map[string]bool
 }
 
-func writeLedgerFileAtomic0600(path string, data []byte) error {
-	dir := filepath.Dir(path)
+func newLedgerShadowCollector(kind string) *ledgerShadowCollector {
+	return &ledgerShadowCollector{
+		kind:           kind,
+		fallbackDeltas: map[string]int{},
+		deferredMerges: map[string]bool{},
+	}
+}
+
+func (lc *ledgerShadowCollector) recordFallback(ruleID, legacy, scoped string) {
+	if lc == nil || legacy == scoped {
+		return
+	}
+	if ruleID == "" {
+		ruleID = "unknown"
+	}
+	lc.fallbackDeltas[ruleID] = len(scoped) - len(legacy)
+}
+
+func (lc *ledgerShadowCollector) recordDeferredMerge(keepID string) {
+	if lc == nil || keepID == "" {
+		return
+	}
+	lc.deferredMerges[keepID] = true
+}
+
+func (lc *ledgerShadowCollector) empty() bool {
+	return lc == nil || (len(lc.fallbackDeltas) == 0 && len(lc.deferredMerges) == 0)
+}
+
+func (lc *ledgerShadowCollector) flush(dir string, now time.Time, logf func(string, ...any)) {
+	if lc == nil || lc.empty() || strings.TrimSpace(dir) == "" {
+		return
+	}
+	ruleIDs := make([]string, 0, len(lc.fallbackDeltas))
+	bytesDelta := 0
+	for id, delta := range lc.fallbackDeltas {
+		ruleIDs = append(ruleIDs, id)
+		bytesDelta += delta
+	}
+	sort.Strings(ruleIDs)
+	mergeIDs := make([]string, 0, len(lc.deferredMerges))
+	for id := range lc.deferredMerges {
+		mergeIDs = append(mergeIDs, id)
+	}
+	sort.Strings(mergeIDs)
+	snap := LedgerShadowSnapshot{
+		Timestamp:                   now.UTC().Format(time.RFC3339),
+		Kind:                        lc.kind,
+		FallbackToFullRuleIDs:       ruleIDs,
+		CompactsConditionsPreserved: len(ruleIDs),
+		FallbackBytesDelta:          bytesDelta,
+		SemanticMergeTargetIDs:      mergeIDs,
+		SemanticMergesDeferred:      len(mergeIDs),
+	}
+	if err := appendLedgerSidecarJSONL(dir, ApplicabilityMergeShadowFile, snap); err != nil && logf != nil {
+		logf("ledger: shadow snapshot write (%s): %v", ApplicabilityMergeShadowFile, err)
+	}
+}
+
+// PeriodicCitation is the ledger-package copy of the structured provenance
+// reference appended to periodic-evidence.jsonl / periodic-suggestions.jsonl.
+type PeriodicCitation struct {
+	EntryID   string `json:"entry_id,omitempty"`
+	Source    string `json:"source,omitempty"`
+	Ref       string `json:"ref,omitempty"`
+	Day       string `json:"day,omitempty"`
+	Workspace string `json:"workspace,omitempty"`
+	Space     string `json:"space,omitempty"`
+	Era       string `json:"era,omitempty"`
+}
+
+type PeriodicEvidenceRecord struct {
+	ID              string             `json:"id"`
+	TargetID        string             `json:"target_id"`
+	TargetKind      string             `json:"target_kind"`
+	SourceTier      string             `json:"source_tier"`
+	Pass            string             `json:"pass"`
+	Period          string             `json:"period"`
+	Day             string             `json:"day"`
+	Action          string             `json:"action,omitempty"`
+	Summary         string             `json:"summary"`
+	MemberIDs       []string           `json:"member_ids,omitempty"`
+	Provenance      []PeriodicCitation `json:"provenance,omitempty"`
+	ProvenanceTotal int                `json:"provenance_total,omitempty"`
+	EvidenceDigest  string             `json:"evidence_digest,omitempty"`
+}
+
+type PeriodicSuggestionRecord struct {
+	ID              string             `json:"id"`
+	TargetID        string             `json:"target_id"`
+	TargetKind      string             `json:"target_kind"`
+	SourceTier      string             `json:"source_tier"`
+	Pass            string             `json:"pass"`
+	Period          string             `json:"period"`
+	Day             string             `json:"day"`
+	Action          string             `json:"action"`
+	RelatedIDs      []string           `json:"related_ids,omitempty"`
+	Reason          string             `json:"reason,omitempty"`
+	Provenance      []PeriodicCitation `json:"provenance,omitempty"`
+	ProvenanceTotal int                `json:"provenance_total,omitempty"`
+	EvidenceDigest  string             `json:"evidence_digest,omitempty"`
+}
+
+var (
+	ledgerPeriodicDedupMu    sync.Mutex
+	ledgerPeriodicDedupCache = map[string]map[string]bool{}
+)
+
+func ledgerPeriodicRecordID(prefix string, parts ...string) string {
+	h := sha256.New()
+	for _, p := range parts {
+		h.Write([]byte(p))
+		h.Write([]byte{0})
+	}
+	return prefix + "-" + hex.EncodeToString(h.Sum(nil))[:12]
+}
+
+func ledgerPeriodicDigest(cites []PeriodicCitation, ids []string) string {
+	h := sha256.New()
+	sids := slices.Clone(ids)
+	sort.Strings(sids)
+	for _, id := range sids {
+		h.Write([]byte("id:"))
+		h.Write([]byte(id))
+		h.Write([]byte{0})
+	}
+	for _, c := range cites {
+		h.Write([]byte(c.EntryID))
+		h.Write([]byte{1})
+		h.Write([]byte(c.Source))
+		h.Write([]byte{1})
+		h.Write([]byte(c.Ref))
+		h.Write([]byte{1})
+		h.Write([]byte(c.Day))
+		h.Write([]byte{1})
+		h.Write([]byte(c.Workspace))
+		h.Write([]byte{1})
+		h.Write([]byte(c.Space))
+		h.Write([]byte{1})
+		h.Write([]byte(c.Era))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+func appendLedgerSidecarJSONL(dir, name string, rec any) error {
+	if strings.TrimSpace(dir) == "" {
+		return nil
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".applicability-merge-*.tmp")
+	raw, err := json.Marshal(rec)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
+	raw = append(raw, '\n')
+	path := filepath.Join(dir, name)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
 		return err
 	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
+	_, werr := f.Write(raw)
+	_ = f.Chmod(0o600)
+	cerr := f.Close()
+	if werr != nil {
+		return werr
 	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
+	return cerr
+}
+
+func loadLedgerDedupLocked(path string) map[string]bool {
+	if m, ok := ledgerPeriodicDedupCache[path]; ok {
+		return m
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
+	m := map[string]bool{}
+	f, err := os.Open(path)
+	if err == nil {
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" {
+				continue
+			}
+			var hdr struct {
+				TargetID       string             `json:"target_id"`
+				Action         string             `json:"action"`
+				Summary        string             `json:"summary"`
+				EvidenceDigest string             `json:"evidence_digest"`
+				MemberIDs      []string           `json:"member_ids"`
+				RelatedIDs     []string           `json:"related_ids"`
+				Provenance     []PeriodicCitation `json:"provenance"`
+			}
+			if json.Unmarshal([]byte(line), &hdr) != nil {
+				continue
+			}
+			act := hdr.Action
+			if act == "" {
+				act = hdr.Summary
+			}
+			dig := hdr.EvidenceDigest
+			if dig == "" {
+				ids := hdr.RelatedIDs
+				if len(ids) == 0 {
+					ids = hdr.MemberIDs
+				}
+				dig = ledgerPeriodicDigest(hdr.Provenance, ids)
+			}
+			m[hdr.TargetID+"\x00"+act+"\x00"+dig] = true
+		}
+		_ = f.Close()
 	}
-	return nil
+	ledgerPeriodicDedupCache[path] = m
+	return m
+}
+
+func appendLedgerDedupPeriodicJSONL(dir, name, targetID, action, digest string, rec any) (bool, error) {
+	if strings.TrimSpace(dir) == "" {
+		return false, nil
+	}
+	path := filepath.Join(dir, name)
+	key := targetID + "\x00" + action + "\x00" + digest
+	ledgerPeriodicDedupMu.Lock()
+	defer ledgerPeriodicDedupMu.Unlock()
+	seen := loadLedgerDedupLocked(path)
+	if seen[key] {
+		return false, nil
+	}
+	if err := appendLedgerSidecarJSONL(dir, name, rec); err != nil {
+		return false, err
+	}
+	seen[key] = true
+	return true, nil
+}
+
+func collectLedgerRuleCitations(st *store.State, rules ...*LedgerRule) ([]PeriodicCitation, bool) {
+	seen := map[PeriodicCitation]bool{}
+	var out []PeriodicCitation
+	allHistory := true
+	seenAnyEv := false
+	add := func(c PeriodicCitation) {
+		if c.Source == "" && c.Ref == "" && c.Day == "" && c.Workspace == "" && c.Space == "" {
+			return
+		}
+		if !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	for _, r := range rules {
+		if r == nil {
+			continue
+		}
+		if st != nil {
+			for _, eid := range r.EvidenceIDs {
+				e := st.Entries[eid]
+				if e == nil {
+					continue
+				}
+				for _, ev := range e.Evidence {
+					seenAnyEv = true
+					if ev.Era != entry.EraHistory {
+						allHistory = false
+					}
+					add(PeriodicCitation{
+						EntryID:   e.ID,
+						Source:    strings.TrimSpace(ev.Source),
+						Ref:       strings.TrimSpace(ev.Ref),
+						Day:       strings.TrimSpace(ev.Day),
+						Workspace: strings.TrimSpace(ev.Workspace),
+						Space:     strings.TrimSpace(ev.Space),
+						Era:       strings.TrimSpace(ev.Era),
+					})
+				}
+			}
+		}
+		if r.Origin != "" && len(r.EvidenceIDs) == 0 {
+			seenAnyEv = true
+			allHistory = false
+			add(PeriodicCitation{
+				EntryID: r.ID,
+				Source:  "ledger:" + string(r.Origin),
+				Ref:     r.ID,
+				Day:     strings.TrimSpace(r.FirstSeen),
+			})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Day != out[j].Day {
+			return out[i].Day < out[j].Day
+		}
+		if out[i].EntryID != out[j].EntryID {
+			return out[i].EntryID < out[j].EntryID
+		}
+		if out[i].Ref != out[j].Ref {
+			return out[i].Ref < out[j].Ref
+		}
+		return out[i].Source < out[j].Source
+	})
+	return out, seenAnyEv && allHistory
+}
+
+func recordLedgerMergeSuggestion(dir string, st *store.State, keep *LedgerRule, drops []*LedgerRule, day, reason string, logf func(string, ...any)) {
+	if keep == nil || len(drops) == 0 {
+		return
+	}
+	rules := make([]*LedgerRule, 0, 1+len(drops))
+	rules = append(rules, keep)
+	dropIDs := make([]string, 0, len(drops))
+	memberIDs := []string{keep.ID}
+	for _, d := range drops {
+		if d == nil {
+			continue
+		}
+		rules = append(rules, d)
+		dropIDs = append(dropIDs, d.ID)
+		memberIDs = append(memberIDs, d.ID)
+	}
+	sort.Strings(dropIDs)
+	sort.Strings(memberIDs)
+	allCites, allHist := collectLedgerRuleCitations(st, rules...)
+	capped := allCites
+	if len(capped) > maxPeriodicProvenance {
+		capped = slices.Clone(allCites[:maxPeriodicProvenance])
+	}
+	digest := ledgerPeriodicDigest(allCites, memberIDs)
+	action := "merge_ledger_rules"
+	evRec := PeriodicEvidenceRecord{
+		ID:              ledgerPeriodicRecordID("pev", "ledger_map", day, keep.ID, strings.Join(dropIDs, ",")),
+		TargetID:        keep.ID,
+		TargetKind:      "ledger_rule",
+		SourceTier:      SourceTierPeriodic,
+		Pass:            "ledger_map",
+		Period:          day,
+		Day:             day,
+		Action:          action,
+		Summary:         "ledger semantic merge candidate",
+		MemberIDs:       memberIDs,
+		Provenance:      capped,
+		ProvenanceTotal: len(allCites),
+		EvidenceDigest:  digest,
+	}
+	if _, err := appendLedgerDedupPeriodicJSONL(dir, PeriodicEvidenceFile, evRec.TargetID, action, digest, evRec); err != nil && logf != nil {
+		logf("ledger: periodic evidence write (%s): %v", PeriodicEvidenceFile, err)
+	}
+	if !allHist {
+		sugRec := PeriodicSuggestionRecord{
+			ID:              ledgerPeriodicRecordID("psg", "ledger_map", day, keep.ID, action, strings.Join(dropIDs, ",")),
+			TargetID:        keep.ID,
+			TargetKind:      "ledger_rule",
+			SourceTier:      SourceTierPeriodic,
+			Pass:            "ledger_map",
+			Period:          day,
+			Day:             day,
+			Action:          action,
+			RelatedIDs:      dropIDs,
+			Reason:          clipRunes(strings.TrimSpace(reason), 120),
+			Provenance:      capped,
+			ProvenanceTotal: len(allCites),
+			EvidenceDigest:  digest,
+		}
+		if _, err := appendLedgerDedupPeriodicJSONL(dir, PeriodicSuggestionsFile, sugRec.TargetID, action, digest, sugRec); err != nil && logf != nil {
+			logf("ledger: periodic suggestion write (%s): %v", PeriodicSuggestionsFile, err)
+		}
+	}
 }
 
 // fullRuleWithException joins text and exception into a single-line canonical
@@ -112,7 +446,7 @@ func fullRuleWithException(text, exception string) string {
 	if exception == "" {
 		return text
 	}
-	if strings.Contains(strings.ToLower(text), strings.ToLower(exception)) {
+	if strings.Contains(normClauseForMatch(text), normClauseForMatch(exception)) {
 		return text
 	}
 	if hasHan(text) {
@@ -135,25 +469,151 @@ func hasHan(s string) bool {
 }
 
 var (
-	enCondClauseRe = regexp.MustCompile(`(?i)^\s*(when|if|before|after|while|during|in|for|on|only|unless|except|until)\b[^,;:]{2,}`)
-	zhCondClauseRe = regexp.MustCompile(`^\s*(当|在|如果|若|仅|除非|除|每次|凡|遇到|处理|修改|涉及)[^，,；;：:]{1,}`)
-	camelOrCodeRe  = regexp.MustCompile(`\b[A-Za-z][A-Za-z0-9]*(?:[A-Z][a-z0-9]+|[_./:-][A-Za-z0-9]+)+\b`)
-	enStopTokens   = map[string]bool{
-		"the": true, "a": true, "an": true, "to": true, "of": true, "for": true,
-		"in": true, "on": true, "at": true, "by": true, "with": true, "and": true,
-		"or": true, "be": true, "is": true, "are": true, "may": true, "can": true,
-		"when": true, "if": true, "before": true, "after": true, "while": true,
-		"during": true, "only": true, "unless": true, "except": true, "until": true,
-		"that": true, "this": true, "it": true, "its": true, "as": true, "than": true,
-		"user": true, "asks": true, "sent": true, "first": true, "apply": true,
+	// Keyword lists below ONLY trigger stricter verbatim preservation (more
+	// fallbacks to full text), NEVER relax or allow a compact through.
+	enConditionCueRe = regexp.MustCompile(`(?i)\b(when|if|before|after|while|during|until|unless|only|except|exempt|bypass|without|within|outside|in|on|for|project|workspace|channel|branch|repo|repository|staging|prod|production|env|environment)\b`)
+	camelOrCodeRe    = regexp.MustCompile(`\b[A-Za-z][A-Za-z0-9]*(?:[A-Z][a-z0-9]+|[_./:-][A-Za-z0-9]+)+\b`)
+	digitRe          = regexp.MustCompile(`[0-9]+`)
+	zhConditionCues  = []string{
+		"当", "时", "前", "后", "期间", "之前", "以后", "之后",
+		"只", "仅", "除", "例外", "豁免", "除非", "不适用",
+		"在", "里", "中", "内", "对", "凡", "如果", "若",
+		"每次", "遇到", "处理", "修改", "涉及", "发布",
+		"项目", "工作区", "频道", "环境", "分支", "仓库",
+		"直到", "截至", "截止", "一旦", "只要", "针对", "关于",
 	}
 )
 
+// normClauseForMatch applies light deterministic normalization (ASCII case,
+// full-width/half-width punctuation folding, whitespace collapse) while
+// preserving every lexical character in order.
+func normClauseForMatch(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\u3000':
+			b.WriteByte(' ')
+		case r >= 0xFF01 && r <= 0xFF5E:
+			b.WriteRune(unicode.ToLower(r - 0xFEE0))
+		case r >= 'A' && r <= 'Z':
+			b.WriteRune(r + ('a' - 'A'))
+		case r == '，' || r == '、':
+			b.WriteByte(',')
+		case r == '。':
+			b.WriteByte('.')
+		case r == '；':
+			b.WriteByte(';')
+		case r == '：':
+			b.WriteByte(':')
+		case r == '！':
+			b.WriteByte('!')
+		case r == '？':
+			b.WriteByte('?')
+		case r == '（':
+			b.WriteByte('(')
+		case r == '）':
+			b.WriteByte(')')
+		case r == '【' || r == '「' || r == '『':
+			b.WriteByte('[')
+		case r == '】' || r == '」' || r == '』':
+			b.WriteByte(']')
+		case r == '“' || r == '”':
+			b.WriteByte('"')
+		case r == '‘' || r == '’':
+			b.WriteByte('\'')
+		case unicode.IsSpace(r):
+			b.WriteByte(' ')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(strings.Join(strings.Fields(b.String()), " "))
+}
+
+func trimClauseBoundaryPunct(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool {
+		if unicode.IsSpace(r) {
+			return true
+		}
+		switch r {
+		case ',', ';', ':', '.', '!', '?', '(', ')', '[', ']', '"', '\'', '-', '—', '–':
+			return true
+		}
+		return false
+	})
+}
+
+// splitNormClauses splits a normalized text on clause-boundary punctuation
+// without splitting inside identifiers like config.json or v1.2.
+func splitNormClauses(normText string) []string {
+	if normText == "" {
+		return nil
+	}
+	rs := []rune(normText)
+	var out []string
+	start := 0
+	flush := func(end int) {
+		seg := trimClauseBoundaryPunct(string(rs[start:end]))
+		if seg != "" {
+			out = append(out, seg)
+		}
+	}
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		isBreak := false
+		switch r {
+		case ',', ';', ':', '!', '?', '\n':
+			isBreak = true
+		case '.':
+			// Only split on sentence-ending period (end of string or followed by space/non-alnum).
+			if i+1 == len(rs) || rs[i+1] == ' ' {
+				isBreak = true
+			}
+		}
+		if isBreak {
+			flush(i)
+			start = i + 1
+		}
+	}
+	flush(len(rs))
+	return out
+}
+
+func clauseRequiresVerbatim(origClause, normClause string) bool {
+	if normClause == "" {
+		return false
+	}
+	if enConditionCueRe.MatchString(normClause) {
+		return true
+	}
+	for _, cue := range zhConditionCues {
+		if strings.Contains(normClause, cue) {
+			return true
+		}
+	}
+	if camelOrCodeRe.MatchString(origClause) || digitRe.MatchString(normClause) {
+		return true
+	}
+	if strings.ContainsAny(normClause, "`/\\@") {
+		return true
+	}
+	return false
+}
+
 // ensureConditionPreservingCompact validates a candidate compact_text against
-// the rule's full text and exception so compact_text never loses conditions,
-// scope qualifiers, or exceptions. If candidate drops any condition or
-// exception, it returns fullRuleWithException(fullText, exception) and true
-// (indicating a fallback/preservation adjustment).
+// the rule's full text and exception under applicability_merge=on so
+// compact_text never drops any condition clause, scope/project/channel/time
+// qualifier, or explicit exception. Defaults to fullRuleWithException whenever
+// uncertain; keyword cues only increase fallback and never relax checks.
+//
+// Rollout dependency: enabling applicability_merge=on must wait until resident
+// exit line-length truncation (e.g. 260-byte line clips) is removed in the
+// exit unification package so preserved full sentences are not clipped downstream.
 func ensureConditionPreservingCompact(fullText, exception, candidate string) (string, bool) {
 	full := fullRuleWithException(fullText, exception)
 	cand := collapseWhitespace(candidate)
@@ -163,137 +623,107 @@ func ensureConditionPreservingCompact(fullText, exception, candidate string) (st
 	if full == "" {
 		return cand, false
 	}
-	if !compactPreservesConditions(fullText, exception, cand) {
+	if !compactPreservesConditionsVerbatim(fullText, exception, cand) {
 		return full, true
 	}
 	return cand, false
 }
 
-func compactPreservesConditions(fullText, exception, compact string) bool {
-	fullNorm := strings.ToLower(collapseWhitespace(fullText))
-	compNorm := strings.ToLower(collapseWhitespace(compact))
+func compactPreservesConditionsVerbatim(fullText, exception, compact string) bool {
+	compNorm := normClauseForMatch(compact)
 	if compNorm == "" {
 		return false
 	}
-	// 1. Named scope/project/path identifiers in fullText (e.g. ProjectAlpha,
-	//    foo_bar, config.json) must not be dropped from compact_text.
+	// 1. Named code/project/path identifiers in fullText or exception must appear verbatim.
 	for _, ident := range camelOrCodeRe.FindAllString(fullText, -1) {
 		if !strings.Contains(compNorm, strings.ToLower(ident)) {
 			return false
 		}
 	}
-	// 2. Leading conditional/scope clause in fullText must remain represented.
-	if clause := leadingConditionClause(fullText); clause != "" {
-		if !clausePreservedIn(clause, compNorm) {
+	for _, ident := range camelOrCodeRe.FindAllString(exception, -1) {
+		if !strings.Contains(compNorm, strings.ToLower(ident)) {
 			return false
 		}
 	}
-	// 3. Explicit exception must remain represented (both an exception cue or
-	//    substantial content overlap with exception).
-	if ex := strings.TrimSpace(exception); ex != "" {
-		if !clausePreservedIn(ex, compNorm) {
-			return false
-		}
-		if !hasExceptionCue(compNorm) && !strings.Contains(compNorm, strings.ToLower(collapseWhitespace(ex))) {
+	// 2. Separate Exception field must appear verbatim (never eligible for compression).
+	if exNorm := trimClauseBoundaryPunct(normClauseForMatch(exception)); exNorm != "" {
+		if !strings.Contains(compNorm, exNorm) {
 			return false
 		}
 	}
-	// 4. If fullText carries an inline exception/unless clause, compact must too.
-	if hasExceptionCue(fullNorm) && !hasExceptionCue(compNorm) {
-		return false
+	// 3. Split fullText into clauses. Every clause with condition/exception cues
+	//    or identifiers MUST appear verbatim in compact; at most ONE non-condition
+	//    clause may be compressed/paraphrased.
+	fullNorm := normClauseForMatch(fullText)
+	origClauses := splitOrigClauses(fullText)
+	normClauses := splitNormClauses(fullNorm)
+	if len(normClauses) == 0 {
+		return true
+	}
+	nonVerbatimNonCond := 0
+	for i, nc := range normClauses {
+		oc := nc
+		if i < len(origClauses) {
+			oc = origClauses[i]
+		}
+		if strings.Contains(compNorm, nc) {
+			continue
+		}
+		if clauseRequiresVerbatim(oc, nc) {
+			return false
+		}
+		nonVerbatimNonCond++
+		if nonVerbatimNonCond > 1 {
+			return false
+		}
 	}
 	return true
 }
 
-func leadingConditionClause(text string) string {
+func splitOrigClauses(text string) []string {
 	text = collapseWhitespace(text)
-	if m := enCondClauseRe.FindString(text); m != "" {
-		return m
+	if text == "" {
+		return nil
 	}
-	if m := zhCondClauseRe.FindString(text); m != "" {
-		return m
-	}
-	return ""
-}
-
-func hasExceptionCue(lower string) bool {
-	for _, cue := range []string{"except", "unless", "exempt", "bypass", "other than", "apart from", "例外", "除外", "除非", "豁免", "不适用于"} {
-		if strings.Contains(lower, cue) {
-			return true
-		}
-	}
-	return false
-}
-
-func clausePreservedIn(clause, targetLower string) bool {
-	if hasHan(clause) {
-		// Check 2-rune Han bigrams from clause.
-		var han []rune
-		for _, r := range clause {
-			if unicode.Is(unicode.Han, r) {
-				han = append(han, r)
-			}
-		}
-		if len(han) >= 2 {
-			hits := 0
-			total := 0
-			for i := 0; i+1 < len(han); i++ {
-				bg := string(han[i : i+2])
-				total++
-				if strings.Contains(targetLower, bg) {
-					hits++
-				}
-			}
-			if total > 0 && hits == 0 {
-				return false
-			}
-		}
-	}
-	toks := meaningfulWordTokens(clause)
-	if len(toks) == 0 {
-		return true
-	}
-	hits := 0
-	for _, tok := range toks {
-		if strings.Contains(targetLower, tok) {
-			hits++
-		}
-	}
-	need := 1
-	if len(toks) >= 4 {
-		need = 2
-	}
-	return hits >= need
-}
-
-func meaningfulWordTokens(s string) []string {
+	rs := []rune(text)
 	var out []string
-	seen := map[string]bool{}
-	var cur []rune
-	flush := func() {
-		if len(cur) == 0 {
-			return
-		}
-		w := strings.ToLower(string(cur))
-		cur = cur[:0]
-		if len(w) <= 1 && !unicode.IsDigit(rune(w[0])) {
-			return
-		}
-		if enStopTokens[w] || seen[w] {
-			return
-		}
-		seen[w] = true
-		out = append(out, w)
-	}
-	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
-			cur = append(cur, r)
-		} else {
-			flush()
+	start := 0
+	flush := func(end int) {
+		seg := strings.TrimSpace(string(rs[start:end]))
+		if seg != "" {
+			out = append(out, seg)
 		}
 	}
-	flush()
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		isBreak := false
+		switch r {
+		case ',', '，', '、', ';', '；', ':', '：', '!', '！', '?', '？', '。', '\n':
+			isBreak = true
+		case '.':
+			if i+1 == len(rs) || rs[i+1] == ' ' {
+				isBreak = true
+			}
+		}
+		if isBreak {
+			flush(i)
+			start = i + 1
+		}
+	}
+	flush(len(rs))
 	return out
+}
+
+func deterministicCompactScopedForRule(r *LedgerRule) string {
+	if r == nil {
+		return ""
+	}
+	if poles := compactPolesText(r.Poles); poles != "" && len(r.Poles) <= 2 {
+		if guarded, fellBack := ensureConditionPreservingCompact(r.Text, r.Exception, poles); !fellBack {
+			return guarded
+		}
+	}
+	return fullRuleWithException(r.Text, r.Exception)
 }
 
 func ensureDeterministicCompactsScoped(s *State) int {
@@ -301,11 +731,7 @@ func ensureDeterministicCompactsScoped(s *State) int {
 	for _, r := range s.Sorted(func(r *LedgerRule) bool {
 		return r.MergedInto == "" && r.Status.StandingEligible() && !r.UserEdited && strings.TrimSpace(r.CompactText) == ""
 	}) {
-		if poles := compactPolesText(r.Poles); poles != "" {
-			r.CompactText = poles
-		} else {
-			r.CompactText = fullRuleWithException(r.Text, r.Exception)
-		}
+		r.CompactText = deterministicCompactScopedForRule(r)
 		if r.CompactText != "" {
 			n++
 		}

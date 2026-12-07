@@ -387,14 +387,13 @@ func (c *Curator) keepAbstract(a, into *entry.Entry, today string, run *store.Ru
 			Pass:       "curate_weekly",
 			Period:     period,
 			Day:        today,
+			Action:     action,
 			Summary:    summary,
 			MemberIDs:  slices.Clone(a.Members),
-			Provenance: cites,
 		}
-		_ = appendSidecarJSONL(c.stateDir(), PeriodicEvidenceFile, evRec)
-		run.Counts["periodic_abstract_evidence"]++
+		var sugPtr *PeriodicSuggestionRecord
 		if !allEntriesHistoryOnly(s, memberEntries...) {
-			sugRec := PeriodicSuggestionRecord{
+			sugPtr = &PeriodicSuggestionRecord{
 				ID:         periodicRecordID("psg", "curate_weekly", period, targetID, action),
 				TargetID:   targetID,
 				TargetKind: "entry",
@@ -404,9 +403,13 @@ func (c *Curator) keepAbstract(a, into *entry.Entry, today string, run *store.Ru
 				Day:        today,
 				Action:     action,
 				RelatedIDs: slices.Clone(a.Members),
-				Provenance: cites,
 			}
-			_ = appendSidecarJSONL(c.stateDir(), PeriodicSuggestionsFile, sugRec)
+		}
+		evW, sugW := c.recordPeriodicSidecars(&evRec, sugPtr, cites, a.Members)
+		if evW {
+			run.Counts["periodic_abstract_evidence"]++
+		}
+		if sugW {
 			run.Counts["periodic_abstract_suggestions"]++
 		}
 		return nil
@@ -442,10 +445,10 @@ func (c *Curator) keepAbstract(a, into *entry.Entry, today string, run *store.Ru
 				memberParties = append(memberParties, scopePartyOf(m))
 			}
 		}
-		// RE2-10: an abstract entry builds scopes from scratch over its members,
-		// so both scopes and the transition marker are accumulated together from
-		// that exact member batch.
-		a.Scopes, a.ScopeDefaulted = accumulateScopesWithDefaulted(ScopeParty{}, memberParties...)
+		// An abstract entry builds scopes from scratch over its members, so both
+		// scopes and the transition marker are accumulated together from that
+		// exact member batch.
+		a.Scopes, a.ScopeDefaulted = accumulateScopesForMode(mode, ScopeParty{}, memberParties...)
 		a = c.create(a, run.ID)
 		run.Counts["abstract_new"]++
 		if mode == ApplicabilityMergeShadow {
@@ -675,13 +678,12 @@ func (c *Curator) runReviewImpact(ctx context.Context, m model.Model, today stri
 						Pass:       "curate_weekly",
 						Period:     period,
 						Day:        today,
+						Action:     action,
 						Summary:    summary,
-						Provenance: cites,
 					}
-					_ = appendSidecarJSONL(c.stateDir(), PeriodicEvidenceFile, evRec)
-					run.Counts["periodic_impact_evidence"]++
+					var sugPtr *PeriodicSuggestionRecord
 					if !allEntriesHistoryOnly(c.St.S, e) {
-						sugRec := PeriodicSuggestionRecord{
+						sugPtr = &PeriodicSuggestionRecord{
 							ID:         periodicRecordID("psg", "curate_weekly", period, e.ID, action),
 							TargetID:   e.ID,
 							TargetKind: "entry",
@@ -691,9 +693,13 @@ func (c *Curator) runReviewImpact(ctx context.Context, m model.Model, today stri
 							Day:        today,
 							Action:     action,
 							Reason:     clip(strings.TrimSpace(a.Reason), 120),
-							Provenance: cites,
 						}
-						_ = appendSidecarJSONL(c.stateDir(), PeriodicSuggestionsFile, sugRec)
+					}
+					evW, sugW := c.recordPeriodicSidecars(&evRec, sugPtr, cites, []string{e.ID})
+					if evW {
+						run.Counts["periodic_impact_evidence"]++
+					}
+					if sugW {
 						run.Counts["periodic_impact_suggestions"]++
 					}
 					if cp != nil {

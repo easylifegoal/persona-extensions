@@ -59,7 +59,7 @@ type MapOptions struct {
 	Policy             *Policy // nil uses DefaultPolicy() (shadow auto-promote + B-S6 gated)
 	Logf               func(format string, args ...any)
 	ApplicabilityMerge string // off (default) | shadow | on
-	StateDir           string // state dir for applicability-merge-shadow.json
+	StateDir           string // state dir for applicability-merge-shadow-ledger.jsonl and periodic sidecars
 }
 
 // MapResult summarizes one ledger.Map pass.
@@ -241,10 +241,13 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 	}
 
 	mode := resolveApplicabilityMerge(opt.ApplicabilityMerge)
-	shadowPreserved := 0
+	var shadowCol *ledgerShadowCollector
 
 	// Deterministic offline fallback when no model is supplied (or when only incremental hydration ran).
 	if opt.Model == nil || (len(cands) == 0 && !needsCompact) {
+		if mode == ApplicabilityMergeShadow {
+			shadowCol = newLedgerShadowCollector("map_offline")
+		}
 		for _, e := range cands {
 			accountDeterministic(e)
 		}
@@ -255,22 +258,24 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 				for _, r := range s.Sorted(func(r *LedgerRule) bool {
 					return r.MergedInto == "" && r.Status.StandingEligible() && !r.UserEdited && strings.TrimSpace(r.CompactText) == ""
 				}) {
-					if compactPolesText(r.Poles) == "" {
-						legacy := clipRunes(strings.TrimSpace(r.Text), compactMaxRunes)
-						scoped := fullRuleWithException(r.Text, r.Exception)
-						if legacy != scoped {
-							shadowPreserved++
-						}
+					legacy := compactPolesText(r.Poles)
+					if legacy == "" {
+						legacy = clipRunes(strings.TrimSpace(r.Text), compactMaxRunes)
 					}
+					scoped := deterministicCompactScopedForRule(r)
+					shadowCol.recordFallback(r.ID, legacy, scoped)
 				}
 			}
 			res.Compacted += ensureDeterministicCompacts(s)
-			if mode == ApplicabilityMergeShadow && shadowPreserved > 0 {
-				updateLedgerShadowDiff(opt.StateDir, now(), shadowPreserved)
+			if mode == ApplicabilityMergeShadow {
+				shadowCol.flush(opt.StateDir, now(), opt.Logf)
 			}
 		}
 		finalizeMapState(st, s, sig, asOf, pol, res)
 		return res, nil
+	}
+	if mode == ApplicabilityMergeShadow {
+		shadowCol = newLedgerShadowCollector("map_model")
 	}
 
 	// Model-assisted mapping & curation in bounded batches with adaptive halving
@@ -432,9 +437,11 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 					compact, _ = ensureConditionPreservingCompact(text, m.Exception, compact)
 				} else if mode == ApplicabilityMergeShadow && compact != "" {
 					scopedCompact, _ := ensureConditionPreservingCompact(text, m.Exception, compact)
-					if scopedCompact != compact {
-						shadowPreserved++
+					ruleKey := m.RuleID
+					if ruleKey == "" {
+						ruleKey = e.ID
 					}
+					shadowCol.recordFallback(ruleKey, compact, scopedCompact)
 				}
 				kind, ok := ParseRuleKind(m.Kind)
 				if !ok {
@@ -483,19 +490,39 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 			if keep == nil || keep.Status == StatusRetired {
 				continue
 			}
+			if mode == ApplicabilityMergeOn {
+				// P1-3: never auto-rewrite Poles without user reconciliation; emit PropRuleReconcile instead.
+				if len(mg.Poles) > 0 {
+					res.Proposals = append(res.Proposals, RuleProposal{
+						Kind:     PropRuleReconcile,
+						RuleID:   keep.ID,
+						OtherIDs: slices.Clone(mg.DropIDs),
+						Title:    "建议整合双端条件规则：" + clipRunes(keep.EffectiveText(), 42),
+						Detail:   mg.Reason,
+						Day:      dayPrefix(asOf),
+					})
+					continue
+				}
+				// Under applicability_merge=on, never let the model rewrite keep.Text
+				// or retire DropIDs in place; emit periodic evidence + suggestion only.
+				var validDrops []*LedgerRule
+				seenDrop := map[string]bool{}
+				for _, rawDropID := range mg.DropIDs {
+					dr := s.Resolve(rawDropID)
+					if dr == nil || dr.ID == keep.ID || dr.Status == StatusRetired || dr.UserEdited || seenDrop[dr.ID] {
+						continue
+					}
+					seenDrop[dr.ID] = true
+					validDrops = append(validDrops, dr)
+				}
+				if len(validDrops) > 0 {
+					recordLedgerMergeSuggestion(opt.StateDir, st, keep, validDrops, dayPrefix(asOf), mg.Reason, opt.Logf)
+				}
+				continue
+			}
 			mergedText := cleanModelText(mg.Text, "", lang, &res.ScriptContaminated)
 			compactText := cleanModelText(mg.CompactText, "", lang, &res.ScriptContaminated)
-			if mode == ApplicabilityMergeOn && compactText != "" {
-				fullBase := mergedText
-				if fullBase == "" {
-					fullBase = keep.Text
-				}
-				exBase := strings.TrimSpace(mg.Exception)
-				if exBase == "" {
-					exBase = keep.Exception
-				}
-				compactText, _ = ensureConditionPreservingCompact(fullBase, exBase, compactText)
-			} else if mode == ApplicabilityMergeShadow && compactText != "" {
+			if mode == ApplicabilityMergeShadow && compactText != "" {
 				fullBase := mergedText
 				if fullBase == "" {
 					fullBase = keep.Text
@@ -505,9 +532,7 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 					exBase = keep.Exception
 				}
 				scopedCompact, _ := ensureConditionPreservingCompact(fullBase, exBase, compactText)
-				if scopedCompact != compactText {
-					shadowPreserved++
-				}
+				shadowCol.recordFallback(keep.ID, compactText, scopedCompact)
 			}
 			// P1-3: never auto-rewrite Poles without user reconciliation; emit PropRuleReconcile instead.
 			if len(mg.Poles) > 0 {
@@ -523,7 +548,11 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 			}
 			before := countRetired(s)
 			if err := s.MergeRules(keep.ID, mg.DropIDs, mergedText, compactText, mg.Exception, nil, asOf); err == nil {
-				res.Merged += countRetired(s) - before
+				retiredNow := countRetired(s) - before
+				res.Merged += retiredNow
+				if mode == ApplicabilityMergeShadow && retiredNow > 0 {
+					shadowCol.recordDeferredMerge(keep.ID)
+				}
 			}
 		}
 
@@ -543,9 +572,7 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 				legacy := clipRunes(ct, compactMaxRunes+15)
 				if mode == ApplicabilityMergeShadow {
 					scoped, _ := ensureConditionPreservingCompact(r.Text, r.Exception, ct)
-					if scoped != legacy {
-						shadowPreserved++
-					}
+					shadowCol.recordFallback(r.ID, legacy, scoped)
 				}
 				r.CompactText = legacy
 			}
@@ -573,18 +600,17 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 			for _, r := range s.Sorted(func(r *LedgerRule) bool {
 				return r.MergedInto == "" && r.Status.StandingEligible() && !r.UserEdited && strings.TrimSpace(r.CompactText) == ""
 			}) {
-				if compactPolesText(r.Poles) == "" {
-					legacy := clipRunes(strings.TrimSpace(r.Text), compactMaxRunes)
-					scoped := fullRuleWithException(r.Text, r.Exception)
-					if legacy != scoped {
-						shadowPreserved++
-					}
+				legacy := compactPolesText(r.Poles)
+				if legacy == "" {
+					legacy = clipRunes(strings.TrimSpace(r.Text), compactMaxRunes)
 				}
+				scoped := deterministicCompactScopedForRule(r)
+				shadowCol.recordFallback(r.ID, legacy, scoped)
 			}
 		}
 		res.Compacted += ensureDeterministicCompacts(s)
-		if mode == ApplicabilityMergeShadow && shadowPreserved > 0 {
-			updateLedgerShadowDiff(opt.StateDir, now(), shadowPreserved)
+		if mode == ApplicabilityMergeShadow {
+			shadowCol.flush(opt.StateDir, now(), opt.Logf)
 		}
 	}
 	finalizeMapState(st, s, sig, asOf, pol, res)

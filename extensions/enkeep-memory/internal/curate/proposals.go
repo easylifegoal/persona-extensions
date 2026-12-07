@@ -1508,10 +1508,13 @@ func (c *Curator) forgetWithStatus(from func(ref string) bool) (removed int, sta
 		}
 	}
 	legacyBefore := bytes.Clone(c.St.S.LegacyMemory)
-	n, texts, droppedQuoteRefs := c.forgetEntries(from)
+	n, texts, droppedQuoteRefs, droppedEntryIDs := c.forgetEntriesWithDropped(from)
 	removed += n
 	if n > 0 || !bytes.Equal(legacyBefore, c.St.S.LegacyMemory) {
 		stateChanged = true
+	}
+	if serr := scrubPeriodicSidecarsForForget(c.stateDir(), from, droppedEntryIDs); serr != nil {
+		c.logf("curate: scrub periodic sidecars on forget: %v", serr)
 	}
 	gone = append(gone, texts...)
 	for k, d := range c.St.S.Digests {

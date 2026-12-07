@@ -19,8 +19,6 @@ const siblingIDSuffix = "-ap"
 
 // SameTextGroupID strips a trailing applicability-split suffix ("-ap<N>", N >= 1)
 // so kept-separate siblings of the same statement share one canonical group ID.
-// When combined with an existing "-rw" suffix, "-ap<N>" sits last and only
-// "-ap<N>" is stripped.
 func SameTextGroupID(id string) string {
 	idx := strings.LastIndex(id, siblingIDSuffix)
 	if idx <= 0 {
@@ -202,6 +200,30 @@ func DecideApplicabilityMerge(a, b *entry.Entry, opts ApplicabilityMergeOptions)
 		return dec
 	}
 
+	// Condition 5b (unresolved project scope names): when KnownProjects is not
+	// passed here, a project scope name that fails to resolve against local
+	// evidence/seed could later resolve at an exit with a non-empty project
+	// catalog. Exempt PersonFact parties (for whom scope names are citations
+	// only); otherwise require both parties' unresolved-name sets (normalized
+	// with normCoord) and evidence system sets to match identically, and reject
+	// mixing unlimited with a non-unlimited unresolved-name party.
+	unresA := unresolvedProjectScopeNames(inA)
+	unresB := unresolvedProjectScopeNames(inB)
+	if len(unresA) > 0 || len(unresB) > 0 {
+		if !slices.Equal(unresA, unresB) {
+			dec.Reason = KeepSeparatePostCheckMismatch
+			return dec
+		}
+		if !stringSetEqual(combinedEntrySystems(opts.State, a), combinedEntrySystems(opts.State, b)) {
+			dec.Reason = KeepSeparatePostCheckMismatch
+			return dec
+		}
+		if (classA == PlaceClassUnlimited) != (classB == PlaceClassUnlimited) {
+			dec.Reason = KeepSeparatePostCheckMismatch
+			return dec
+		}
+	}
+
 	// Condition 6: build an order-independent candidate merged entry using the
 	// shared trimEvidenceScoped rule and verify internal/settle invariants.
 	mergedVt := mergeValidTimeBounds(appA.Time.Vt, appB.Time.Vt)
@@ -223,6 +245,14 @@ func DecideApplicabilityMerge(a, b *entry.Entry, opts ApplicabilityMergeOptions)
 		dec.Reason = KeepSeparatePostCheckMismatch
 		dec.Candidate = cand
 		return dec
+	}
+	if !inMerged.PersonFact {
+		unresMerged := unresolvedProjectScopeNames(inMerged)
+		if !slices.Equal(unresMerged, unresA) {
+			dec.Reason = KeepSeparatePostCheckMismatch
+			dec.Candidate = cand
+			return dec
+		}
 	}
 	if cell == MergeCellRow4LimitedLimited {
 		wantLimited := unionPlaces(appA.Place.LimitedTo, appB.Place.LimitedTo)
@@ -304,6 +334,7 @@ func EntryDecisionSignature(e *entry.Entry, opts ApplicabilityMergeOptions) stri
 		}
 	}
 	sort.Strings(concreteNames)
+	unresNames := unresolvedProjectScopeNames(in)
 	return strings.Join([]string{
 		string(cls),
 		reachKey,
@@ -312,6 +343,7 @@ func EntryDecisionSignature(e *entry.Entry, opts ApplicabilityMergeOptions) stri
 		hex.EncodeToString(condHash[:8]),
 		strings.Join(sysList, ","),
 		strings.Join(concreteNames, ","),
+		strings.Join(unresNames, ","),
 	}, "||")
 }
 
@@ -745,7 +777,7 @@ func buildOrderIndependentCandidate(a, b *entry.Entry, cell MergeTableCell, merg
 	// 3. Evidence: order-independent dedup + sort + location-preserving 60-row trim
 	//    (identical trimEvidenceScoped code used by real on-mode merge).
 	mergedEv := mergeEvidenceDedupSorted(entryEffectiveEvidence(st, a), entryEffectiveEvidence(st, b))
-	cand.Evidence = trimEvidenceScoped(mergedEv, cand.Scopes, opts.MainSpaceNames)
+	cand.Evidence = trimEvidenceScoped(mergedEv, cand.Scopes, opts.MainSpaceNames, mergedReach)
 
 	// 4. Seed: order-independent selection if present. When the union start is
 	//    unbounded (mergedVt == nil or mergedVt.F == ""), clear Seed.Effective on
@@ -845,6 +877,58 @@ func mergeScopesOrderIndependent(a, b []entry.Scope) []entry.Scope {
 	return out
 }
 
+func normScopeCoord(s string) string {
+	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(s))), " ")
+}
+
+func stringSetEqual(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if !b[k] {
+			return false
+		}
+	}
+	return true
+}
+
+// unresolvedProjectScopeNames mirrors internal/settle's ScopeProject name
+// resolution check. PersonFact inputs are exempt (scope names are citations
+// only and never bind place).
+func unresolvedProjectScopeNames(in settle.ApplicabilityInput) []string {
+	if in.PersonFact || in.Seed != nil {
+		return nil
+	}
+	known := map[string]bool{}
+	for _, p := range in.KnownProjects {
+		if k := normScopeCoord(p); k != "" {
+			known[k] = true
+		}
+	}
+	evWS := map[string]bool{}
+	for _, ev := range in.Evidence {
+		if k := normScopeCoord(ev.Workspace); k != "" {
+			evWS[k] = true
+		}
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, sc := range in.Scopes {
+		if sc.Kind != entry.ScopeProject {
+			continue
+		}
+		n := normScopeCoord(sc.Name)
+		if n == "" || known[n] || evWS[n] || seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func evidenceLess(a, b entry.Evidence) bool {
 	if a.Day != b.Day {
 		return a.Day < b.Day
@@ -870,12 +954,56 @@ func evidenceLess(a, b entry.Evidence) bool {
 	if a.Era != b.Era {
 		return a.Era < b.Era
 	}
-	return a.Quote < b.Quote
+	if a.Who != b.Who {
+		return a.Who < b.Who
+	}
+	if a.Role != b.Role {
+		return a.Role < b.Role
+	}
+	if a.SessionClass != b.SessionClass {
+		return a.SessionClass < b.SessionClass
+	}
+	if a.Authority != b.Authority {
+		return a.Authority < b.Authority
+	}
+	if a.Quote != b.Quote {
+		return a.Quote < b.Quote
+	}
+	return a.QuoteRef < b.QuoteRef
 }
 
 func evidenceDedupKey(ev entry.Evidence) string {
-	return fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%s\x00%s\x00%s\x00%s",
-		ev.Day, ev.Ref, ev.N, ev.Seq, ev.Source, ev.Workspace, ev.Space, ev.Era)
+	return fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s",
+		ev.Day, ev.Ref, ev.N, ev.Seq, ev.Source, ev.Workspace, ev.Space, ev.Era,
+		ev.Who, ev.Role, ev.Quote, string(ev.SessionClass), string(ev.Authority))
+}
+
+func evidenceAuthorityRank(a entry.AuthorityTier) int {
+	if a.IsDirectUser() {
+		return 3
+	}
+	if strings.TrimSpace(string(a)) != "" {
+		return 1
+	}
+	return 0
+}
+
+// evidenceBetter chooses the richer row on dedup-key collision: prefer non-empty
+// Quote, stronger Authority, non-empty QuoteRef, then deterministic evidenceLess.
+func evidenceBetter(cand, prev entry.Evidence) bool {
+	cq, pq := strings.TrimSpace(cand.Quote) != "", strings.TrimSpace(prev.Quote) != ""
+	if cq != pq {
+		return cq
+	}
+	ca, pa := evidenceAuthorityRank(cand.Authority), evidenceAuthorityRank(prev.Authority)
+	if ca != pa {
+		return ca > pa
+	}
+	cr, pr := strings.TrimSpace(cand.QuoteRef) != "", strings.TrimSpace(prev.QuoteRef) != ""
+	if cr != pr {
+		return cr
+	}
+	return evidenceLess(cand, prev)
 }
 
 func mergeEvidenceDedupSorted(a, b []entry.Evidence) []entry.Evidence {
@@ -886,7 +1014,7 @@ func mergeEvidenceDedupSorted(a, b []entry.Evidence) []entry.Evidence {
 	add := func(list []entry.Evidence) {
 		for _, ev := range list {
 			k := evidenceDedupKey(ev)
-			if prev, exists := byKey[k]; !exists || evidenceLess(ev, prev) {
+			if prev, exists := byKey[k]; !exists || evidenceBetter(ev, prev) {
 				byKey[k] = ev
 			}
 		}
@@ -930,10 +1058,11 @@ func isMainDialogueEvidence(ev entry.Evidence, mainSpaceNames []string) bool {
 // cap shared by both real merges and DecideApplicabilityMerge's post-check.
 // Rows are sorted deterministically by (Day, Ref, ...); when len > maxEvidence,
 // at least one newest row is retained for every distinct (system, space,
-// workspace, main-dialogue) tuple and every resolved project-scope name, and
-// remaining slots are filled with the newest remaining rows. Off and shadow
-// modes continue to use legacy trimEvidence unchanged.
-func trimEvidenceScoped(ev []entry.Evidence, scopes []entry.Scope, mainSpaceNames []string) []entry.Evidence {
+// workspace, main-dialogue) tuple, every resolved project-scope name, and
+// (when reach is one_off) every distinct task unit Ref; remaining slots are
+// filled with the newest remaining rows. Off and shadow modes continue to use
+// legacy trimEvidence unchanged.
+func trimEvidenceScoped(ev []entry.Evidence, scopes []entry.Scope, mainSpaceNames []string, reach string) []entry.Evidence {
 	if len(ev) == 0 {
 		return nil
 	}
@@ -942,22 +1071,25 @@ func trimEvidenceScoped(ev []entry.Evidence, scopes []entry.Scope, mainSpaceName
 		return sorted
 	}
 
-	// Map each distinct location key and each ScopeProject name to its newest index.
+	// Map each distinct location key, each ScopeProject name, and (for one_off)
+	// each distinct unit Ref to its newest index.
 	protectedIdx := map[int]bool{}
 	newestByLoc := map[string]int{}
+	newestByRef := map[string]int{}
+	isOneOff := strings.EqualFold(strings.TrimSpace(reach), entry.ReachOneOff)
 	projectNames := map[string]bool{}
 	for _, sc := range scopes {
 		if sc.Kind == entry.ScopeProject {
-			if k := strings.ToLower(strings.TrimSpace(sc.Name)); k != "" {
+			if k := normScopeCoord(sc.Name); k != "" {
 				projectNames[k] = true
 			}
 		}
 	}
 	newestByProject := map[string]int{}
 	for i, r := range sorted {
-		sys := strings.ToLower(strings.TrimSpace(settle.SystemOfSource(r.Source, r.Ref)))
-		sp := strings.ToLower(strings.TrimSpace(r.Space))
-		ws := strings.ToLower(strings.TrimSpace(r.Workspace))
+		sys := normScopeCoord(settle.SystemOfSource(r.Source, r.Ref))
+		sp := normScopeCoord(r.Space)
+		ws := normScopeCoord(r.Workspace)
 		mainFlag := "0"
 		if isMainDialogueEvidence(r, mainSpaceNames) {
 			mainFlag = "1"
@@ -967,11 +1099,19 @@ func trimEvidenceScoped(ev []entry.Evidence, scopes []entry.Scope, mainSpaceName
 		if ws != "" && projectNames[ws] {
 			newestByProject[ws] = i
 		}
+		if isOneOff {
+			if refKey := strings.TrimSpace(r.Ref); refKey != "" {
+				newestByRef[refKey] = i
+			}
+		}
 	}
 	for _, idx := range newestByLoc {
 		protectedIdx[idx] = true
 	}
 	for _, idx := range newestByProject {
+		protectedIdx[idx] = true
+	}
+	for _, idx := range newestByRef {
 		protectedIdx[idx] = true
 	}
 

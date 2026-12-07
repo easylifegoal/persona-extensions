@@ -212,7 +212,7 @@ func (c *Curator) Migrate() (MigrateReport, error) {
 				m.Flags = appendFlag(m.Flags, flagCounterOf+pid)
 			}
 		}
-		recount(s, c.mutateEntry(pid))
+		recountWithMode(s, c.mutateEntry(pid), c.applicabilityMergeMode())
 	}
 	for _, id := range sortedKeys(s.Traits) {
 		t := s.Traits[id]
@@ -231,7 +231,7 @@ func (c *Curator) Migrate() (MigrateReport, error) {
 			}
 		}
 		tid := put(id, e)
-		recount(s, c.mutateEntry(tid))
+		recountWithMode(s, c.mutateEntry(tid), c.applicabilityMergeMode())
 	}
 	for _, id := range sortedKeys(s.Rules) {
 		r := s.Rules[id]

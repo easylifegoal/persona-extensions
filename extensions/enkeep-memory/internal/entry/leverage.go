@@ -231,7 +231,11 @@ func MergeHorizonScoped(a, b string) string {
 
 // MergeLeverageScoped folds a compatible sighting's leverage reading into e
 // using order-independent non-widening rules (MergeReachScoped +
-// MergeHorizonScoped). Principle, dimension, and hint follow MergeLeverage.
+// MergeHorizonScoped). Precondition: callers under applicability_merge=on MUST
+// run DecideApplicabilityMerge first so conflicting binding reaches are kept
+// separate and never passed here; if called with conflicting binding reaches,
+// Reach is left untouched rather than widened. Principle, dimension, and hint
+// follow MergeLeverage.
 func (e *Entry) MergeLeverageScoped(n *Leverage) {
 	n = n.Normalize()
 	if n == nil {

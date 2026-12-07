@@ -334,8 +334,7 @@ func (c *Curator) applyLiveDeltaRestoreLocked(ev store.LiveDeltaEvent) {
 		now = c.stamp()
 	}
 	seenIDs := map[string]bool{}
-	restoreEntry := func(id string) {
-		id = stripLiveDeltaPrefix(id)
+	restoreOne := func(id string) {
 		if id == "" || seenIDs[id] {
 			return
 		}
@@ -362,6 +361,15 @@ func (c *Curator) applyLiveDeltaRestoreLocked(ev store.LiveDeltaEvent) {
 		if changed {
 			e.Updated = now
 			c.commitFullAt(entry.EvUser, e, "", ActRestore+" by "+by, "", now)
+		}
+	}
+	restoreEntry := func(id string) {
+		id = stripLiveDeltaPrefix(id)
+		if id == "" {
+			return
+		}
+		for _, gid := range c.sameTextGroupEntryIDs(id) {
+			restoreOne(gid)
 		}
 	}
 	for _, rawID := range ev.TargetIDs {

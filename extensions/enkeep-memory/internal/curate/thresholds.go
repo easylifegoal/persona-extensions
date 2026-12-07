@@ -236,8 +236,8 @@ func SettleWithMode(s *store.State, e *entry.Entry, t Tally, today, mode string)
 // settleScoped settles an entry's lifecycle using only its own valid-time
 // bounds via internal/settle (never retiring or sleeping by category/clock
 // quiet days). Past explicit end -> Retired; before explicit start -> Candidate
-// (matching settle_v2); already-Stable entries without a reached end or recent
-// counter-examples remain Stable.
+// (matching settle_v2); entries whose supporting evidence or members were
+// removed still fall back to Candidate just like legacy Settle.
 func settleScoped(s *store.State, e *entry.Entry, t Tally, today string) (Decision, bool) {
 	if e.Status == entry.Retired || e.Deleted || e.MergedInto != "" {
 		return Decision{e.Status, "not live"}, false
@@ -247,7 +247,7 @@ func settleScoped(s *store.State, e *entry.Entry, t Tally, today string) (Decisi
 	}
 
 	if today != "" {
-		appIn := settle.ApplicabilityFromEntry(e, EntryLegacyDefaultGlobal(e), nil, nil)
+		appIn := settle.ApplicabilityFromEntry(e, EntryLegacyDefaultGlobalInState(s, e), nil, nil)
 		ta := settle.ComputeApplicability(appIn).Time
 		if ta.Vt != nil {
 			tp := settle.TimePoint(today)
@@ -284,12 +284,6 @@ func settleScoped(s *store.State, e *entry.Entry, t Tally, today string) (Decisi
 	}
 	if againstRecent >= minCounters && float64(againstRecent) >= shiftingShare*float64(forRecent+againstRecent) && !e.Pinned && !hardSeed {
 		return Decision{entry.Shifting, "recent counter-examples"}, false
-	}
-
-	// Entries without an explicit end do not retire or sleep from quiet days;
-	// already-stable entries without counter-examples stay stable.
-	if e.Status == entry.Stable {
-		return Decision{entry.Stable, "stable entry without reached valid-time end"}, false
 	}
 
 	confirmed := e.Pinned || userConfirmed(e)
@@ -343,10 +337,10 @@ func settleScoped(s *store.State, e *entry.Entry, t Tally, today string) (Decisi
 }
 
 // classifyQuietDormancyPrevented identifies entries that legacy Settle would
-// put to sleep or remove from recall due to category/clock quiet days while
-// settleScoped keeps them active.
+// put to sleep or remove from active recall due to category/clock quiet days
+// while settleScoped keeps them live (neither Dormant nor Retired).
 func classifyQuietDormancyPrevented(e *entry.Entry, legacyDec, scopedDec Decision) (string, bool) {
-	if scopedDec.Status != entry.Stable {
+	if scopedDec.Status == entry.Dormant || scopedDec.Status == entry.Retired {
 		return "", false
 	}
 	if legacyDec.Status == entry.Dormant {

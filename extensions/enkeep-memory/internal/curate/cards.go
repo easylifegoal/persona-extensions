@@ -737,9 +737,9 @@ func (c *Curator) cardDerive(line *entry.Entry) *entry.Entry {
 			line.Domain = entry.Work
 		}
 	}
-	// RE2-10: cardDerive accumulates onto line's pre-merge scopes, so line
-	// itself is the first party and scopes + marker are computed together.
-	line.Scopes, line.ScopeDefaulted = accumulateScopesWithDefaulted(scopePartyOf(line), memberParties...)
+	// cardDerive accumulates onto line's pre-merge scopes, so line itself is
+	// the first party and scopes + marker are computed together.
+	line.Scopes, line.ScopeDefaulted = accumulateScopesForMode(c.applicabilityMergeMode(), scopePartyOf(line), memberParties...)
 	if line.ValidFrom == "" {
 		line.ValidFrom = line.First
 	}
@@ -826,7 +826,7 @@ func (c *Curator) cardAdvice(key string, persons []string, text string, run *sto
 			e = c.mutateEntryPtr(e)
 			now := c.stamp()
 			e.Text, e.Members, e.Updated = text, lines, now
-			recount(s, e)
+			recountWithMode(s, e, c.applicabilityMergeMode())
 			p := &entry.EventPatch{Text: entry.StrPtr(text), Recount: true}
 			if len(lines) == 0 {
 				p.MembersClear = true
@@ -867,7 +867,7 @@ func (c *Curator) cardPortraitSummary(key string, persons []string, text string,
 			e = c.mutateEntryPtr(e)
 			now := c.stamp()
 			e.Text, e.Members, e.Updated = text, lines, now
-			recount(s, e)
+			recountWithMode(s, e, c.applicabilityMergeMode())
 			p := &entry.EventPatch{Text: entry.StrPtr(text), Recount: true}
 			if len(lines) == 0 {
 				p.MembersClear = true
@@ -886,7 +886,7 @@ func (c *Curator) cardPortraitSummary(key string, persons []string, text string,
 		Impact: entry.Impact{Moment: "kb_lookup", Action: "summarize this person's portrait for private lookup", Object: key},
 		Flags:  []string{people.FlagCard, flagNoAutoMerge},
 	}, run.ID)
-	recount(s, e)
+	recountWithMode(s, e, c.applicabilityMergeMode())
 	run.Counts["cards_portrait_summary_new"]++
 }
 
@@ -936,7 +936,7 @@ func (c *Curator) cardOverall(key string, persons []string, o cardOverall, lineI
 			e = c.mutateEntryPtr(e)
 			now := c.stamp()
 			e.Text, e.Default, e.Members, e.Situations, e.Updated = a.Text, a.Default, a.Members, a.Situations, now
-			recount(s, e)
+			recountWithMode(s, e, c.applicabilityMergeMode())
 			p := &entry.EventPatch{
 				Text:          entry.StrPtr(a.Text),
 				Default:       entry.StrPtr(a.Default),

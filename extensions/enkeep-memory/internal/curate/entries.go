@@ -285,6 +285,9 @@ func (c *Curator) observePrimaryLocked(e *entry.Entry, run string, checkLiveDelt
 	if len(e.Evidence) > 0 {
 		day = e.Evidence[0].Day
 	}
+	if mode == ApplicabilityMergeOn {
+		return c.observeOnModeLocked(s, e, id, day, run, now, checkLiveDelta)
+	}
 	old := s.Entries[id]
 	if old == nil && c.St.HasColdTier() && !c.St.ColdLoaded() {
 		if coldOld, ok, err := c.St.LookupColdOnly(id); err == nil && ok && coldOld != nil {
@@ -349,16 +352,175 @@ func (c *Curator) observePrimaryLocked(e *entry.Entry, run string, checkLiveDelt
 	return id
 }
 
+func (c *Curator) lookupEntryMaybeCold(id string) (*entry.Entry, bool) {
+	if e := c.St.S.Entries[id]; e != nil {
+		return e, false
+	}
+	if c.St.HasColdTier() && !c.St.ColdLoaded() {
+		if cold, ok, err := c.St.LookupColdOnly(id); err == nil && ok && cold != nil {
+			return cold, true
+		}
+	}
+	return nil, false
+}
+
+// observeOnModeLocked places an observed sighting under applicability_merge=on:
+// scans existing same-text candidates in fixed order (base, -ap1, -ap2, ...),
+// merges into the first live candidate approved by DecideApplicabilityMerge, or
+// allocates the next unused sibling -ap<N> and records a periodic suggestion.
+func (c *Curator) observeOnModeLocked(s *store.State, e *entry.Entry, baseID, day, run, now string, checkLiveDelta bool) string {
+	var rejectedPeers []*entry.Entry
+	var rejectedIDs []string
+	var lastReason MergeKeepSeparateReason
+	var firstFreeID string
+	sawRetired := false
+
+	for n := 0; ; n++ {
+		candID := SiblingEntryID(baseID, n)
+		cand, isCold := c.lookupEntryMaybeCold(candID)
+		if cand == nil {
+			firstFreeID = candID
+			break
+		}
+		if cand.Deleted || markedWrong(cand) {
+			return ""
+		}
+		if checkLiveDelta && c.isTombstonedByLiveDelta(cand, candID) {
+			return ""
+		}
+		if !cand.Live() {
+			sawRetired = true
+			continue
+		}
+		dec := DecideApplicabilityMerge(cand, e, ApplicabilityMergeOptions{State: s})
+		if dec.Merge {
+			if isCold {
+				store.InternEntry(cand)
+				c.putNewEntry(cand)
+			}
+			cand = c.mutateEntry(candID)
+			patch, needFull := c.mergeSightingDeltaWithDecision(cand, e, day, true, dec)
+			cand.Updated = now
+			if needFull {
+				c.commitFullAt(entry.EvObserve, cand, "", "again", run, now)
+			} else {
+				c.commitPatchAt(entry.EvObserve, cand, "", "again", run, now, patch)
+			}
+			return candID
+		}
+		rejectedPeers = append(rejectedPeers, cand)
+		rejectedIDs = append(rejectedIDs, candID)
+		lastReason = dec.Reason
+	}
+
+	if len(rejectedPeers) == 0 && sawRetired {
+		return ""
+	}
+	var overlapRejected *entry.Entry
+	var overlapReason MergeKeepSeparateReason
+	if len(rejectedPeers) == 0 {
+		if twin := overlapTwin(s, e); twin != nil {
+			if checkLiveDelta && c.isTombstonedByLiveDelta(twin, twin.ID) {
+				return ""
+			}
+			dec := DecideApplicabilityMerge(twin, e, ApplicabilityMergeOptions{State: s})
+			if dec.Merge {
+				twin = c.mutateEntry(twin.ID)
+				patch, needFull := c.mergeSightingDeltaWithDecision(twin, e, day, false, dec)
+				twin.Updated = now
+				if needFull {
+					c.commitFullAt(entry.EvObserve, twin, "", "again (overlapping part)", run, now)
+				} else {
+					c.commitPatchAt(entry.EvObserve, twin, "", "again (overlapping part)", run, now, patch)
+				}
+				return twin.ID
+			}
+			overlapRejected = twin
+			overlapReason = dec.Reason
+		}
+	}
+
+	newID := firstFreeID
+	if newID == "" {
+		newID = baseID
+	}
+	e.ID = newID
+	if e.Status == "" {
+		e.Status = entry.Candidate
+		if e.Origin == entry.SelfReport || e.Origin == entry.FromOnboarding {
+			e.Status = entry.Stable
+		}
+	}
+	if e.First == "" {
+		e.First, e.Last = day, day
+	}
+	if e.Count == 0 {
+		e.Count = 1
+	}
+	if e.Facet == entry.World && e.Predicate != "" && e.ValidFrom == "" {
+		e.ValidFrom = e.First
+	}
+	e.Scopes, e.ScopeDefaulted = accumulateScopesForMode(ApplicabilityMergeOn, ScopeParty{}, scopePartyOf(e))
+	entry.AccumulateObservedProvenance(e, e.Evidence)
+	recountOwn(e)
+	e.Updated = now
+	c.putNewEntry(e)
+	c.commitFullAt(entry.EvObserve, e, "", "", run, now)
+	if len(rejectedPeers) > 0 {
+		allPeers := append(slices.Clone(rejectedPeers), e)
+		c.recordKeepSeparateSuggestion("curate_observe", day, newID, rejectedIDs, lastReason, allPeers...)
+	} else if overlapRejected != nil {
+		c.recordKeepSeparateSuggestion("curate_observe", day, newID, []string{overlapRejected.ID}, overlapReason, overlapRejected, e)
+	}
+	return newID
+}
+
+func cloneValidTime(v *entry.ValidTime) *entry.ValidTime {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
+func validTimeEqual(a, b *entry.ValidTime) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func approvedShadowFlags(dec ApplicabilityMergeDecision) []string {
+	if !dec.Merge {
+		return nil
+	}
+	allowGround := dec.ClassA == PlaceClassUnlimited || dec.ClassB == PlaceClassUnlimited
+	if allowGround {
+		return dec.MergedFlags
+	}
+	var out []string
+	for _, f := range dec.MergedFlags {
+		if hasExplicitGlobalFlag([]string{f}) {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
 // mergeSightingDelta applies mergeSighting (and optional scope union) to old and returns the minimal v2 EventPatch.
 func mergeSightingDelta(old, e *entry.Entry, day string, withScopes bool) *entry.EventPatch {
-	return mergeSightingDeltaWithMode(nil, old, e, day, withScopes, ApplicabilityMergeOff)
+	return mergeSightingDeltaWithMode(nil, old, e, day, withScopes, ApplicabilityMergeOff, false)
 }
 
 func (c *Curator) mergeSightingDeltaForMode(old, e *entry.Entry, day string, withScopes bool) *entry.EventPatch {
-	return mergeSightingDeltaWithMode(c, old, e, day, withScopes, c.applicabilityMergeMode())
+	return mergeSightingDeltaWithMode(c, old, e, day, withScopes, c.applicabilityMergeMode(), true)
 }
 
-func mergeSightingDeltaWithMode(c *Curator, old, e *entry.Entry, day string, withScopes bool, mode string) *entry.EventPatch {
+func mergeSightingDeltaWithMode(c *Curator, old, e *entry.Entry, day string, withScopes bool, mode string, recordShadow bool) *entry.EventPatch {
 	mode = NormalizeApplicabilityMerge(mode)
 	prevEvLen := len(old.Evidence)
 	prevFirst, prevLast := old.First, old.Last
@@ -376,27 +538,59 @@ func mergeSightingDeltaWithMode(c *Curator, old, e *entry.Entry, day string, wit
 	prevObsWeeks := slices.Clone(old.ObservedUserWeeks)
 	oldParty := scopePartyOf(old)
 	newParty := scopePartyOf(e)
-	var inheritedApplies []string
-	if mode == ApplicabilityMergeShadow || mode == ApplicabilityMergeOn {
-		inheritedApplies = append(inheritedApplies, partyAppliesFlags(old)...)
-		inheritedApplies = append(inheritedApplies, partyAppliesFlags(e)...)
+
+	var hostSnap *entry.Entry
+	var shadowDec ApplicabilityMergeDecision
+	var scopedLev *entry.Leverage
+	if mode == ApplicabilityMergeShadow {
+		hostSnap = old.Clone()
+		var st *store.State
+		if c != nil && c.St != nil {
+			st = c.St.S
+		}
+		shadowDec = DecideApplicabilityMerge(hostSnap, e, ApplicabilityMergeOptions{State: st})
+		probe := &entry.Entry{}
+		if old.Leverage != nil {
+			lv := *old.Leverage
+			probe.Leverage = &lv
+		}
+		probe.MergeLeverageScoped(e.Leverage)
+		scopedLev = probe.Leverage
 	}
 
 	mergeSightingWithMode(c, old, e, day, mode)
+	var scopedScopes []entry.Scope
 	if withScopes {
 		if mode == ApplicabilityMergeOn {
 			old.Scopes, old.ScopeDefaulted = accumulateScopesScoped(oldParty, newParty)
 		} else {
 			old.Scopes, old.ScopeDefaulted = accumulateScopesWithDefaulted(oldParty, newParty)
-			if mode == ApplicabilityMergeShadow && c != nil {
-				scopedScopes, _ := accumulateScopesScoped(oldParty, newParty)
-				c.recordScopeShadowDiff(old.ID, old.Scopes, scopedScopes)
+			if mode == ApplicabilityMergeShadow {
+				if shadowDec.Merge {
+					scopedScopes = shadowDec.MergedScopes
+				} else {
+					scopedScopes, _ = accumulateScopesScoped(oldParty, newParty)
+				}
 			}
 		}
 	}
 	var flagsAdded, flagsRemoved []string
-	if (mode == ApplicabilityMergeShadow || mode == ApplicabilityMergeOn) && len(inheritedApplies) > 0 {
-		flagsAdded, flagsRemoved = applyInheritedAppliesFlags(old, inheritedApplies...)
+	if mode == ApplicabilityMergeShadow {
+		if approved := approvedShadowFlags(shadowDec); len(approved) > 0 {
+			flagsAdded, flagsRemoved = applyInheritedAppliesFlags(old, approved...)
+		}
+		if recordShadow && c != nil {
+			cmpScopes := scopedScopes
+			if !withScopes {
+				cmpScopes = old.Scopes
+			}
+			c.recordShadowDecisionEvent("", old.ID, hostSnap, e, shadowDec, old.Scopes, cmpScopes, old.Leverage, scopedLev)
+		}
+	} else if mode == ApplicabilityMergeOn {
+		inherited := append(partyAppliesFlags(old), partyAppliesFlags(e)...)
+		if len(inherited) > 0 {
+			flagsAdded, flagsRemoved = applyInheritedAppliesFlags(old, inherited...)
+		}
 	}
 
 	p := &entry.EventPatch{Recount: true}
@@ -467,6 +661,169 @@ func mergeSightingDeltaWithMode(c *Curator, old, e *entry.Entry, day string, wit
 	return p
 }
 
+// mergeSightingDeltaWithDecision applies an approved DecideApplicabilityMerge
+// result to old under applicability_merge=on using the shared trimEvidenceScoped
+// and MergeLeverageScoped logic. Returns needFull=true when fields outside
+// incremental EventPatch (Vt, Choice, Why, Seed.Effective) changed.
+func (c *Curator) mergeSightingDeltaWithDecision(old, e *entry.Entry, day string, withScopes bool, dec ApplicabilityMergeDecision) (*entry.EventPatch, bool) {
+	prevEvLen := len(old.Evidence)
+	prevFirst, prevLast := old.First, old.Last
+	prevScopes := slices.Clone(old.Scopes)
+	prevCats := slices.Clone(old.Categories)
+	prevSens, prevSpace := old.Sensitive, old.OriginSpace
+	prevLev := old.Leverage
+	if prevLev != nil {
+		lv := *prevLev
+		prevLev = &lv
+	}
+	prevTagged := old.Tagged
+	prevEv := slices.Clone(old.Evidence)
+	prevObsScenes := slices.Clone(old.ObservedSceneTypes)
+	prevObsWeeks := slices.Clone(old.ObservedUserWeeks)
+	prevVt := cloneValidTime(old.Vt)
+	prevChoice, prevWhy := old.Choice, old.Why
+	prevSeedEff := ""
+	if old.Seed != nil {
+		prevSeedEff = old.Seed.Effective
+	}
+
+	seen := map[string]bool{}
+	for _, ev := range old.Evidence {
+		seen[ev.Ref+"@"+ev.Day] = true
+	}
+	fresh := false
+	for _, ev := range e.Evidence {
+		if !seen[ev.Ref+"@"+ev.Day] {
+			fresh = true
+		}
+	}
+	entry.AccumulateObservedProvenance(old, e.Evidence)
+	for _, sc := range e.ObservedSceneTypes {
+		if sc != "" && !slices.Contains(old.ObservedSceneTypes, sc) {
+			old.ObservedSceneTypes = append(old.ObservedSceneTypes, sc)
+		}
+	}
+	sort.Strings(old.ObservedSceneTypes)
+	for _, wk := range e.ObservedUserWeeks {
+		if wk != "" && !slices.Contains(old.ObservedUserWeeks, wk) {
+			old.ObservedUserWeeks = append(old.ObservedUserWeeks, wk)
+		}
+	}
+	sort.Strings(old.ObservedUserWeeks)
+
+	if withScopes {
+		old.Scopes = slices.Clone(dec.MergedScopes)
+		old.ScopeDefaulted = dec.MergedScopeDefaulted
+	}
+	mergedEv := mergeEvidenceDedupSorted(old.Evidence, e.Evidence)
+	old.Evidence = trimEvidenceScoped(mergedEv, old.Scopes, nil, dec.MergedReach)
+	old.MergeCategories(e)
+	old.MergeLeverageScoped(e.Leverage)
+	if old.Leverage != nil {
+		old.Leverage.Reach = dec.MergedReach
+		old.Leverage.Horizon = dec.MergedHorizon
+	} else if dec.MergedReach != "" || dec.MergedHorizon != "" {
+		old.Leverage = &entry.Leverage{Reach: dec.MergedReach, Horizon: dec.MergedHorizon}
+	}
+	if strings.TrimSpace(old.Choice) == "" && strings.TrimSpace(e.Choice) != "" {
+		old.Choice = e.Choice
+	}
+	if strings.TrimSpace(old.Why) == "" && strings.TrimSpace(e.Why) != "" {
+		old.Why = e.Why
+	}
+	if !validTimeEqual(old.Vt, dec.MergedVt) {
+		old.Vt = cloneValidTime(dec.MergedVt)
+	}
+	if old.Seed != nil && (dec.MergedVt == nil || strings.TrimSpace(dec.MergedVt.F) == "") {
+		old.Seed.Effective = ""
+	}
+	flagsAdded, flagsRemoved := applyInheritedAppliesFlags(old, dec.MergedFlags...)
+
+	old.Tagged = old.Tagged || e.Tagged
+	if fresh {
+		old.Count++
+	}
+	if day != "" && (old.Last == "" || day > old.Last) {
+		old.Last = day
+	}
+	if day != "" && (old.First == "" || day < old.First) {
+		old.First = day
+	}
+	recountOwn(old)
+
+	curSeedEff := ""
+	if old.Seed != nil {
+		curSeedEff = old.Seed.Effective
+	}
+	needFull := !validTimeEqual(old.Vt, prevVt) || old.Choice != prevChoice || old.Why != prevWhy || curSeedEff != prevSeedEff
+
+	p := &entry.EventPatch{Recount: true}
+	if len(flagsAdded) > 0 {
+		p.FlagsAdd = append(p.FlagsAdd, flagsAdded...)
+	}
+	if len(flagsRemoved) > 0 {
+		p.FlagsDel = append(p.FlagsDel, flagsRemoved...)
+	}
+	for _, sc := range old.ObservedSceneTypes {
+		if !slices.Contains(prevObsScenes, sc) {
+			p.ObsScenesAdd = append(p.ObsScenesAdd, sc)
+		}
+	}
+	for _, wk := range old.ObservedUserWeeks {
+		if !slices.Contains(prevObsWeeks, wk) {
+			p.ObsWeeksAdd = append(p.ObsWeeksAdd, wk)
+		}
+	}
+	if len(old.Evidence) >= prevEvLen && slices.Equal(old.Evidence[:prevEvLen], prevEv) {
+		if len(old.Evidence) > prevEvLen {
+			p.EvAdd = slices.Clone(old.Evidence[prevEvLen:])
+		}
+	} else {
+		if len(old.Evidence) == 0 {
+			p.EvClear = true
+		} else {
+			p.EvSet = slices.Clone(old.Evidence)
+		}
+	}
+	if old.Count > len(occurrences(old)) {
+		p.Count = entry.IntPtr(old.Count)
+	}
+	if old.First != prevFirst {
+		p.First = entry.StrPtr(old.First)
+	}
+	if old.Last != prevLast {
+		p.Last = entry.StrPtr(old.Last)
+	}
+	if !slices.Equal(old.Scopes, prevScopes) {
+		if len(old.Scopes) == 0 {
+			p.ScopesClear = true
+		} else {
+			p.ScopesSet = slices.Clone(old.Scopes)
+		}
+	}
+	if !slices.Equal(old.Categories, prevCats) {
+		if len(old.Categories) == 0 {
+			p.CatsClear = true
+		} else {
+			p.CatsSet = slices.Clone(old.Categories)
+		}
+	}
+	if old.Sensitive != prevSens {
+		p.Sensitive = entry.StrPtr(old.Sensitive)
+	}
+	if old.OriginSpace != prevSpace {
+		p.OriginSpace = entry.StrPtr(old.OriginSpace)
+	}
+	if !leverageEqual(old.Leverage, prevLev) && old.Leverage != nil {
+		lv := *old.Leverage
+		p.Leverage = &lv
+	}
+	if old.Tagged != prevTagged {
+		p.Tagged = entry.BoolPtr(old.Tagged)
+	}
+	return p, needFull
+}
+
 // mergeSighting adds a new sighting's evidence and count (one per session and day).
 func mergeSighting(old, e *entry.Entry, day string) {
 	mergeSightingWithMode(nil, old, e, day, ApplicabilityMergeOff)
@@ -504,25 +861,16 @@ func mergeSightingWithMode(c *Curator, old, e *entry.Entry, day string, mode str
 		}
 	}
 	sort.Strings(old.ObservedUserWeeks)
-	old.Evidence = trimEvidence(old.Evidence)
+	if mode == ApplicabilityMergeOn {
+		old.Evidence = trimEvidenceScoped(old.Evidence, old.Scopes, nil, leverageReachOf(old))
+	} else {
+		old.Evidence = trimEvidence(old.Evidence)
+	}
 	old.MergeCategories(e) // what a sighting carries, the entry carries (0.2.0-beta.40)
 	if mode == ApplicabilityMergeOn {
-		old.MergeLeverageKeepExisting(e.Leverage)
+		old.MergeLeverageScoped(e.Leverage)
 	} else {
-		var scopedLev *entry.Leverage
-		if mode == ApplicabilityMergeShadow && c != nil {
-			probe := &entry.Entry{}
-			if old.Leverage != nil {
-				lv := *old.Leverage
-				probe.Leverage = &lv
-			}
-			probe.MergeLeverageKeepExisting(e.Leverage)
-			scopedLev = probe.Leverage
-		}
 		old.MergeLeverage(e.Leverage) // the wider reach, the longer horizon, the first principle (daily/17)
-		if mode == ApplicabilityMergeShadow && c != nil {
-			c.recordLeverageShadowDiff(old.ID, old.Leverage, scopedLev)
-		}
 	}
 	old.Tagged = old.Tagged || e.Tagged // the same claim read again under the tagging rules
 	if fresh {
@@ -683,7 +1031,7 @@ func tally(s *store.State, e *entry.Entry) Tally {
 // are the times the kind of situation came up, whatever was chosen; active days are the days it was seen on; kinds
 // are the distinct sources; scopes are the union of the members'.
 func recount(s *store.State, e *entry.Entry) {
-	recountWithMode(s, e, ApplicabilityMergeOff)
+	recountWithMode(s, e, stateApplicabilityMode(s))
 }
 
 func recountWithMode(s *store.State, e *entry.Entry, mode string) {
@@ -1031,15 +1379,29 @@ func applyEventPatch(s *store.State, e *entry.Entry, ev *entry.Event, p *entry.E
 // line goes (and out of its class), the classes are counted again, and the event log is rewritten via streaming O(1)
 // RewriteEvents so no past snapshot or patch keeps the forgotten lines.
 func (c *Curator) forgetEntries(from func(ref string) bool) (removed int, gone []string, droppedQuoteRefs map[string]bool) {
+	removed, gone, droppedQuoteRefs, _ = c.forgetEntriesWithDropped(from)
+	return removed, gone, droppedQuoteRefs
+}
+
+func (c *Curator) forgetEntriesWithDropped(from func(ref string) bool) (removed int, gone []string, droppedQuoteRefs map[string]bool, dropped map[string]bool) {
 	s := c.St.S
 	dropped, changed := map[string]bool{}, map[string]bool{}
 	scrub := func(e *entry.Entry) bool { // false: the entry goes
 		n := len(e.Evidence)
 		e.Evidence = deleteFuncNil(e.Evidence, func(ev entry.Evidence) bool { return from(ev.Ref) })
+		stripForgottenStatedGlobalFlags(e, from)
 		if len(e.Evidence) == n {
 			return true
 		}
 		return len(e.Evidence) > 0 || e.Grain != entry.Action || e.User != nil || e.Origin != entry.Behavior
+	}
+	hasForgottenStatedFlag := func(e *entry.Entry) bool {
+		for _, f := range e.Flags {
+			if ref, _, ok := splitStatedGlobalFlag(f); ok && ref != "" && from(ref) {
+				return true
+			}
+		}
+		return false
 	}
 	for _, id := range sortedKeys(s.Entries) {
 		e := s.Entries[id]
@@ -1055,11 +1417,12 @@ func (c *Curator) forgetEntries(from func(ref string) bool) (removed int, gone [
 				}
 			}
 		}
-		if matched == 0 {
+		flagHit := hasForgottenStatedFlag(e)
+		if matched == 0 && !flagHit {
 			continue
 		}
 		// Check whether the entry will be dropped completely BEFORE mutating (preserves published CoW snapshots!).
-		if matched == len(e.Evidence) && e.Grain == entry.Action && e.User == nil && e.Origin == entry.Behavior {
+		if matched > 0 && matched == len(e.Evidence) && e.Grain == entry.Action && e.User == nil && e.Origin == entry.Behavior {
 			dropped[id] = true
 			gone = append(gone, e.Text, e.Situation, e.Choice, e.Why)
 			delete(s.Entries, id)
@@ -1073,6 +1436,7 @@ func (c *Curator) forgetEntries(from func(ref string) bool) (removed int, gone [
 		changed[id] = true
 		recountOwn(e)
 	}
+	mode := c.applicabilityMergeMode()
 	for _, id := range sortedKeys(s.Entries) {
 		e := s.Entries[id]
 		hasDropMember := slices.ContainsFunc(e.Members, func(x string) bool { return dropped[x] })
@@ -1088,7 +1452,7 @@ func (c *Curator) forgetEntries(from func(ref string) bool) (removed int, gone [
 			e.Parent = ""
 		}
 		if hasDropMember || hasDropCounter || (changed[id] && e.Grain != entry.Action) {
-			recount(s, e)
+			recountWithMode(s, e, mode)
 		}
 		changed[id] = true
 	}
@@ -1118,10 +1482,11 @@ func (c *Curator) forgetEntries(from func(ref string) bool) (removed int, gone [
 			if p.Entry != nil {
 				if p.Entry.ID != "" {
 					beforeEv := len(p.Entry.Evidence)
+					beforeFlags := len(p.Entry.Flags)
 					if !scrub(p.Entry) {
 						return false
 					}
-					if len(p.Entry.Evidence) != beforeEv {
+					if len(p.Entry.Evidence) != beforeEv || len(p.Entry.Flags) != beforeFlags {
 						mutated = true
 					}
 					bm, bc := len(p.Entry.Members), len(p.Entry.Counters)
@@ -1191,6 +1556,26 @@ func (c *Curator) forgetEntries(from func(ref string) bool) (removed int, gone [
 						mutated = true
 					}
 				}
+				if len(p.FlagsAdd) > 0 {
+					n := len(p.FlagsAdd)
+					p.FlagsAdd = deleteFuncNil(p.FlagsAdd, func(f string) bool {
+						ref, _, ok := splitStatedGlobalFlag(f)
+						return ok && ref != "" && from(ref)
+					})
+					if len(p.FlagsAdd) != n {
+						mutated = true
+					}
+				}
+				if len(p.FlagsDel) > 0 {
+					n := len(p.FlagsDel)
+					p.FlagsDel = deleteFuncNil(p.FlagsDel, func(f string) bool {
+						ref, _, ok := splitStatedGlobalFlag(f)
+						return ok && ref != "" && from(ref)
+					})
+					if len(p.FlagsDel) != n {
+						mutated = true
+					}
+				}
 				if p.Parent != nil && dropped[*p.Parent] {
 					p.Parent = entry.StrPtr("")
 					mutated = true
@@ -1225,7 +1610,7 @@ func (c *Curator) forgetEntries(from func(ref string) bool) (removed int, gone [
 			c.commit(entry.EvObserve, e, "", "forgotten source", "")
 		}
 	}
-	return removed, gone, droppedQuoteRefs
+	return removed, gone, droppedQuoteRefs, dropped
 }
 
 // forgetLegacyMemory removes forgotten sources from the "memory" layer a backup written before v4 still carries (the
@@ -1516,7 +1901,7 @@ func (c *Curator) Unfile(actionID, run string) error {
 		if id, ok := cutPrefix(f, flagCounterOf); ok {
 			if k := c.mutateEntry(id); k != nil {
 				k.Counters = deleteFuncNil(k.Counters, func(x string) bool { return x == actionID })
-				recount(s, k)
+				recountWithMode(s, k, c.applicabilityMergeMode())
 				c.commitPatch(entry.EvCounter, k, actionID, "uncounted", run, &entry.EventPatch{
 					CountersDel: []string{actionID},
 					Recount:     true,
@@ -1550,6 +1935,30 @@ func (c *Curator) Merge(fromID, intoID, why, run string) error {
 	if userTouched(from) {
 		return fmt.Errorf("merge %s: the user's own entry is not merged away", fromID)
 	}
+	mode := c.applicabilityMergeMode()
+	var onDec ApplicabilityMergeDecision
+	var intoSnap, fromSnap *entry.Entry
+	var shadowDec ApplicabilityMergeDecision
+	var shadowScopedLev *entry.Leverage
+	if mode == ApplicabilityMergeOn {
+		onDec = DecideApplicabilityMerge(into, from, ApplicabilityMergeOptions{State: s})
+		if !onDec.Merge {
+			c.recordKeepSeparateSuggestion("curate_merge", c.today(), into.ID, []string{from.ID}, onDec.Reason, into, from)
+			return fmt.Errorf("merge %s into %s: incompatible applicability (%s)", fromID, intoID, onDec.Reason)
+		}
+	} else if mode == ApplicabilityMergeShadow {
+		intoSnap = into.Clone()
+		fromSnap = from.Clone()
+		shadowDec = DecideApplicabilityMerge(intoSnap, fromSnap, ApplicabilityMergeOptions{State: s})
+		probe := &entry.Entry{}
+		if into.Leverage != nil {
+			lv := *into.Leverage
+			probe.Leverage = &lv
+		}
+		probe.MergeLeverageScoped(from.Leverage)
+		shadowScopedLev = probe.Leverage
+	}
+
 	from = c.mutateEntry(fromID)
 	into = c.mutateEntry(intoID)
 
@@ -1580,9 +1989,14 @@ func (c *Curator) Merge(fromID, intoID, why, run string) error {
 	}
 	intoParty := scopePartyOf(into)
 	fromParty := scopePartyOf(from)
-	mode := c.applicabilityMergeMode()
+	needFullInto := false
 	if from.Grain == entry.Action {
-		sigPatch := c.mergeSightingDeltaForMode(into, from, from.First, false)
+		var sigPatch *entry.EventPatch
+		if mode == ApplicabilityMergeOn {
+			sigPatch, needFullInto = c.mergeSightingDeltaWithDecision(into, from, from.First, false, onDec)
+		} else {
+			sigPatch = mergeSightingDeltaWithMode(c, into, from, from.First, false, mode, false)
+		}
 		into.Count = max(into.Count, len(occurrences(into)))
 		intoPatch.EvAdd = sigPatch.EvAdd
 		intoPatch.EvSet = sigPatch.EvSet
@@ -1594,31 +2008,64 @@ func (c *Curator) Merge(fromID, intoID, why, run string) error {
 		intoPatch.Last = sigPatch.Last
 		intoPatch.Leverage = sigPatch.Leverage
 		intoPatch.Tagged = sigPatch.Tagged
-		intoPatch.FlagsAdd = append(intoPatch.FlagsAdd, sigPatch.FlagsAdd...)
-		intoPatch.FlagsDel = append(intoPatch.FlagsDel, sigPatch.FlagsDel...)
-	}
-	if mode == ApplicabilityMergeShadow || mode == ApplicabilityMergeOn {
-		inherited := append(partyAppliesFlags(into), partyAppliesFlags(from)...)
-		if add, del := applyInheritedAppliesFlags(into, inherited...); len(add) > 0 || len(del) > 0 {
-			for _, f := range add {
-				if !slices.Contains(intoPatch.FlagsAdd, f) {
-					intoPatch.FlagsAdd = append(intoPatch.FlagsAdd, f)
-				}
-			}
-			for _, f := range del {
-				if !slices.Contains(intoPatch.FlagsDel, f) {
-					intoPatch.FlagsDel = append(intoPatch.FlagsDel, f)
-				}
-			}
+		intoPatch.FlagsAdd, intoPatch.FlagsDel = mergePatchFlagDeltas(intoPatch.FlagsAdd, intoPatch.FlagsDel, sigPatch.FlagsAdd, sigPatch.FlagsDel)
+	} else if mode == ApplicabilityMergeOn {
+		// Class/Abstract entries with members must not copy member evidence onto
+		// the parent entry; apply non-evidence decision fields cleanly.
+		if strings.TrimSpace(into.Choice) == "" && strings.TrimSpace(from.Choice) != "" {
+			into.Choice = from.Choice
+			needFullInto = true
+		}
+		if strings.TrimSpace(into.Why) == "" && strings.TrimSpace(from.Why) != "" {
+			into.Why = from.Why
+			needFullInto = true
+		}
+		if !validTimeEqual(into.Vt, onDec.MergedVt) {
+			into.Vt = cloneValidTime(onDec.MergedVt)
+			needFullInto = true
+		}
+		if into.Seed != nil && (onDec.MergedVt == nil || strings.TrimSpace(onDec.MergedVt.F) == "") && into.Seed.Effective != "" {
+			into.Seed.Effective = ""
+			needFullInto = true
+		}
+		prevLev := into.Leverage
+		if prevLev != nil {
+			lv := *prevLev
+			prevLev = &lv
+		}
+		into.MergeLeverageScoped(from.Leverage)
+		if into.Leverage != nil {
+			into.Leverage.Reach = onDec.MergedReach
+			into.Leverage.Horizon = onDec.MergedHorizon
+		} else if onDec.MergedReach != "" || onDec.MergedHorizon != "" {
+			into.Leverage = &entry.Leverage{Reach: onDec.MergedReach, Horizon: onDec.MergedHorizon}
+		}
+		if !leverageEqual(into.Leverage, prevLev) && into.Leverage != nil {
+			lv := *into.Leverage
+			intoPatch.Leverage = &lv
 		}
 	}
 	if mode == ApplicabilityMergeOn {
-		into.Scopes, into.ScopeDefaulted = accumulateScopesScoped(intoParty, fromParty)
+		if add, del := applyInheritedAppliesFlags(into, onDec.MergedFlags...); len(add) > 0 || len(del) > 0 {
+			intoPatch.FlagsAdd, intoPatch.FlagsDel = mergePatchFlagDeltas(intoPatch.FlagsAdd, intoPatch.FlagsDel, add, del)
+		}
+		into.Scopes = slices.Clone(onDec.MergedScopes)
+		into.ScopeDefaulted = onDec.MergedScopeDefaulted
 	} else {
+		if mode == ApplicabilityMergeShadow {
+			if approved := approvedShadowFlags(shadowDec); len(approved) > 0 {
+				if add, del := applyInheritedAppliesFlags(into, approved...); len(add) > 0 || len(del) > 0 {
+					intoPatch.FlagsAdd, intoPatch.FlagsDel = mergePatchFlagDeltas(intoPatch.FlagsAdd, intoPatch.FlagsDel, add, del)
+				}
+			}
+		}
 		into.Scopes, into.ScopeDefaulted = accumulateScopesWithDefaulted(intoParty, fromParty)
 		if mode == ApplicabilityMergeShadow {
-			scopedScopes, _ := accumulateScopesScoped(intoParty, fromParty)
-			c.recordScopeShadowDiff(into.ID, into.Scopes, scopedScopes)
+			scopedScopes := shadowDec.MergedScopes
+			if !shadowDec.Merge {
+				scopedScopes, _ = accumulateScopesScoped(intoParty, fromParty)
+			}
+			c.recordShadowDecisionEvent(run, into.ID, intoSnap, fromSnap, shadowDec, into.Scopes, scopedScopes, into.Leverage, shadowScopedLev)
 		}
 	}
 	if len(into.Members) > 0 {
@@ -1680,7 +2127,11 @@ func (c *Curator) Merge(fromID, intoID, why, run string) error {
 		FlagsAdd:   []string{mergedFlag},
 	}
 	c.commitPatchAt(entry.EvMerge, from, intoID, why, run, now, fromPatch)
-	c.commitPatchAt(entry.EvMerge, into, fromID, "kept", run, now, intoPatch)
+	if needFullInto {
+		c.commitFullAt(entry.EvMerge, into, fromID, "kept", run, now)
+	} else {
+		c.commitPatchAt(entry.EvMerge, into, fromID, "kept", run, now, intoPatch)
+	}
 	return nil
 }
 
@@ -1731,7 +2182,7 @@ func (c *Curator) Unmerge(id, run string) error {
 				})
 			}
 		}
-		recount(s, into)
+		recountWithMode(s, into, c.applicabilityMergeMode())
 		c.commitPatch(entry.EvMerge, into, id, "unmerged", run, &entry.EventPatch{
 			MembersDel:  delMembers,
 			CountersDel: delCounters,
@@ -1750,7 +2201,7 @@ func (c *Curator) Unmerge(id, run string) error {
 	}
 	e.Flags = deleteFuncNil(e.Flags, func(f string) bool { _, ok := cutPrefix(f, flagMergedStatus); return ok })
 	e.Flags = appendFlag(e.Flags, flagNoAutoMerge)
-	recount(s, e)
+	recountWithMode(s, e, c.applicabilityMergeMode())
 	now := c.stamp()
 	e.Updated = now
 	c.commitPatchAt(entry.EvMerge, e, "", "unmerged", run, now, &entry.EventPatch{
@@ -1815,7 +2266,7 @@ func (c *Curator) create(e *entry.Entry, run string) *entry.Entry {
 	now := c.stamp()
 	e.Updated = now
 	c.putNewEntry(e)
-	recount(s, e)
+	recountWithMode(s, e, c.applicabilityMergeMode())
 	c.commitFullAt(entry.EvCreate, e, "", "", run, now)
 	return e
 }
@@ -1869,8 +2320,46 @@ const (
 	ActCatRemove = "cat_remove"
 )
 
-// UserAct applies the user's change to an entry. Call it with the store's lock held. A hand-written entry's text is
-// the assistant's memory file: the user edits it there, not here.
+// sameTextGroupEntryIDs returns id followed by any kept-separate sibling IDs
+// sharing the same canonical group ID (faulting in any cold siblings when
+// present). When no siblings exist, it returns []string{id}.
+func (c *Curator) sameTextGroupEntryIDs(id string) []string {
+	if c == nil || c.St == nil || c.St.S == nil || id == "" {
+		return nil
+	}
+	grp := SameTextGroupID(id)
+	if c.St.HasColdTier() && !c.St.ColdLoaded() {
+		for n := 0; ; n++ {
+			cid := SiblingEntryID(grp, n)
+			if c.St.S.Entries[cid] != nil {
+				continue
+			}
+			cold, ok, err := c.St.LookupColdOnly(cid)
+			if err != nil || !ok || cold == nil {
+				break
+			}
+			_ = c.St.EnsureColdFor(cid)
+		}
+	}
+	var siblings []string
+	for oid := range c.St.S.Entries {
+		if oid != id && SameTextGroupID(oid) == grp {
+			siblings = append(siblings, oid)
+		}
+	}
+	sort.Strings(siblings)
+	out := make([]string, 0, 1+len(siblings))
+	if c.St.S.Entries[id] != nil {
+		out = append(out, id)
+	}
+	out = append(out, siblings...)
+	return out
+}
+
+// UserAct applies the user's change to an entry (and to all kept-separate
+// siblings in its same-text group). Call it with the store's lock held. A
+// hand-written entry's text is the assistant's memory file: the user edits it
+// there, not here.
 func (c *Curator) UserAct(id, act, value string) error {
 	if err := c.St.EnsureColdFor(id); err != nil {
 		return err
@@ -1879,46 +2368,64 @@ func (c *Curator) UserAct(id, act, value string) error {
 	if s.Entries[id] == nil {
 		return fmt.Errorf("no entry %s", id)
 	}
-	e := c.mutateEntry(id)
 	now := c.stamp()
-	switch act {
-	case ActEdit:
-		e.User = &entry.UserEdit{Text: value, At: now}
-	case ActPin:
-		e.Pinned = true
-	case ActUnpin:
-		e.Pinned = false
-	case ActDelete:
-		e.Deleted = true
-		if !tombstoned(s, e.Facet, e.Text, e.Person) {
-			s.Tombstones = append(s.Tombstones, entry.Tombstone{Facet: e.Facet, Key: tombKey(e.Person, e.Text), Text: e.Text, At: now})
+	applyOne := func(targetID string, primary bool) error {
+		e := c.mutateEntry(targetID)
+		switch act {
+		case ActEdit:
+			e.User = &entry.UserEdit{Text: value, At: now}
+		case ActPin:
+			e.Pinned = true
+		case ActUnpin:
+			e.Pinned = false
+		case ActDelete:
+			e.Deleted = true
+			if !tombstoned(s, e.Facet, e.Text, e.Person) {
+				s.Tombstones = append(s.Tombstones, entry.Tombstone{Facet: e.Facet, Key: tombKey(e.Person, e.Text), Text: e.Text, At: now})
+			}
+		case ActRestore:
+			e.Deleted = false
+			key := tombKey(e.Person, e.Text)
+			s.Tombstones = slices.DeleteFunc(s.Tombstones, func(t entry.Tombstone) bool { return t.Facet == e.Facet && t.Key == key })
+		case ActRight, ActWrong, ActUnsure:
+			e.Verdicts = append(e.Verdicts, entry.Verdict{Mark: act, At: now, By: "user", Note: value})
+		case ActCatAdd:
+			if !e.AddCategory(value, entry.ByUser) {
+				if primary {
+					return fmt.Errorf("%s: category %q not added", targetID, value)
+				}
+				return nil
+			}
+		case ActCatRemove:
+			if !e.RemoveCategory(value, entry.ByUser) {
+				if primary {
+					return fmt.Errorf("%s: category %q not on it", targetID, value)
+				}
+				return nil
+			}
+		default:
+			return fmt.Errorf("unknown action %q", act)
 		}
-	case ActRestore:
-		e.Deleted = false
-		key := tombKey(e.Person, e.Text)
-		s.Tombstones = slices.DeleteFunc(s.Tombstones, func(t entry.Tombstone) bool { return t.Facet == e.Facet && t.Key == key })
-	case ActRight, ActWrong, ActUnsure:
-		e.Verdicts = append(e.Verdicts, entry.Verdict{Mark: act, At: now, By: "user", Note: value})
-	case ActCatAdd:
-		if !e.AddCategory(value, entry.ByUser) {
-			return fmt.Errorf("%s: category %q not added", id, value)
-		}
-	case ActCatRemove:
-		if !e.RemoveCategory(value, entry.ByUser) {
-			return fmt.Errorf("%s: category %q not on it", id, value)
-		}
-	default:
-		return fmt.Errorf("unknown action %q", act)
+		e.Updated = now
+		c.commitFullAt(entry.EvUser, e, "", act, "", now)
+		return nil
 	}
-	e.Updated = now
-	c.commitFullAt(entry.EvUser, e, "", act, "", now)
+	groupIDs := c.sameTextGroupEntryIDs(id)
+	for i, tid := range groupIDs {
+		if err := applyOne(tid, i == 0); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-// MarkWrongBy marks an entry wrong on behalf of the assistant or an agent (enkeep_mark_wrong, 0.2.0-beta.37): the
-// same verdict as the user's "不对" on the page, recorded with who gave it (by: "assistant") and why, without a card on
-// the user's phone. It takes the entry out of every exit and keeps it as a counter-example; the user can mark it
-// right on the page to bring it back. Call it with the store's lock held.
+// MarkWrongBy marks an entry (and all kept-separate siblings in its same-text
+// group) wrong on behalf of the assistant or an agent (enkeep_mark_wrong,
+// 0.2.0-beta.37): the same verdict as the user's "不对" on the page, recorded
+// with who gave it (by: "assistant") and why, without a card on the user's
+// phone. It takes the entry out of every exit and keeps it as a counter-example;
+// the user can mark it right on the page to bring it back. Call it with the
+// store's lock held.
 func (c *Curator) MarkWrongBy(id, by, note string) (*entry.Entry, error) {
 	if err := c.St.EnsureColdFor(id); err != nil {
 		return nil, err
@@ -1927,15 +2434,21 @@ func (c *Curator) MarkWrongBy(id, by, note string) (*entry.Entry, error) {
 	if e == nil {
 		return nil, fmt.Errorf("no entry %s", id)
 	}
-	if n := len(e.Verdicts); n > 0 && e.Verdicts[n-1].Mark == ActWrong {
-		return e, nil // already wrong: nothing more
-	}
-	e = c.mutateEntry(id)
 	now := c.stamp()
-	e.Verdicts = append(e.Verdicts, entry.Verdict{Mark: ActWrong, At: now, By: by, Note: note})
-	e.Updated = now
-	c.commitFullAt(entry.EvUser, e, "", ActWrong+" by "+by, "", now)
-	return e, nil
+	for _, tid := range c.sameTextGroupEntryIDs(id) {
+		cur := c.St.S.Entries[tid]
+		if cur == nil {
+			continue
+		}
+		if n := len(cur.Verdicts); n > 0 && cur.Verdicts[n-1].Mark == ActWrong {
+			continue
+		}
+		cur = c.mutateEntry(tid)
+		cur.Verdicts = append(cur.Verdicts, entry.Verdict{Mark: ActWrong, At: now, By: by, Note: note})
+		cur.Updated = now
+		c.commitFullAt(entry.EvUser, cur, "", ActWrong+" by "+by, "", now)
+	}
+	return c.St.S.Entries[id], nil
 }
 
 // EntriesOf lists a facet's live entries (keep may narrow them), ordered as every view and exit orders them:

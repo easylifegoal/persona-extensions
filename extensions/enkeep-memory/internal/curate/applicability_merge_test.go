@@ -2,6 +2,7 @@ package curate
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -77,167 +78,163 @@ func TestApplicabilityMergeSwitchResolution(t *testing.T) {
 	}
 }
 
-func TestApplicabilityMergeScopeAndSettleE1(t *testing.T) {
+func TestApplicabilityMergeScopeAndSettle(t *testing.T) {
 	fixedNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 
 	seedWS := func(id, ws string) *entry.Entry {
 		return &entry.Entry{
 			ID: id, Facet: entry.Interaction, Grain: entry.Action,
-			Text: "Keep handbook notes in " + ws, Status: entry.Stable, Origin: entry.Seed,
-			Seed:   &entry.SeedInfo{Source: "archive", ID: "S-" + id, Kind: "rule"},
-			Scopes: []entry.Scope{{Kind: entry.ScopeProject, Name: ws}},
-			First:  "2026-11-01", Last: "2026-11-01", Count: 1,
+			Text: "Keep handbook notes", Status: entry.Stable, Origin: entry.Seed,
+			Seed:     &entry.SeedInfo{Source: "archive", ID: "S-" + id, Kind: "rule"},
+			Scopes:   []entry.Scope{{Kind: entry.ScopeProject, Name: ws}},
+			First:    "2026-11-01",
+			Last:     "2026-11-01",
+			Count:    1,
 			Evidence: []entry.Evidence{{Source: "seed", Ref: "seed/archive/S-" + id, Day: "2026-11-01", Workspace: ws, Quote: "Keep handbook notes"}},
+		}
+	}
+	behaviorWS := func(id, ws string) *entry.Entry {
+		return &entry.Entry{
+			ID: id, Facet: entry.Interaction, Grain: entry.Action,
+			Text: "Keep handbook notes", Status: entry.Stable, Origin: entry.Behavior,
+			Scopes:   []entry.Scope{{Kind: entry.ScopeProject, Name: ws}},
+			First:    "2026-11-01",
+			Last:     "2026-11-01",
+			Count:    1,
+			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/" + id, Day: "2026-11-01", Workspace: ws, Who: entry.WhoSelf, Role: "user", Quote: "Keep handbook notes"}},
 		}
 	}
 	defaultedGlobal := func(id string) *entry.Entry {
 		return &entry.Entry{
 			ID: id, Facet: entry.Interaction, Grain: entry.Action,
-			Text: "Keep handbook notes", Status: entry.Candidate, Origin: entry.Behavior,
-			OriginVersion: "daily/21@ruleset",
-			Scopes:        []entry.Scope{{Kind: entry.ScopeGlobal}}, ScopeDefaulted: true,
-			First: "2026-12-01", Last: "2026-12-01", Count: 1,
-			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/" + id, Day: "2026-12-01", Who: entry.WhoSelf, Role: "user", Quote: "Keep handbook notes"}},
+			Text: "Keep handbook notes", Status: entry.Candidate, Origin: entry.Behavior, OriginVersion: "daily/21@ruleset",
+			Scopes:         []entry.Scope{{Kind: entry.ScopeGlobal}},
+			ScopeDefaulted: true,
+			First:          "2026-12-01",
+			Last:           "2026-12-01",
+			Count:          1,
+			Evidence:       []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/" + id, Day: "2026-12-01", Who: entry.WhoSelf, Role: "user", Quote: "Keep handbook notes"}},
 		}
 	}
 	legacyBehaviorGlobal := func(id string) *entry.Entry {
 		return &entry.Entry{
 			ID: id, Facet: entry.Interaction, Grain: entry.Action,
-			Text: "Keep handbook notes", Status: entry.Candidate, Origin: entry.Behavior,
-			OriginVersion: "daily/20@ruleset",
-			Scopes:        []entry.Scope{{Kind: entry.ScopeGlobal}}, ScopeDefaulted: false,
-			First: "2026-10-01", Last: "2026-10-01", Count: 1,
-			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/" + id, Day: "2026-10-01", Who: entry.WhoSelf, Role: "user", Quote: "Keep handbook notes"}},
+			Text: "Keep handbook notes", Status: entry.Candidate, Origin: entry.Behavior, OriginVersion: "daily/20@ruleset",
+			Scopes:         []entry.Scope{{Kind: entry.ScopeGlobal}},
+			ScopeDefaulted: false,
+			First:          "2026-10-01",
+			Last:           "2026-10-01",
+			Count:          1,
+			Evidence:       []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/" + id, Day: "2026-10-01", Who: entry.WhoSelf, Role: "user", Quote: "Keep handbook notes"}},
 		}
 	}
 	historyGlobal := func(id string) *entry.Entry {
 		return &entry.Entry{
 			ID: id, Facet: entry.Interaction, Grain: entry.Action,
 			Text: "Keep handbook notes", Status: entry.Candidate, Origin: entry.Behavior,
-			Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}}, ScopeDefaulted: false,
-			First: "2024-05-10", Last: "2024-05-10", Count: 1,
-			Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/" + id, Day: "2024-05-10", Era: entry.EraHistory, Who: entry.WhoSelf, Role: "user", Quote: "Keep handbook notes"}},
+			Scopes:         []entry.Scope{{Kind: entry.ScopeGlobal}},
+			ScopeDefaulted: false,
+			First:          "2024-05-10",
+			Last:           "2024-05-10",
+			Count:          1,
+			Evidence:       []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/" + id, Day: "2024-05-10", Era: entry.EraHistory, Who: entry.WhoSelf, Role: "user", Quote: "Keep handbook notes"}},
 		}
 	}
 	explicitGlobal := func(id string) *entry.Entry {
 		return &entry.Entry{
 			ID: id, Facet: entry.Interaction, Grain: entry.Action,
-			Text: "Verify state everywhere before reporting", Status: entry.Stable, Origin: entry.Behavior,
-			OriginVersion: "daily/21@ruleset",
-			Scopes:        []entry.Scope{{Kind: entry.ScopeGlobal}}, ScopeDefaulted: false,
-			Flags: []string{FlagAppliesStatedGlobalPref + "chats/" + id + "@2026-12-02"},
-			First: "2026-12-02", Last: "2026-12-02", Count: 1,
-			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/" + id, Day: "2026-12-02", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman, Authority: entry.AuthDirectSelfStatement, Quote: "Everywhere, verify state before reporting"}},
+			Text: "Verify state everywhere before reporting", Status: entry.Stable, Origin: entry.Behavior, OriginVersion: "daily/21@ruleset",
+			Scopes:         []entry.Scope{{Kind: entry.ScopeGlobal}},
+			ScopeDefaulted: false,
+			Flags:          []string{FlagAppliesStatedGlobalPref + "chats/" + id + "@2026-12-02"},
+			First:          "2026-12-02",
+			Last:           "2026-12-02",
+			Count:          1,
+			Evidence:       []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/" + id, Day: "2026-12-02", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman, Authority: entry.AuthDirectSelfStatement, Quote: "Everywhere, verify state before reporting"}},
 		}
 	}
 
-	mergeInOn := func(into, from *entry.Entry) *entry.Entry {
+	tryMergeOn := func(into, from *entry.Entry) (*entry.Entry, error) {
 		c, _ := newCurator(t, nil, "shadow")
 		c.Cfg.Language = "en"
 		c.Cfg.ApplicabilityMerge = ApplicabilityMergeOn
 		c.Now = func() time.Time { return fixedNow }
 		c.St.S.Entries[into.ID] = into
 		c.St.S.Entries[from.ID] = from
-		if err := c.Merge(from.ID, into.ID, "synthetic merge", "run-on"); err != nil {
-			t.Fatalf("Merge(%s -> %s): %v", from.ID, into.ID, err)
-		}
-		return c.St.S.Entries[into.ID]
+		err := c.Merge(from.ID, into.ID, "synthetic merge", "run-on")
+		return c.St.S.Entries[into.ID], err
 	}
 
-	behaviorWS := func(id, ws string) *entry.Entry {
-		return &entry.Entry{
-			ID: id, Facet: entry.Interaction, Grain: entry.Action,
-			Text: "Keep handbook notes in " + ws, Status: entry.Stable, Origin: entry.Behavior,
-			Scopes: []entry.Scope{{Kind: entry.ScopeProject, Name: ws}},
-			First:  "2026-11-01", Last: "2026-11-01", Count: 1,
-			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/" + id, Day: "2026-11-01", Workspace: ws, Who: entry.WhoSelf, Role: "user", Quote: "Keep handbook notes"}},
-		}
-	}
-
-	// 1. Seed/behavior workspace + defaulted global (both merge orders) -> keeps workspace, E1 Place != TriUnlimited.
+	// 1. Limited + Unstated (defaulted global, legacy daily/20 global, history global) and Limited + Unlimited
+	//    must be KEPT SEPARATE by c.Merge under applicability_merge=on (limited only merges with limited).
 	for _, tc := range []struct {
 		name       string
 		into, from *entry.Entry
 	}{
-		{"seed_then_defaulted", seedWS("a1", "WorkspaceAlpha"), defaultedGlobal("b1")},
+		{"behavior_ws_then_defaulted", behaviorWS("a1", "WorkspaceAlpha"), defaultedGlobal("b1")},
 		{"defaulted_then_behavior_ws", defaultedGlobal("b2"), behaviorWS("a2", "WorkspaceAlpha")},
+		{"behavior_ws_then_legacy20", behaviorWS("a3", "WorkspaceBeta"), legacyBehaviorGlobal("b3")},
+		{"seed_ws_then_history", seedWS("a4", "WorkspaceBeta"), historyGlobal("b4")},
+		{"behavior_ws_then_explicit", behaviorWS("a5", "ProjectAlpha"), explicitGlobal("b5")},
+		{"explicit_then_behavior_ws", explicitGlobal("b6"), behaviorWS("a6", "ProjectAlpha")},
 	} {
-		got := mergeInOn(tc.into, tc.from)
-		if hasGlobalScope(got.Scopes) {
-			t.Fatalf("%s: defaulted global must not turn workspace entry global: %+v", tc.name, got.Scopes)
+		if _, err := tryMergeOn(tc.into, tc.from); err == nil {
+			t.Fatalf("%s: expected incompatible applicability merge to be kept separate under on mode", tc.name)
 		}
-		if len(got.Scopes) != 1 || got.Scopes[0].Kind != entry.ScopeProject || got.Scopes[0].Name != "WorkspaceAlpha" {
-			t.Fatalf("%s: scopes = %+v, want [project:WorkspaceAlpha]", tc.name, got.Scopes)
-		}
-		app := settle.ComputeApplicability(settle.ApplicabilityFromEntry(got, EntryLegacyDefaultGlobal(got), nil, []string{"WorkspaceAlpha"}))
-		if app.Place.Value == settle.TriUnlimited {
-			t.Fatalf("%s: E1 Place.Value = %q, must not be unlimited", tc.name, app.Place.Value)
-		}
-	}
-	// Verify accumulateScopesScoped directly is order-independent even for seed + defaulted.
-	if s1, d1 := accumulateScopesScoped(scopePartyOf(seedWS("p1", "WorkspaceAlpha")), scopePartyOf(defaultedGlobal("p2"))); hasGlobalScope(s1) || d1 {
-		t.Fatalf("seed+defaulted accumulateScopesScoped = (%+v, %v)", s1, d1)
-	}
-	if s2, d2 := accumulateScopesScoped(scopePartyOf(defaultedGlobal("p3")), scopePartyOf(seedWS("p4", "WorkspaceAlpha"))); hasGlobalScope(s2) || d2 {
-		t.Fatalf("defaulted+seed accumulateScopesScoped = (%+v, %v)", s2, d2)
 	}
 
-	// 2. Seed workspace + pre-daily/21 behavior global -> keeps workspace, E1 Place != TriUnlimited;
-	//    and standalone legacy behavior global keeps ScopeDefaulted=false while E1 reads TriUnstated.
+	// Standalone legacy daily/20 global keeps ScopeDefaulted=false while settle reads TriUnstated.
 	{
-		got := mergeInOn(seedWS("a3", "WorkspaceBeta"), legacyBehaviorGlobal("b3"))
-		if hasGlobalScope(got.Scopes) {
-			t.Fatalf("legacy behavior global swallowed workspace: %+v", got.Scopes)
-		}
-		app := settle.ComputeApplicability(settle.ApplicabilityFromEntry(got, EntryLegacyDefaultGlobal(got), nil, []string{"WorkspaceBeta"}))
-		if app.Place.Value == settle.TriUnlimited {
-			t.Fatalf("legacy behavior global merge produced TriUnlimited: %+v", app.Place)
-		}
-
 		alone := legacyBehaviorGlobal("b3-alone")
 		if alone.ScopeDefaulted {
 			t.Fatalf("legacy behavior global ScopeDefaulted must stay false")
 		}
 		appAlone := settle.ComputeApplicability(settle.ApplicabilityFromEntry(alone, EntryLegacyDefaultGlobal(alone), nil, nil))
 		if appAlone.Place.Value != settle.TriUnstated {
-			t.Fatalf("legacy behavior global alone E1 Place = %q, want unstated", appAlone.Place.Value)
+			t.Fatalf("legacy behavior global alone Place = %q, want unstated", appAlone.Place.Value)
 		}
 	}
 
-	// 3. Seed workspace + history-era global -> keeps workspace, E1 Place != TriUnlimited.
+	// 2. Limited(Alpha) + Limited(Beta) on same system merges into union [project:Alpha, project:Beta] (Row 4).
 	{
-		got := mergeInOn(seedWS("a4", "WorkspaceBeta"), historyGlobal("b4"))
-		if hasGlobalScope(got.Scopes) {
-			t.Fatalf("history global swallowed workspace: %+v", got.Scopes)
+		got, err := tryMergeOn(behaviorWS("l1", "WorkspaceAlpha"), behaviorWS("l2", "WorkspaceBeta"))
+		if err != nil {
+			t.Fatalf("Limited+Limited same-system merge failed: %v", err)
 		}
-		app := settle.ComputeApplicability(settle.ApplicabilityFromEntry(got, EntryLegacyDefaultGlobal(got), nil, []string{"WorkspaceBeta"}))
-		if app.Place.Value == settle.TriUnlimited {
-			t.Fatalf("history global merge produced TriUnlimited: %+v", app.Place)
+		if hasGlobalScope(got.Scopes) || len(got.Scopes) != 2 {
+			t.Fatalf("Limited+Limited scopes = %+v, want 2 project scopes", got.Scopes)
+		}
+		app := settle.ComputeApplicability(settle.ApplicabilityFromEntry(got, EntryLegacyDefaultGlobal(got), nil, []string{"WorkspaceAlpha", "WorkspaceBeta"}))
+		if app.Place.Value != settle.TriLimited || len(app.Place.LimitedTo) != 2 {
+			t.Fatalf("Limited+Limited Place = %+v, want TriLimited with 2 places", app.Place)
 		}
 	}
 
-	// 4. Concrete workspace + direct-user explicit global (both orders) -> keeps BOTH scopes AND E1 Place == TriUnlimited.
+	// 3. ExplicitGlobal + Unstated (Row 3) merges symmetrically into TriUnlimited + applies:merged-unstated:v1.
 	for _, tc := range []struct {
 		name       string
 		into, from *entry.Entry
 	}{
-		{"seed_then_explicit", seedWS("a5", "ProjectAlpha"), explicitGlobal("b5")},
-		{"explicit_then_behavior_ws", explicitGlobal("b6"), behaviorWS("a6", "ProjectAlpha")},
+		{"explicit_then_defaulted", explicitGlobal("u1"), defaultedGlobal("u2")},
+		{"defaulted_then_explicit", defaultedGlobal("u3"), explicitGlobal("u4")},
 	} {
-		got := mergeInOn(tc.into, tc.from)
-		if !hasGlobalScope(got.Scopes) || !hasConcreteScope(got.Scopes) {
-			t.Fatalf("%s: expected union preserving both global and concrete scope, got %+v", tc.name, got.Scopes)
+		got, err := tryMergeOn(tc.into, tc.from)
+		if err != nil {
+			t.Fatalf("%s failed: %v", tc.name, err)
 		}
-		if got.ScopeDefaulted {
-			t.Fatalf("%s: explicit global merge must have ScopeDefaulted=false", tc.name)
+		if !hasGlobalScope(got.Scopes) || got.ScopeDefaulted {
+			t.Fatalf("%s: scopes=%+v ScopeDefaulted=%v", tc.name, got.Scopes, got.ScopeDefaulted)
 		}
-		app := settle.ComputeApplicability(settle.ApplicabilityFromEntry(got, EntryLegacyDefaultGlobal(got), nil, []string{"ProjectAlpha"}))
+		if !slices.Contains(got.Flags, FlagAppliesMergedUnstated) {
+			t.Fatalf("%s: missing %s flag: %v", tc.name, FlagAppliesMergedUnstated, got.Flags)
+		}
+		app := settle.ComputeApplicability(settle.ApplicabilityFromEntry(got, EntryLegacyDefaultGlobal(got), nil, nil))
 		if app.Place.Value != settle.TriUnlimited {
-			t.Fatalf("%s: E1 Place.Value = %q, want unlimited", tc.name, app.Place.Value)
+			t.Fatalf("%s: Place.Value = %q, want unlimited", tc.name, app.Place.Value)
 		}
 	}
 
-	// 5. Observe repeated sighting: workspace + defaulted global keeps workspace.
+	// 4. Observe repeated sighting: workspace-limited + defaulted global stays separate via -ap1 sibling.
 	{
 		c, _ := newCurator(t, nil, "shadow")
 		c.Cfg.Language = "en"
@@ -251,59 +248,70 @@ func TestApplicabilityMergeScopeAndSettleE1(t *testing.T) {
 		id2 := c.Observe(&entry.Entry{
 			Facet: entry.Interaction, Grain: entry.Action, Text: "Attach rollback steps before config edits",
 			Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}}, ScopeDefaulted: true, OriginVersion: "daily/21@ruleset",
-			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/obs-2", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user", Quote: "Attach rollback steps"}},
+			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/obs-2", Day: "2026-12-01", Workspace: "WorkspaceBeta", Who: entry.WhoSelf, Role: "user", Quote: "Attach rollback steps"}},
 		}, "run-obs-2")
-		if id1 != id2 {
-			t.Fatalf("Observe IDs differed: %q vs %q", id1, id2)
+		if id2 != SiblingEntryID(id1, 1) {
+			t.Fatalf("Observe incompatible sighting ID = %q, want sibling %q", id2, SiblingEntryID(id1, 1))
 		}
-		got := c.St.S.Entries[id1]
-		if hasGlobalScope(got.Scopes) || len(got.Scopes) != 1 || got.Scopes[0].Name != "WorkspaceAlpha" {
-			t.Fatalf("Observe on mode scopes = %+v, want [project:WorkspaceAlpha]", got.Scopes)
+		got1 := c.St.S.Entries[id1]
+		if hasGlobalScope(got1.Scopes) || len(got1.Scopes) != 1 || got1.Scopes[0].Name != "WorkspaceAlpha" {
+			t.Fatalf("host scopes mutated: %+v", got1.Scopes)
 		}
 	}
 }
 
 func TestApplicabilityMergeLeverageOrderInObserve(t *testing.T) {
 	fixedNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	runOrder := func(firstLev, secondLev *entry.Leverage) *entry.Leverage {
+	runOrder := func(firstLev, secondLev *entry.Leverage) (id1, id2 string, e1 *entry.Entry) {
 		c, _ := newCurator(t, nil, "shadow")
 		c.Cfg.Language = "en"
 		c.Cfg.ApplicabilityMerge = ApplicabilityMergeOn
 		c.Now = func() time.Time { return fixedNow }
-		id := c.Observe(&entry.Entry{
+		id1 = c.Observe(&entry.Entry{
 			Facet: entry.Interaction, Grain: entry.Action, Text: "Check rollout state first",
 			Leverage: firstLev,
-			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/lo-1", Day: "2026-11-10", Who: entry.WhoSelf, Role: "user", Quote: "Check rollout state first"}},
+			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/lo-1", Day: "2026-11-10", Workspace: "WorkspaceAlpha", Who: entry.WhoSelf, Role: "user", Quote: "Check rollout state first"}},
 		}, "r1")
-		c.Observe(&entry.Entry{
+		id2 = c.Observe(&entry.Entry{
 			Facet: entry.Interaction, Grain: entry.Action, Text: "Check rollout state first",
 			Leverage: secondLev,
-			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/lo-2", Day: "2026-11-15", Who: entry.WhoSelf, Role: "user", Quote: "Check rollout state first"}},
+			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/lo-2", Day: "2026-11-15", Workspace: "WorkspaceAlpha", Who: entry.WhoSelf, Role: "user", Quote: "Check rollout state first"}},
 		}, "r2")
-		return c.St.S.Entries[id].Leverage
+		return id1, id2, c.St.S.Entries[id1]
 	}
 
-	// Empty on one side yields identical result regardless of arrival order.
-	a := runOrder(&entry.Leverage{Reach: entry.ReachProject}, &entry.Leverage{Horizon: entry.HorizonWeeks})
-	b := runOrder(&entry.Leverage{Horizon: entry.HorizonWeeks}, &entry.Leverage{Reach: entry.ReachProject})
-	if a.Reach != b.Reach || a.Horizon != b.Horizon || a.Reach != entry.ReachProject || a.Horizon != entry.HorizonWeeks {
-		t.Fatalf("empty-fill order mismatch: a=%+v b=%+v", a, b)
+	// Non-binding reaches merge symmetrically in fixed order [task_kind -> cross_project -> every_turn];
+	// horizons take the shorter non-empty value regardless of arrival order.
+	idA1, idA2, eA := runOrder(
+		&entry.Leverage{Reach: entry.ReachTaskKind, Horizon: entry.HorizonWeeks},
+		&entry.Leverage{Reach: entry.ReachEveryTurn, Horizon: entry.HorizonLasting},
+	)
+	idB1, idB2, eB := runOrder(
+		&entry.Leverage{Reach: entry.ReachEveryTurn, Horizon: entry.HorizonLasting},
+		&entry.Leverage{Reach: entry.ReachTaskKind, Horizon: entry.HorizonWeeks},
+	)
+	if idA1 != idA2 || idB1 != idB2 {
+		t.Fatalf("compatible non-binding reaches should merge: A=(%q,%q) B=(%q,%q)", idA1, idA2, idB1, idB2)
+	}
+	if eA.Leverage.Reach != entry.ReachTaskKind || eB.Leverage.Reach != entry.ReachTaskKind ||
+		eA.Leverage.Horizon != entry.HorizonWeeks || eB.Leverage.Horizon != entry.HorizonWeeks {
+		t.Fatalf("symmetric non-binding merge mismatch: A=%+v B=%+v", eA.Leverage, eB.Leverage)
 	}
 
-	// Conflicting non-empty values keep the existing (chronologically first) reading without widening or narrowing.
-	firstNarrow := runOrder(
+	// Binding reach (project) vs non-binding reach (cross_project / empty) MUST stay separate as -ap1 sibling.
+	idC1, idC2, _ := runOrder(
 		&entry.Leverage{Reach: entry.ReachProject, Horizon: entry.HorizonWeeks},
 		&entry.Leverage{Reach: entry.ReachCrossProject, Horizon: entry.HorizonLasting},
 	)
-	if firstNarrow.Reach != entry.ReachProject || firstNarrow.Horizon != entry.HorizonWeeks {
-		t.Fatalf("narrow-first widened: got %+v", firstNarrow)
+	if idC2 != SiblingEntryID(idC1, 1) {
+		t.Fatalf("binding vs non-binding reach must stay separate: got %q and %q", idC1, idC2)
 	}
-	firstWide := runOrder(
+	idD1, idD2, _ := runOrder(
 		&entry.Leverage{Reach: entry.ReachCrossProject, Horizon: entry.HorizonLasting},
 		&entry.Leverage{Reach: entry.ReachProject, Horizon: entry.HorizonWeeks},
 	)
-	if firstWide.Reach != entry.ReachCrossProject || firstWide.Horizon != entry.HorizonLasting {
-		t.Fatalf("wide-first narrowed: got %+v", firstWide)
+	if idD2 != SiblingEntryID(idD1, 1) {
+		t.Fatalf("non-binding vs binding reach must stay separate: got %q and %q", idD1, idD2)
 	}
 }
 
@@ -344,7 +352,6 @@ func TestApplicabilityMergeWeeklyNonMutatingSidecarsAndHistory(t *testing.T) {
 		Scopes:   []entry.Scope{{Kind: entry.ScopeProject, Name: "ProjectLegacy"}},
 		Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/h2", Day: "2024-03-02", Era: entry.EraHistory, Who: entry.WhoSelf, Role: "user", Quote: "Store legacy release notes"}},
 	}
-	// Three Judgement classes + existing abstract.
 	for _, e := range []*entry.Entry{
 		{
 			ID: "cls-a1", Facet: entry.Judgement, Grain: entry.Class, Type: "release",
@@ -413,6 +420,22 @@ func TestApplicabilityMergeWeeklyNonMutatingSidecarsAndHistory(t *testing.T) {
 	if len(sugs) == 0 {
 		t.Fatal("expected periodic-suggestions.jsonl records")
 	}
+
+	// Re-running the same weekly pass on unchanged evidence MUST NOT duplicate lines.
+	run2 := &store.Run{ID: "weekly-2026-W49-retry", Kind: "weekly", Period: "2026-W49", Counts: map[string]int{}}
+	if err := c.runMergeClasses(context.Background(), applicabilityBaselineStubModel{}, "2026-12-06", run2, nil, false); err != nil {
+		t.Fatalf("runMergeClasses retry: %v", err)
+	}
+	if err := c.runReviewImpact(context.Background(), applicabilityBaselineStubModel{}, "2026-12-06", run2, nil, false); err != nil {
+		t.Fatalf("runReviewImpact retry: %v", err)
+	}
+	if gotEvs := len(readJSONLLines[PeriodicEvidenceRecord](t, evPath)); gotEvs != len(evs) {
+		t.Fatalf("periodic evidence duplicated on retry: %d -> %d", len(evs), gotEvs)
+	}
+	if gotSugs := len(readJSONLLines[PeriodicSuggestionRecord](t, sugPath)); gotSugs != len(sugs) {
+		t.Fatalf("periodic suggestions duplicated on retry: %d -> %d", len(sugs), gotSugs)
+	}
+
 	sawHistoryEvidence := false
 	for _, ev := range evs {
 		if ev.SourceTier != SourceTierPeriodic || ev.Period != "2026-W49" || ev.Day != "2026-12-06" || ev.TargetID == "" {
@@ -449,7 +472,7 @@ func TestApplicabilityMergeThresholdsAndShadowReport(t *testing.T) {
 	var activeDays []string
 	startDay := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
 	for i := 0; i < 200; i++ {
-		activeDays = append(activeDays, startDay.AddDate(0, 0, i).Format("2006-01-02"))
+		activeDays = append(activeDays, startDay.AddDate(0, 0, i).Format("2026-01-02"))
 	}
 	activeDays = append(activeDays, "2026-12-06")
 
@@ -475,8 +498,18 @@ func TestApplicabilityMergeThresholdsAndShadowReport(t *testing.T) {
 				ID: "th-ephem-quiet", Facet: entry.Workflow, Grain: entry.Action, Type: "task_note",
 				Text: "Check staging queue twice daily", Status: entry.Stable,
 				Origin: entry.Behavior, Clock: entry.ClockEphemeral, MemoryClass: entry.ClassEphemeral,
-				First: "2026-10-01", Last: "2026-10-01", Count: 3,
-				Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/t3", Day: "2026-10-01", Who: entry.WhoSelf, Role: "user", Quote: "Check staging queue"}},
+				First: "2026-09-25", Last: "2026-10-01", Count: 3,
+				Evidence: []entry.Evidence{
+					{Source: entry.SrcAssistant, Ref: "chats/t3a", Day: "2026-09-25", Who: entry.WhoSelf, Role: "user", Quote: "Check staging queue"},
+					{Source: entry.SrcAssistant, Ref: "chats/t3b", Day: "2026-10-01", Who: entry.WhoSelf, Role: "user", Quote: "Check staging queue"},
+				},
+			},
+			{
+				ID: "th-ephem-cand", Facet: entry.Workflow, Grain: entry.Action, Type: "task_note",
+				Text: "Inspect nightly queue lag once", Status: entry.Candidate,
+				Origin: entry.Behavior, Clock: entry.ClockEphemeral, MemoryClass: entry.ClassEphemeral,
+				First: "2026-10-01", Last: "2026-10-01", Count: 1,
+				Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/t3c", Day: "2026-10-01", Who: entry.WhoSelf, Role: "user", Quote: "Inspect nightly queue lag"}},
 			},
 			{
 				ID: "th-seed-recent", Facet: entry.Persona, Grain: entry.Action, Type: "focus",
@@ -532,6 +565,7 @@ func TestApplicabilityMergeThresholdsAndShadowReport(t *testing.T) {
 	checkOn("th-future-vt", entry.Candidate)
 	checkOn("th-guard-open", entry.Stable)
 	checkOn("th-ephem-quiet", entry.Stable)
+	checkOn("th-ephem-cand", entry.Candidate)
 	checkOn("th-seed-recent", entry.Stable)
 	checkOn("th-long-rule", entry.Stable)
 
@@ -551,60 +585,86 @@ func TestApplicabilityMergeThresholdsAndShadowReport(t *testing.T) {
 		t.Fatalf("stable count on (%d) < off (%d)", stableOn, stableOff)
 	}
 
-	// Shadow mode: keeps legacy effective AND records per-category quiet-dormancy prevented counts.
+	// Shadow mode: keeps legacy effective AND appends per-run snapshots (no cross-run accumulation; includes Candidate).
 	c, _ := newCurator(t, nil, "shadow")
 	c.Cfg.Language = "en"
 	c.Cfg.ApplicabilityMerge = ApplicabilityMergeShadow
 	c.Now = func() time.Time { return fixedNow }
 	c.St.S = makeState()
-	run := &store.Run{ID: "daily-shadow", Counts: map[string]int{}}
-	c.settleAll("2026-12-06", run)
+	c.settleAll("2026-12-06", &store.Run{ID: "daily-shadow-1", Counts: map[string]int{}})
+	c.settleAll("2026-12-06", &store.Run{ID: "daily-shadow-2", Counts: map[string]int{}})
 
 	if c.St.S.Entries["th-ephem-quiet"].Status != entry.Dormant {
 		t.Fatalf("shadow mode must keep legacy Dormant effective, got %q", c.St.S.Entries["th-ephem-quiet"].Status)
+	}
+	if c.St.S.Entries["th-ephem-cand"].Status != entry.Dormant {
+		t.Fatalf("shadow mode must keep legacy candidate Dormant effective, got %q", c.St.S.Entries["th-ephem-cand"].Status)
 	}
 	if c.St.S.Entries["th-seed-recent"].Status != entry.Dormant {
 		t.Fatalf("shadow mode must keep legacy seed Dormant effective, got %q", c.St.S.Entries["th-seed-recent"].Status)
 	}
 	shadowPath := filepath.Join(c.St.Dir, ApplicabilityMergeShadowFile)
 	assertMode0600(t, shadowPath)
-	raw, err := os.ReadFile(shadowPath)
-	if err != nil {
-		t.Fatalf("read shadow report: %v", err)
+	snaps := readJSONLLines[CurateShadowSnapshot](t, shadowPath)
+	if len(snaps) != 2 {
+		t.Fatalf("expected 2 per-run shadow snapshots, got %d", len(snaps))
 	}
-	var root struct {
-		Curate CurateShadowDiff `json:"curate"`
+	for i, sn := range snaps {
+		if sn.QuietDormancyPreventedTotal != 3 {
+			t.Fatalf("snapshot %d: expected quiet_dormancy_prevented_total=3 (stable+candidate+seed), got %+v", i, sn)
+		}
+		if sn.QuietDormancyPreventedByCategory["ephemeral_30d"] != 2 {
+			t.Fatalf("snapshot %d: expected ephemeral_30d=2 (stable+candidate), got %+v", i, sn.QuietDormancyPreventedByCategory)
+		}
+		if sn.QuietDormancyPreventedByCategory["seed_recent"] != 1 {
+			t.Fatalf("snapshot %d: expected seed_recent=1, got %+v", i, sn.QuietDormancyPreventedByCategory)
+		}
+		if sn.ExplicitEndRetiredAdded < 2 || sn.FutureStartKeptCandidate < 1 {
+			t.Fatalf("snapshot %d: expected explicit_end_retired_added>=2 and future_start_kept_candidate>=1, got %+v", i, sn)
+		}
 	}
-	if err := json.Unmarshal(raw, &root); err != nil {
-		t.Fatalf("unmarshal shadow report: %v", err)
-	}
-	if root.Curate.QuietDormancyPreventedTotal < 2 {
-		t.Fatalf("expected quiet_dormancy_prevented_total >= 2, got %+v", root.Curate)
-	}
-	if root.Curate.QuietDormancyPreventedByCategory["ephemeral_30d"] != 1 {
-		t.Fatalf("expected ephemeral_30d=1, got %+v", root.Curate.QuietDormancyPreventedByCategory)
-	}
-	if root.Curate.QuietDormancyPreventedByCategory["seed_recent"] != 1 {
-		t.Fatalf("expected seed_recent=1, got %+v", root.Curate.QuietDormancyPreventedByCategory)
-	}
-	if root.Curate.ExplicitEndRetiredAdded < 2 || root.Curate.FutureStartKeptCandidate < 1 {
-		t.Fatalf("expected explicit_end_retired_added>=2 and future_start_kept_candidate>=1, got %+v", root.Curate)
+	if snaps[0].QuietDormancyPreventedTotal != snaps[1].QuietDormancyPreventedTotal {
+		t.Fatalf("shadow snapshot counts must not accumulate across runs: %d vs %d", snaps[0].QuietDormancyPreventedTotal, snaps[1].QuietDormancyPreventedTotal)
 	}
 }
 
 func TestApplicabilityMergeLegacyStateRoundTripAndNoEveryTurn(t *testing.T) {
-	// 1. Legacy state.json without any new fields loads and saves cleanly under off/on.
-	legacyJSON := `{"version":2,"entries":{"e-old":{"id":"e-old","facet":"interaction","grain":"action","text":"Verify state first","status":"stable","origin":"behavior","scopes":[{"kind":"project","name":"ProjectAlpha"}],"first":"2026-10-01","last":"2026-10-01","count":1}}}`
-	var st store.State
-	if err := json.Unmarshal([]byte(legacyJSON), &st); err != nil {
-		t.Fatalf("unmarshal legacy state: %v", err)
-	}
-	reEncoded, err := json.Marshal(&st)
+	// 1. Real store.Open + Save byte-for-byte state.json round-trip under off mode.
+	dir := t.TempDir()
+	st0, err := store.Open(dir)
 	if err != nil {
-		t.Fatalf("marshal legacy state: %v", err)
+		t.Fatalf("store.Open init: %v", err)
 	}
-	if !strings.Contains(string(reEncoded), `"ProjectAlpha"`) || strings.Contains(string(reEncoded), `"applicability_merge"`) {
-		t.Fatalf("unexpected legacy state round-trip: %s", string(reEncoded))
+	st0.S.Entries["e-old"] = &entry.Entry{
+		ID: "e-old", Facet: entry.Interaction, Grain: entry.Action,
+		Text: "Verify state first", Status: entry.Stable, Origin: entry.Behavior,
+		Scopes: []entry.Scope{{Kind: entry.ScopeProject, Name: "ProjectAlpha"}},
+		First:  "2026-10-01", Last: "2026-10-01", Count: 1,
+	}
+	if err := st0.Save(); err != nil {
+		t.Fatalf("store.Save init: %v", err)
+	}
+	statePath := filepath.Join(dir, "state.json")
+	beforeBytes, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read initial state.json: %v", err)
+	}
+	_ = st0.Close()
+
+	st1, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open reload: %v", err)
+	}
+	if err := st1.Save(); err != nil {
+		t.Fatalf("store.Save reload: %v", err)
+	}
+	afterBytes, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read reloaded state.json: %v", err)
+	}
+	_ = st1.Close()
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatalf("real store.Open+Save round-trip drifted:\nbefore: %s\nafter:  %s", string(beforeBytes), string(afterBytes))
 	}
 
 	// 2. Old Config JSON without applicability_merge defaults cleanly to off.
@@ -617,25 +677,83 @@ func TestApplicabilityMergeLegacyStateRoundTripAndNoEveryTurn(t *testing.T) {
 		t.Fatalf("legacy config mode = %q, want off", cfg.ApplicabilityMergeMode())
 	}
 
-	// 3. Abstract proposals constructed under applicability_merge=on never hardcode Impact{Moment:"every_turn"}.
-	c, _ := newCurator(t, applicabilityBaselineStubModel{}, "shadow")
-	c.Cfg.Language = "en"
-	c.Cfg.ApplicabilityMerge = ApplicabilityMergeOn
-	for _, id := range []string{"c1", "c2", "c3"} {
-		c.St.S.Entries[id] = &entry.Entry{
-			ID: id, Facet: entry.Judgement, Grain: entry.Class, Type: "release",
-			Text: "Pilot small changes first " + id, Situation: "Rollout " + id, Choice: "Pilot first",
-			Status: entry.Stable, Origin: entry.Behavior, Count: 2, First: "2026-11-10", Last: "2026-11-20",
-			ActiveDays: []string{"2026-11-10", "2026-11-20"},
-			Scopes:     []entry.Scope{{Kind: entry.ScopeProject, Name: "ProjectAlpha"}},
-			Evidence:   []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/" + id, Day: "2026-11-10", Who: entry.WhoSelf, Role: "user", Quote: "Pilot small changes first"}},
+	// 3. Non-tautological check: under off, a gate-passing abstract lift creates a new
+	//    Abstract with Impact.Moment=="every_turn"; under on, no new abstract is created
+	//    and constructed proposals never carry Impact.Moment=="every_turn".
+	setupAbstractCurator := func(mode string) *Curator {
+		c, _ := newCurator(t, curateExtraAbstractStubModel{}, "shadow")
+		c.Cfg.Language = "en"
+		c.Cfg.ApplicabilityMerge = mode
+		c.St.S.ActiveDays = []string{"2026-11-10", "2026-11-20", "2026-11-22", "2026-12-01", "2026-12-02", "2026-12-06"}
+		for _, e := range []*entry.Entry{
+			{
+				ID: "cls-j1", Facet: entry.Judgement, Grain: entry.Class, Type: "release",
+				Text: "Run a narrow pilot before full rollout", Situation: "Release planning", Choice: "Start with a pilot",
+				Status: entry.Stable, Origin: entry.Behavior, Count: 2, First: "2026-11-10", Last: "2026-11-20",
+				ActiveDays: []string{"2026-11-10", "2026-11-20"}, Scopes: []entry.Scope{{Kind: entry.ScopeProject, Name: "ProjectAlpha"}},
+				Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/j1", Day: "2026-11-10", Who: entry.WhoSelf, Role: "user", Quote: "Run a narrow pilot first"}},
+			},
+			{
+				ID: "cls-j2", Facet: entry.Judgement, Grain: entry.Class, Type: "release",
+				Text: "Verify staging telemetry before wide deployment", Situation: "Release verification", Choice: "Check staging metrics",
+				Status: entry.Stable, Origin: entry.Behavior, Count: 2, First: "2026-11-10", Last: "2026-11-20",
+				ActiveDays: []string{"2026-11-10", "2026-11-20"}, Scopes: []entry.Scope{{Kind: entry.ScopeProject, Name: "ProjectBeta"}},
+				Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/j2", Day: "2026-11-20", Who: entry.WhoSelf, Role: "user", Quote: "Check staging metrics first"}},
+			},
+			{
+				ID: "cls-j3", Facet: entry.Judgement, Grain: entry.Class, Type: "config",
+				Text: "Stage configuration changes on one node first", Situation: "Config updates", Choice: "Canary one node",
+				Status: entry.Stable, Origin: entry.Behavior, Count: 2, First: "2026-11-20", Last: "2026-12-01",
+				ActiveDays: []string{"2026-11-20", "2026-12-01"}, Scopes: []entry.Scope{{Kind: entry.ScopeProject, Name: "ProjectAlpha"}},
+				Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/j3", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user", Quote: "Canary one node first"}},
+			},
+			{
+				ID: "cls-j4", Facet: entry.Judgement, Grain: entry.Class, Type: "deploy",
+				Text: "Verify rollback checklist before production rollout", Situation: "Production deploy", Choice: "Confirm rollback steps",
+				Status: entry.Stable, Origin: entry.Behavior, Count: 2, First: "2026-11-22", Last: "2026-12-02",
+				ActiveDays: []string{"2026-11-22", "2026-12-02"}, Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}}, ScopeDefaulted: true,
+				Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/j4", Day: "2026-12-02", Who: entry.WhoSelf, Role: "user", Quote: "Confirm rollback steps first"}},
+			},
+			{
+				ID: "abs-ext", Facet: entry.Judgement, Grain: entry.Abstract,
+				Text: "Prefer reversible validation steps before broad rollout", Default: "Apply changes everywhere immediately",
+				Situations: []string{"release_planning"}, Status: entry.Stable, Origin: entry.Behavior,
+				Members: []string{"cls-j1"}, First: "2026-11-10", Last: "2026-11-20",
+				Scopes: []entry.Scope{{Kind: entry.ScopeProject, Name: "ProjectAlpha"}},
+			},
+		} {
+			c.St.S.Entries[e.ID] = e
+		}
+		return c
+	}
+
+	cOff := setupAbstractCurator(ApplicabilityMergeOff)
+	runOff := &store.Run{ID: "w-abs-off", Kind: "weekly", Period: "2026-W49", Counts: map[string]int{}}
+	if err := cOff.runLiftAbstracts(context.Background(), curateExtraAbstractStubModel{}, "2026-12-06", runOff, nil, false); err != nil {
+		t.Fatalf("runLiftAbstracts off: %v", err)
+	}
+	if runOff.Counts["abstract_new"] < 1 {
+		t.Fatalf("expected off mode to create >=1 abstract, got %+v", runOff.Counts)
+	}
+	sawOffEveryTurn := false
+	for _, e := range cOff.St.S.Entries {
+		if e.Grain == entry.Abstract && e.ID != "abs-ext" && e.Impact.Moment == "every_turn" {
+			sawOffEveryTurn = true
 		}
 	}
-	run := &store.Run{ID: "w-abs", Kind: "weekly", Period: "2026-W49", Counts: map[string]int{}}
-	if err := c.runLiftAbstracts(context.Background(), applicabilityBaselineStubModel{}, "2026-12-06", run, nil, false); err != nil {
+	if !sawOffEveryTurn {
+		t.Fatal("expected off mode new abstract to carry Impact.Moment=every_turn")
+	}
+
+	cOn := setupAbstractCurator(ApplicabilityMergeOn)
+	runOn := &store.Run{ID: "w-abs-on", Kind: "weekly", Period: "2026-W49", Counts: map[string]int{}}
+	if err := cOn.runLiftAbstracts(context.Background(), curateExtraAbstractStubModel{}, "2026-12-06", runOn, nil, false); err != nil {
 		t.Fatalf("runLiftAbstracts on: %v", err)
 	}
-	for _, e := range c.St.S.Entries {
+	if runOn.Counts["abstract_new"] != 0 || runOn.Counts["periodic_abstract_evidence"] < 2 {
+		t.Fatalf("expected on mode to avoid creating abstracts and emit periodic evidence, got %+v", runOn.Counts)
+	}
+	for _, e := range cOn.St.S.Entries {
 		if e.Impact.Moment == "every_turn" {
 			t.Fatalf("unexpected every_turn impact on %s under applicability_merge=on", e.ID)
 		}

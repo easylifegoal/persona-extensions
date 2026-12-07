@@ -1,6 +1,7 @@
 package ledger
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"os"
@@ -9,56 +10,90 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
+
+func readLedgerJSONL[T any](t *testing.T, path string) []T {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		t.Fatalf("open %s: %v", path, err)
+	}
+	defer f.Close()
+	var out []T
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var v T
+		if err := json.Unmarshal([]byte(line), &v); err != nil {
+			t.Fatalf("unmarshal %s: %v", path, err)
+		}
+		out = append(out, v)
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatalf("scan %s: %v", path, err)
+	}
+	return out
+}
 
 func TestApplicabilityMergeLedgerCompactsPreserveConditions(t *testing.T) {
 	fixedNow := func() time.Time { return time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC) }
 
 	// 1. Prompt selection + model compact validation (drops condition -> falls back to full + exception;
-	//    long condition-preserving compact -> retained without 80-rune truncation).
+	//    long verbatim-condition compact -> retained without 80-rune truncation).
 	{
 		st := &store.State{}
 		s := NewState()
 		s.Rules["lr-cond-1"] = &LedgerRule{
-			ID:        "lr-cond-1",
-			Kind:      KindRule,
-			Scope:     "project:ProjectAlpha",
-			Status:    StatusActive,
-			Text:      "When modifying shared config files in ProjectAlpha, present a rollback plan first.",
-			Exception: "Emergency security patches may apply first and report after.",
-			Origin:    OriginUserAuthored,
-			FirstSeen: "2026-11-10", LastEvidenceAt: "2026-12-01",
+			ID:             "lr-cond-1",
+			Kind:           KindRule,
+			Scope:          "project:ProjectAlpha",
+			Status:         StatusActive,
+			Text:           "When modifying shared config files in ProjectAlpha, present a rollback plan first.",
+			Exception:      "Emergency security patches may apply first and report after.",
+			Origin:         OriginUserAuthored,
+			FirstSeen:      "2026-11-10",
+			LastEvidenceAt: "2026-12-01",
 		}
 		s.Rules["lr-cond-2"] = &LedgerRule{
-			ID:        "lr-cond-2",
-			Kind:      KindRule,
-			Scope:     "global",
-			Status:    StatusActive,
-			Text:      "In chat channels when the user asks for an update, reply directly in-channel with full conclusions and evidence rather than pointing only to local files.",
-			Exception: "Attachments larger than 2 MB may be sent as a file link alongside the summary.",
-			Origin:    OriginUserAuthored,
-			FirstSeen: "2026-11-12", LastEvidenceAt: "2026-12-02",
+			ID:             "lr-cond-2",
+			Kind:           KindRule,
+			Scope:          "global",
+			Status:         StatusActive,
+			Text:           "In chat channels when the user asks for an update, reply directly in-channel with full conclusions and evidence rather than pointing only to local files.",
+			Exception:      "Attachments larger than 2 MB may be sent as a file link alongside the summary.",
+			Origin:         OriginUserAuthored,
+			FirstSeen:      "2026-11-12",
+			LastEvidenceAt: "2026-12-02",
 		}
 		s.Rules["lr-cond-3"] = &LedgerRule{
-			ID:        "lr-cond-3",
-			Kind:      KindRule,
-			Scope:     "global",
-			Status:    StatusActive,
-			Text:      "In chat channels when the user asks for an update, reply directly in-channel with full conclusions and evidence rather than pointing only to local files.",
-			Exception: "Attachments larger than 2 MB may be sent as a file link alongside the summary.",
-			Origin:    OriginUserAuthored,
-			FirstSeen: "2026-11-12", LastEvidenceAt: "2026-12-02",
+			ID:             "lr-cond-3",
+			Kind:           KindRule,
+			Scope:          "global",
+			Status:         StatusActive,
+			Text:           "In chat channels when the user asks for an update, always write a thorough direct reply with complete conclusions and clear evidence instead of only pointing to local files.",
+			Exception:      "Attachments larger than 2 MB may be sent as a file link alongside the summary.",
+			Origin:         OriginUserAuthored,
+			FirstSeen:      "2026-11-12",
+			LastEvidenceAt: "2026-12-02",
 		}
 		var seenPrompt string
-		longPreservingCompact := "In chat channels when asked for an update, reply directly in-channel with full conclusions and evidence (except >2 MB attachments sent as a file link alongside the summary)."
+		longPreservingCompact := "In chat channels when the user asks for an update, reply directly with conclusions and evidence (Except: Attachments larger than 2 MB may be sent as a file link alongside the summary)."
 		m := &rawMapModel{fn: func(_ context.Context, _ int, r model.Request, _ mapInput) (string, error) {
 			seenPrompt = r.System
 			out := mapOutput{
 				Compacts: []mapCompact{
 					{RuleID: "lr-cond-1", CompactText: "Present a rollback plan first."},
-					{RuleID: "lr-cond-2", CompactText: "In chat channels, reply directly with full conclusions and evidence (except >2 MB files sent as link plus summary)."},
+					{RuleID: "lr-cond-2", CompactText: "In chat channels, reply directly with full conclusions and evidence."},
 					{RuleID: "lr-cond-3", CompactText: longPreservingCompact},
 				},
 			}
@@ -84,7 +119,7 @@ func TestApplicabilityMergeLedgerCompactsPreserveConditions(t *testing.T) {
 		}
 		r3 := s.Rules["lr-cond-3"].CompactText
 		if r3 != longPreservingCompact {
-			t.Fatalf("lr-cond-3 long condition-preserving compact should stay verbatim without 80-rune truncation:\ngot:  %q\nwant: %q", r3, longPreservingCompact)
+			t.Fatalf("lr-cond-3 long verbatim-condition compact should stay intact without 80-rune truncation:\ngot:  %q\nwant: %q", r3, longPreservingCompact)
 		}
 	}
 
@@ -92,14 +127,15 @@ func TestApplicabilityMergeLedgerCompactsPreserveConditions(t *testing.T) {
 	{
 		s := NewState()
 		s.Rules["lr-off-1"] = &LedgerRule{
-			ID:        "lr-off-1",
-			Kind:      KindRule,
-			Scope:     "project:ProjectAlpha",
-			Status:    StatusActive,
-			Text:      "在项目ProjectAlpha修改共享配置文件前，先给出完整回滚方案并等待确认，不要直接覆盖线上配置。",
-			Exception: "紧急安全热修可先执行后补报。",
-			Origin:    OriginUserAuthored,
-			FirstSeen: "2026-11-10", LastEvidenceAt: "2026-12-01",
+			ID:             "lr-off-1",
+			Kind:           KindRule,
+			Scope:          "project:ProjectAlpha",
+			Status:         StatusActive,
+			Text:           "在项目ProjectAlpha修改共享配置文件前，先给出完整回滚方案并等待确认，不要直接覆盖线上配置。",
+			Exception:      "紧急安全热修可先执行后补报。",
+			Origin:         OriginUserAuthored,
+			FirstSeen:      "2026-11-10",
+			LastEvidenceAt: "2026-12-01",
 		}
 		if _, err := Map(context.Background(), &store.State{}, s, MapOptions{
 			Lang: "zh-Hans", Now: fixedNow, AsOfDay: "2026-12-06",
@@ -113,19 +149,20 @@ func TestApplicabilityMergeLedgerCompactsPreserveConditions(t *testing.T) {
 		}
 	}
 
-	// 3. Shadow mode leaves legacy truncation effective and writes shadow diff count.
+	// 3. Shadow mode leaves legacy truncation effective and appends a per-run snapshot with byte delta.
 	{
 		dir := t.TempDir()
 		s := NewState()
 		s.Rules["lr-sh-1"] = &LedgerRule{
-			ID:        "lr-sh-1",
-			Kind:      KindRule,
-			Scope:     "project:ProjectAlpha",
-			Status:    StatusActive,
-			Text:      "When modifying shared config files in ProjectAlpha, present a full rollback plan before making any edits.",
-			Exception: "Emergency security patches may apply first and report after.",
-			Origin:    OriginUserAuthored,
-			FirstSeen: "2026-11-10", LastEvidenceAt: "2026-12-01",
+			ID:             "lr-sh-1",
+			Kind:           KindRule,
+			Scope:          "project:ProjectAlpha",
+			Status:         StatusActive,
+			Text:           "When modifying shared config files in ProjectAlpha, present a full rollback plan before making any edits.",
+			Exception:      "Emergency security patches may apply first and report after.",
+			Origin:         OriginUserAuthored,
+			FirstSeen:      "2026-11-10",
+			LastEvidenceAt: "2026-12-01",
 		}
 		if _, err := Map(context.Background(), &store.State{}, s, MapOptions{
 			Lang: "en", Now: fixedNow, AsOfDay: "2026-12-06",
@@ -137,18 +174,232 @@ func TestApplicabilityMergeLedgerCompactsPreserveConditions(t *testing.T) {
 		if len([]rune(s.Rules["lr-sh-1"].CompactText)) > compactMaxRunes {
 			t.Fatalf("shadow mode must preserve legacy truncation, got %q", s.Rules["lr-sh-1"].CompactText)
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, ApplicabilityMergeShadowFile))
+		shadowPath := filepath.Join(dir, ApplicabilityMergeShadowFile)
+		fi, err := os.Stat(shadowPath)
 		if err != nil {
-			t.Fatalf("read ledger shadow file: %v", err)
+			t.Fatalf("stat ledger shadow file: %v", err)
 		}
-		var root struct {
-			Ledger LedgerShadowDiff `json:"ledger"`
+		if perm := fi.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("shadow perm = %#o, want 0600", perm)
 		}
-		if err := json.Unmarshal(raw, &root); err != nil {
-			t.Fatalf("unmarshal shadow: %v", err)
+		snaps := readLedgerJSONL[LedgerShadowSnapshot](t, shadowPath)
+		if len(snaps) != 1 {
+			t.Fatalf("expected 1 shadow snapshot line, got %d", len(snaps))
 		}
-		if root.Ledger.CompactsConditionsPreserved != 1 {
-			t.Fatalf("expected compacts_conditions_preserved=1, got %+v", root.Ledger)
+		if snaps[0].CompactsConditionsPreserved != 1 || snaps[0].FallbackBytesDelta <= 0 {
+			t.Fatalf("unexpected ledger shadow snapshot: %+v", snaps[0])
+		}
+	}
+}
+
+func TestLedgerCompactGuardChineseAndPoles(t *testing.T) {
+	// 1. Chinese leading/mid/trailing/single-clause condition counterexamples MUST fall back to full.
+	mustFallback := []struct {
+		name      string
+		full      string
+		exception string
+		candidate string
+	}{
+		{
+			name:      "zh_leading_drops_qualifier",
+			full:      "处理知识库插件的发布时，先跑全量门禁",
+			candidate: "发布前先跑全量门禁",
+		},
+		{
+			name:      "zh_trailing_condition_dropped",
+			full:      "先跑全量门禁，再发布知识库插件",
+			candidate: "先跑全量门禁",
+		},
+		{
+			name:      "zh_single_clause_condition_dropped",
+			full:      "改共享配置前先发回滚方案",
+			candidate: "先发回滚方案",
+		},
+		{
+			name:      "zh_mid_clause_condition_dropped",
+			full:      "提交代码，仅在主干分支触发，必须附带回滚步骤",
+			candidate: "提交代码必须附带回滚步骤",
+		},
+		{
+			name:      "en_trailing_when_clause_dropped",
+			full:      "Present a rollback plan first when modifying shared config files",
+			candidate: "Present a rollback plan first",
+		},
+		{
+			name:      "separate_exception_paraphrased",
+			full:      "在生产环境执行变更，先发回滚方案",
+			exception: "紧急安全修复除外",
+			candidate: "在生产环境执行变更，先发回滚方案（安全问题可跳过）",
+		},
+	}
+	for _, tc := range mustFallback {
+		got, fellBack := ensureConditionPreservingCompact(tc.full, tc.exception, tc.candidate)
+		want := fullRuleWithException(tc.full, tc.exception)
+		if !fellBack || got != want {
+			t.Fatalf("%s: fellBack=%v got=%q, want fallback %q", tc.name, fellBack, got, want)
+		}
+	}
+
+	// 2. Chinese compact that keeps condition clause verbatim and shortens only non-condition action passes.
+	{
+		full := "在生产环境执行变更，先详细整理并发送完整回滚方案和检查清单"
+		cand := "在生产环境执行变更，先发回滚方案"
+		got, fellBack := ensureConditionPreservingCompact(full, "", cand)
+		if fellBack || got != cand {
+			t.Fatalf("verbatim Chinese condition + shortened action should pass: fellBack=%v got=%q", fellBack, got)
+		}
+	}
+
+	// 3. Deterministic Poles path under on mode must also pass guard (3rd pole or exception -> full).
+	{
+		s := NewState()
+		s.Rules["lr-poles-3"] = &LedgerRule{
+			ID:        "lr-poles-3",
+			Kind:      KindRule,
+			Scope:     "global",
+			Status:    StatusActive,
+			Text:      "Routine checks run automatically; staging deploys ask first; production deploys require two approvals.",
+			Exception: "Emergency security patches may proceed immediately.",
+			Poles: []Pole{
+				{When: "routine checks", Choice: "run automatically"},
+				{When: "staging deploys", Choice: "ask first"},
+				{When: "production deploys", Choice: "two approvals"},
+			},
+			Origin:    OriginUserAuthored,
+			FirstSeen: "2026-11-10",
+		}
+		s.Rules["lr-poles-2-exc"] = &LedgerRule{
+			ID:        "lr-poles-2-exc",
+			Kind:      KindRule,
+			Scope:     "global",
+			Status:    StatusActive,
+			Text:      "Execute routine checks automatically, ask before publishing release tags.",
+			Exception: "Emergency security fixes may apply first.",
+			Poles: []Pole{
+				{When: "routine checks", Choice: "execute directly"},
+				{When: "release tags", Choice: "ask first"},
+			},
+			Origin:    OriginUserAuthored,
+			FirstSeen: "2026-11-10",
+		}
+		ensureDeterministicCompactsScoped(s)
+		if got := s.Rules["lr-poles-3"].CompactText; !strings.Contains(got, "two approvals") || !strings.Contains(got, "Emergency security patches") {
+			t.Fatalf("3-pole rule lost 3rd pole or exception: %q", got)
+		}
+		if got := s.Rules["lr-poles-2-exc"].CompactText; !strings.Contains(got, "Emergency security fixes") {
+			t.Fatalf("2-pole rule with exception lost exception: %q", got)
+		}
+	}
+}
+
+func TestLedgerSemanticMergeSuggestOnlyUnderOnAndShadowTelemetry(t *testing.T) {
+	fixedNow := func() time.Time { return time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC) }
+
+	makeSetup := func(historyOnly bool) (*store.State, *State, model.Model) {
+		era := ""
+		if historyOnly {
+			era = entry.EraHistory
+		}
+		st := &store.State{
+			Entries: map[string]*entry.Entry{
+				"e-1": {
+					ID: "e-1", Facet: entry.Interaction, Grain: entry.Action,
+					Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/m1", Day: "2026-11-10", Workspace: "ProjectAlpha", Era: era}},
+				},
+				"e-2": {
+					ID: "e-2", Facet: entry.Interaction, Grain: entry.Action,
+					Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/m2", Day: "2026-11-12", Workspace: "ProjectBeta", Era: era}},
+				},
+			},
+		}
+		s := NewState()
+		s.Rules["lr-keep"] = &LedgerRule{
+			ID: "lr-keep", Kind: KindRule, Scope: "project:ProjectAlpha", Status: StatusActive,
+			Text: "When editing shared config in ProjectAlpha, present a rollback plan first.",
+			Origin: OriginUserAuthored, EvidenceIDs: []string{"e-1"}, FirstSeen: "2026-11-10", LastEvidenceAt: "2026-12-01",
+		}
+		s.Rules["lr-drop"] = &LedgerRule{
+			ID: "lr-drop", Kind: KindRule, Scope: "project:ProjectBeta", Status: StatusActive,
+			Text: "Before changing staging config in ProjectBeta, present rollback instructions.",
+			Origin: OriginUserAuthored, EvidenceIDs: []string{"e-2"}, FirstSeen: "2026-11-12", LastEvidenceAt: "2026-12-02",
+		}
+		m := &rawMapModel{fn: func(_ context.Context, _ int, _ model.Request, _ mapInput) (string, error) {
+			b, _ := json.Marshal(mapOutput{
+				Merges: []mapMerge{{
+					KeepID:      "lr-keep",
+					DropIDs:     []string{"lr-drop"},
+					Text:        "Present a rollback plan before config edits.",
+					CompactText: "Present rollback plan.",
+					Reason:      "similar rollback guidance",
+				}},
+			})
+			return string(b), nil
+		}}
+		return st, s, m
+	}
+
+	// 1. On mode (live rules): NEVER rewrites keep.Text or retires lr-drop; writes deduped evidence + suggestion.
+	{
+		dir := t.TempDir()
+		st, s, m := makeSetup(false)
+		origKeep := s.Rules["lr-keep"].Text
+		for pass := 0; pass < 2; pass++ {
+			if _, err := Map(context.Background(), st, s, MapOptions{
+				Model: m, Lang: "en", Now: fixedNow, AsOfDay: "2026-12-06", Force: true,
+				ApplicabilityMerge: ApplicabilityMergeOn, StateDir: dir,
+			}); err != nil {
+				t.Fatalf("Map on pass %d: %v", pass, err)
+			}
+		}
+		if s.Rules["lr-keep"].Text != origKeep {
+			t.Fatalf("on mode rewrote keep.Text: %q -> %q", origKeep, s.Rules["lr-keep"].Text)
+		}
+		if s.Rules["lr-drop"].Status != StatusActive || s.Rules["lr-drop"].MergedInto != "" {
+			t.Fatalf("on mode retired drop rule: status=%q merged=%q", s.Rules["lr-drop"].Status, s.Rules["lr-drop"].MergedInto)
+		}
+		evs := readLedgerJSONL[PeriodicEvidenceRecord](t, filepath.Join(dir, PeriodicEvidenceFile))
+		sugs := readLedgerJSONL[PeriodicSuggestionRecord](t, filepath.Join(dir, PeriodicSuggestionsFile))
+		if len(evs) != 1 || len(sugs) != 1 {
+			t.Fatalf("expected 1 deduped evidence and 1 deduped suggestion across 2 runs, got ev=%d sug=%d", len(evs), len(sugs))
+		}
+		if sugs[0].Action != "merge_ledger_rules" || sugs[0].ProvenanceTotal != 2 {
+			t.Fatalf("unexpected ledger suggestion: %+v", sugs[0])
+		}
+	}
+
+	// 2. On mode (history-only rules): emits evidence but ZERO suggestions.
+	{
+		dir := t.TempDir()
+		st, s, m := makeSetup(true)
+		if _, err := Map(context.Background(), st, s, MapOptions{
+			Model: m, Lang: "en", Now: fixedNow, AsOfDay: "2026-12-06", Force: true,
+			ApplicabilityMerge: ApplicabilityMergeOn, StateDir: dir,
+		}); err != nil {
+			t.Fatalf("Map on history: %v", err)
+		}
+		evs := readLedgerJSONL[PeriodicEvidenceRecord](t, filepath.Join(dir, PeriodicEvidenceFile))
+		sugs := readLedgerJSONL[PeriodicSuggestionRecord](t, filepath.Join(dir, PeriodicSuggestionsFile))
+		if len(evs) != 1 || len(sugs) != 0 {
+			t.Fatalf("history-only ledger merge: want 1 evidence and 0 suggestions, got ev=%d sug=%d", len(evs), len(sugs))
+		}
+	}
+
+	// 3. Shadow mode: executes legacy merge and records semantic_merges_deferred in shadow JSONL.
+	{
+		dir := t.TempDir()
+		st, s, m := makeSetup(false)
+		if _, err := Map(context.Background(), st, s, MapOptions{
+			Model: m, Lang: "en", Now: fixedNow, AsOfDay: "2026-12-06", Force: true,
+			ApplicabilityMerge: ApplicabilityMergeShadow, StateDir: dir,
+		}); err != nil {
+			t.Fatalf("Map shadow: %v", err)
+		}
+		if s.Rules["lr-drop"].Status != StatusRetired {
+			t.Fatalf("shadow mode must execute legacy merge, got status=%q", s.Rules["lr-drop"].Status)
+		}
+		snaps := readLedgerJSONL[LedgerShadowSnapshot](t, filepath.Join(dir, ApplicabilityMergeShadowFile))
+		if len(snaps) != 1 || snaps[0].SemanticMergesDeferred != 1 {
+			t.Fatalf("expected 1 shadow snapshot with semantic_merges_deferred=1, got %+v", snaps)
 		}
 	}
 }
