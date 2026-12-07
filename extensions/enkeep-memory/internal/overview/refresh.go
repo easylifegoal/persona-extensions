@@ -32,7 +32,8 @@ func Refresh(st *store.State, s *State, now time.Time) bool {
 // used and withdrawn patterns (recount, withdraw, restore, retire on gone
 // evidence) with categories and source space that may only narrow, and writes a
 // suggestion when such a pattern passes the old gate but not the tightened one;
-// candidates take the tightened gate.
+// candidates take the tightened gate and are not promoted. An on from the
+// environment runs as shadow; on is reached only by passing the constant.
 func RefreshWithOptions(st *store.State, s *State, now time.Time, opts RefreshOptions) bool {
 	mode := resolveApplicabilityMerge(opts.ApplicabilityMerge)
 	if mode == ApplicabilityMergeOn {
@@ -94,7 +95,8 @@ func RefreshWithOptions(st *store.State, s *State, now time.Time, opts RefreshOp
 // legacy maintenance (merges followed first, then gone, withdraw and restore on
 // the old gate); the tightened gate only writes suggestions for them and never
 // goes into their Gate. Candidates take the tightened gate, merges followed
-// before gone; one that passes it (and was not overturned) is promoted.
+// before gone; they are never promoted here (the weekly and monthly
+// counter-example review does that) and get no suggestion.
 func refreshScoped(st *store.State, s *State, now time.Time, opts RefreshOptions) bool {
 	r := &Runner{StateDir: opts.StateDir, Logf: opts.Logf, ApplicabilityMerge: ApplicabilityMergeOn}
 	day := stampDay(now)
@@ -146,11 +148,12 @@ func refreshScoped(st *store.State, s *State, now time.Time, opts RefreshOptions
 					Action: SuggestionScopeWidenReview, Reason: "categories or source space kept; widening needs review"})
 			}
 		} else {
+			// A candidate is only recounted and retired here: as in the legacy
+			// refresh, promotion is left to the counter-example review of the
+			// weekly and monthly passes.
 			recountScoped(st, p, "")
 			if gone(st, p) {
 				p.Lifecycle, p.Reason = Retired, "its evidence is gone"
-			} else if promoteScoped(p) {
-				p.Reason = "tightened universal gate passed"
 			}
 		}
 		if !samePattern(&before, p) {

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
@@ -550,12 +551,12 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		// The cached portrait was built under the previous mode (guardrail source
 		// spaces differ between off and on), so drop it and the memory caches; the
 		// next read rebuilds under the new mode.
-		overview.SetExitApplicabilityMerge(cfg.ApplicabilityMerge)
+		overview.SetExitApplicabilityMerge(a.applicabilityMergeMode())
 		a.portraitMu.Lock()
 		a.portraitSnap = nil
 		a.portraitMu.Unlock()
 		a.invalidateMemoryCaches()
-		log.Printf("enkeep-memory: applicability_merge is now %s", cfg.ApplicabilityMergeMode())
+		log.Printf("enkeep-memory: applicability_merge is now %s", a.applicabilityMergeMode())
 	}
 	if selfcardAtlasChanged {
 		log.Printf("enkeep-memory: selfcard_atlas is now %t", cfg.SelfcardAtlasOn())
@@ -1686,11 +1687,30 @@ func (a *app) setPortrait(pt *portrait.Portrait) {
 	a.invalidateMemoryCaches()
 }
 
+// applicabilityMergeOnFolded counts the times the app read applicability_merge
+// on (configuration or environment) and ran it as shadow; the warning is
+// logged once per process.
+var (
+	applicabilityMergeOnFolded     atomic.Int64
+	applicabilityMergeOnFoldedWarn sync.Once
+)
+
+// applicabilityMergeMode is the applicability_merge the app runs. on is not
+// open yet: written in the configuration or the environment it runs as shadow,
+// so every package the app hands this mode to gets shadow.
 func (a *app) applicabilityMergeMode() string {
-	if a == nil || a.c == nil {
-		return (curate.Config{}).ApplicabilityMergeMode()
+	mode := (curate.Config{}).ApplicabilityMergeMode()
+	if a != nil && a.c != nil {
+		mode = a.c.Cfg.ApplicabilityMergeMode()
 	}
-	return a.c.Cfg.ApplicabilityMergeMode()
+	if mode == curate.ApplicabilityMergeOn {
+		applicabilityMergeOnFolded.Add(1)
+		applicabilityMergeOnFoldedWarn.Do(func() {
+			log.Printf("enkeep-memory: applicability_merge=on is not available yet; running shadow")
+		})
+		return curate.ApplicabilityMergeShadow
+	}
+	return mode
 }
 
 // portraitSnapshot returns the cached portrait.json snapshot or builds a deterministic in-memory view without blocking.

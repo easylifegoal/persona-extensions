@@ -1,11 +1,11 @@
 package overview
 
-// Cases for applicability_merge "on" behaviour settled in the second review:
-// new patterns that pass the tightened gate are promoted, same-text groups are
-// counted by the union of their source keys, the stock keeps its categories
-// through reconcile, exits judge exemptions by backing entries, and user
-// actions are never undone by the narrow-only rule. Synthetic English fixtures
-// only, zero real model calls.
+// Cases for applicability_merge "on" behaviour settled in the reviews: new
+// patterns that pass the tightened gate are promoted by the weekly pass (never
+// by the refresh), same-text groups are counted by the union of their source
+// keys, the stock keeps its categories through reconcile, exits judge
+// exemptions by backing entries, and user actions are never undone by the
+// narrow-only rule. Synthetic English fixtures only, zero real model calls.
 
 import (
 	"context"
@@ -54,14 +54,24 @@ func TestApplicabilityMergeOnWeeklyPromotesNewPatternThatPassesTheGate(t *testin
 	}
 }
 
-// A candidate (not stock) that passes the tightened gate is promoted by the
-// refresh under on, as the weekly pass would.
-func TestApplicabilityMergeOnRefreshPromotesCandidateThatPassesTheGate(t *testing.T) {
-	st, s, p := reworkUsedPilot(t)
-	p.Lifecycle, p.Withdrawn, p.Gate = Candidate, "", GateScenes
-	RefreshWithOptions(st, s, now, RefreshOptions{ApplicabilityMerge: ApplicabilityMergeOn, StateDir: t.TempDir()})
-	if !p.Used() || p.Withdrawn != "" {
-		t.Fatalf("candidate passing the tightened gate not promoted by refresh: %+v", p)
+// Under on the refresh never promotes a candidate: promotion is left to the
+// counter-example review of the weekly and monthly passes, so a candidate whose
+// review did not answer and one never reviewed both stay candidates, with no
+// suggestion written for them.
+func TestApplicabilityMergeOnRefreshLeavesCandidatesToTheReview(t *testing.T) {
+	for _, reason := range []string{"counter-search not answered", ""} {
+		st, s, p := reworkUsedPilot(t)
+		p.Lifecycle, p.Withdrawn, p.Gate, p.Reason = Candidate, "", GateScenes, reason
+		dir := t.TempDir()
+		RefreshWithOptions(st, s, now, RefreshOptions{ApplicabilityMerge: ApplicabilityMergeOn, StateDir: dir})
+		if p.Lifecycle != Candidate || p.Used() {
+			t.Fatalf("reason %q: candidate promoted by the refresh: %+v", reason, p)
+		}
+		for _, sg := range readOverviewJSONL[PeriodicSuggestionRecord](t, filepath.Join(dir, PeriodicSuggestionsFile)) {
+			if sg.TargetID == p.ID {
+				t.Fatalf("reason %q: refresh wrote a suggestion for a candidate: %+v", reason, sg)
+			}
+		}
 	}
 }
 
@@ -184,6 +194,7 @@ func TestApplicabilityMergeReconcileStepZeroKeepsStockCategories(t *testing.T) {
 // Exits under on do not let the model-given RuleType exempt a profile core
 // item from category routing; off keeps the legacy routing.
 func TestApplicabilityMergeExitsIgnoreModelRuleTypeUnderOn(t *testing.T) {
+	clearApplicabilityEnv(t)
 	e := action("eb1", entry.Persona, "", entry.SrcAsk, "2026-11-10", "keeps a calm tone")
 	st := state(e)
 	s := newState()
@@ -194,7 +205,7 @@ func TestApplicabilityMergeExitsIgnoreModelRuleTypeUnderOn(t *testing.T) {
 		{ApplicabilityMergeOff, ExitClassProfile},
 		{ApplicabilityMergeOn, ExitClassSensitive},
 	} {
-		t.Setenv(ApplicabilityMergeEnv, c.mode)
+		useExitMode(t, c.mode)
 		if got := ExitClass(st, p); got != c.class {
 			t.Fatalf("%s: exit class = %q, want %q", c.mode, got, c.class)
 		}
@@ -288,6 +299,64 @@ func TestApplicabilityMergeRevivedContractKeepsOldEvidence(t *testing.T) {
 	}
 	if p.Created != "2026-09-15T00:00:00Z" {
 		t.Fatalf("revived contract got a new creation time: %q", p.Created)
+	}
+}
+
+// The same revival through the weekly pass: at its end the old evidence is
+// still there and the creation time is unchanged (the counter set is replaced
+// by the counter-example review by design and is not asserted).
+func TestApplicabilityMergeRevivedContractThroughWeekly(t *testing.T) {
+	clearApplicabilityEnv(t)
+	mk := func(id, day, text string) *entry.Entry {
+		e := action(id, entry.Interaction, "ProjectAlpha", entry.SrcAssistant, day, text)
+		e.Count = 6
+		e.Flags = []string{"durable"}
+		e.Leverage = &entry.Leverage{Reach: entry.ReachProject, Horizon: entry.HorizonLasting}
+		return e
+	}
+	b1 := mk("rw1", "2026-11-10", "run linter before staging config edits in ProjectAlpha")
+	b2 := mk("rw2", "2026-11-24", "check linter output before ProjectAlpha config edits")
+	old := action("rwold", entry.Interaction, "ProjectBeta", entry.SrcAsk, "2026-09-10", "lint config first")
+	oc := action("rwoc", entry.Interaction, "ProjectBeta", entry.SrcAsk, "2026-09-12", "skipped the lint step once")
+	st := state(b1, b2, old, oc)
+	s := newState()
+	s.Weeks["2026-W48"] = &Run{Period: "2026-W48", At: "2026-11-30T00:00:00Z"}
+	const sit, ch, text = "ProjectAlpha config edits", "Run linter first", "Run linter before ProjectAlpha config edits"
+	id := patternID(string(entry.Interaction), sit, ch, text)
+	s.Patterns[id] = &Pattern{ID: id, Facet: string(entry.Interaction), Kind: KindContract, Lifecycle: Retired,
+		Text: text, Situation: sit, Choice: ch, EvidenceIDs: []string{"rwold"}, CounterIDs: []string{"rwoc"},
+		Created: "2026-09-15T00:00:00Z"}
+	m := stubFnModel(func(_ context.Context, r model.Request) (model.Response, error) {
+		if r.Step != "overview_contracts" {
+			return model.Response{Text: `{}`}, nil
+		}
+		var in contractInput
+		_ = json.Unmarshal([]byte(r.User), &in)
+		var ids []string
+		for _, rl := range in.Rules {
+			if strings.Contains(rl.Text, "linter") {
+				ids = append(ids, rl.ID)
+			}
+		}
+		out := contractOutput{}
+		if len(ids) > 0 {
+			out.Contracts = []contractProposal{{Rules: ids, Polarity: PolarityCheck, Text: text, Situation: sit, Choice: ch,
+				Reason: "seen again"}}
+		}
+		b, _ := json.Marshal(out)
+		return model.Response{Text: string(b)}, nil
+	})
+	fixedNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	r := &Runner{M: m, Lang: "en", Now: func() time.Time { return fixedNow }, ApplicabilityMerge: ApplicabilityMergeOn, StateDir: t.TempDir()}
+	if _, err := r.Weekly(context.Background(), st, s, "2026-W49", ""); err != nil {
+		t.Fatal(err)
+	}
+	p := s.Patterns[id]
+	if p == nil || !slices.Contains(p.EvidenceIDs, "rwold") {
+		t.Fatalf("revived contract lost its old evidence through the weekly pass: %+v", p)
+	}
+	if p.Created != "2026-09-15T00:00:00Z" {
+		t.Fatalf("revived contract got a new creation time through the weekly pass: %q", p.Created)
 	}
 }
 

@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
@@ -57,9 +59,33 @@ func NormalizeApplicabilityMerge(raw string) string {
 	}
 }
 
+// envOnFolded counts the times an ENKEEP_APPLICABILITY_MERGE=on was read and
+// run as shadow; the warning is logged once per process.
+var (
+	envOnFolded     atomic.Int64
+	envOnFoldedWarn sync.Once
+)
+
+// EnvOnFoldedToShadow is how many times this package read an
+// ENKEEP_APPLICABILITY_MERGE=on and ran it as shadow.
+func EnvOnFoldedToShadow() int64 { return envOnFolded.Load() }
+
+// resolveApplicabilityMerge is the mode in effect: the environment wins over
+// configured. on is not open from outside the code, so an on read from the
+// environment runs as shadow (counted, warned once); configured is taken as
+// given, so code and tests that pass the on constant keep it (the app folds a
+// configured on before it gets here).
 func resolveApplicabilityMerge(configured string) string {
 	if env := strings.TrimSpace(os.Getenv(ApplicabilityMergeEnv)); env != "" {
-		return NormalizeApplicabilityMerge(env)
+		mode := NormalizeApplicabilityMerge(env)
+		if mode == ApplicabilityMergeOn {
+			envOnFolded.Add(1)
+			envOnFoldedWarn.Do(func() {
+				log.Printf("enkeep-memory: overview: %s=on is not available yet; running shadow", ApplicabilityMergeEnv)
+			})
+			return ApplicabilityMergeShadow
+		}
+		return mode
 	}
 	return NormalizeApplicabilityMerge(configured)
 }

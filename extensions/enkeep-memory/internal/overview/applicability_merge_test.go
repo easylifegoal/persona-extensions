@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
+	settlepkg "github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -143,36 +143,49 @@ func TestApplicabilityMergeTightenedGate(t *testing.T) {
 		e.Scopes = []entry.Scope{{Kind: entry.ScopeGlobal}}
 		return e
 	}
-	// About me, account-wide by its channel and with no concrete scope: a
-	// derived basis even without a flag.
+	// About me, account-wide by its channel and saying global: a basis derived
+	// from the entry itself.
 	ab1 := global("ab1", entry.SrcAbout, "2026-11-12", "never fabricate measurements")
 	ab1.Origin = entry.SelfReport
 	ab2 := global("ab2", entry.SrcAbout, "2026-11-13", "never invent numbers")
 	ab2.Origin = entry.SelfReport
-	// Stated-global behavior lines: unknown without the flag, a basis with it.
+	// First-run answers, account-wide by their channel: a derived basis.
+	ob1 := global("ob1", entry.SrcAsk, "2026-11-12", "never paste secrets into chats")
+	ob1.Origin = entry.FromOnboarding
+	ob2 := global("ob2", entry.SrcAsk, "2026-11-13", "keep secrets out of every chat")
+	ob2.Origin = entry.FromOnboarding
+	// Confirmed seeds of this system that say global: a derived basis.
+	seed := func(id, day, text string) *entry.Entry {
+		e := global(id, "seed", day, text)
+		e.Origin = entry.Seed
+		e.TrustLevel = entry.SeedTrustUserConfirmed
+		e.Seed = &entry.SeedInfo{Source: settlepkg.SystemPersona, ID: "S-" + id, Kind: "rule"}
+		return e
+	}
+	sd1 := seed("sd1", "2026-11-12", "answer in plain language")
+	sd2 := seed("sd2", "2026-11-14", "use plain language in replies")
+	// Stated-global behavior lines: unknown.
 	sg1 := global("sg1", entry.SrcAssistant, "2026-11-12", "always show evidence everywhere")
 	sg1.OriginVersion = "daily/21@ruleset"
 	sg1.Evidence[0].SessionClass = entry.SessionDirectHuman
 	sg1.Evidence[0].Authority = entry.AuthDirectSelfStatement
 	sg2 := global("sg2", entry.SrcAssistant, "2026-11-14", "show evidence in every answer")
 	sg2.OriginVersion = "daily/21@ruleset"
-	fl1 := global("fl1", entry.SrcAssistant, "2026-11-12", "cite the source everywhere")
-	fl1.Flags = []string{curate.FlagAppliesStatedGlobalPref + "unit/fl1@2026-11-12"}
-	fl2 := global("fl2", entry.SrcAssistant, "2026-11-14", "cite sources in every reply")
-	fl2.Flags = []string{"durable", curate.FlagAppliesStatedGlobalPref + "unit/fl2@2026-11-14"}
-	// A later judgement version, and the merge record, are not a v1 basis.
-	fv2 := global("fv2", entry.SrcAssistant, "2026-11-12", "cite the source in all places")
-	fv2.Flags = []string{"applies:stated-global:v2:unit/fv2"}
-	fmu := global("fmu", entry.SrcAssistant, "2026-11-14", "cite sources wherever asked")
-	fmu.Flags = []string{curate.FlagAppliesMergedUnstated}
-	// A stated-global flag without its evidence reference is not a basis.
-	fb1 := global("fb1", entry.SrcAssistant, "2026-11-12", "quote the source everywhere")
-	fb1.Flags = []string{"applies:stated-global:v1"}
-	fb2 := global("fb2", entry.SrcAssistant, "2026-11-14", "quote sources in every reply")
-	fb2.Flags = []string{"applies:stated-global:v1"}
+	// Behavior lines that claim to apply everywhere, in the user's own words,
+	// with nothing stored beside them: still unknown, the scene gate holds.
+	claim := func(id, day, text string) *entry.Entry {
+		e := global(id, entry.SrcAssistant, day, text)
+		e.OriginVersion = "daily/21@ruleset"
+		e.Evidence[0].SessionClass = entry.SessionDirectHuman
+		e.Evidence[0].Authority = entry.AuthDirectSelfStatement
+		e.Evidence[0].Quote = "this applies everywhere, in every project and every chat"
+		return e
+	}
+	be1 := claim("be1", "2026-11-12", "confirm before deleting anything")
+	be2 := claim("be2", "2026-11-14", "ask before deleting files")
 	cb1 := action("cb1", entry.Interaction, "ProjectBeta", entry.SrcAsk, "2026-11-22", "summarize risks before edits")
 
-	st := state(sb1, sb2, su1, ss1, sdg1, ab1, ab2, sg1, sg2, fl1, fl2, fv2, fmu, fb1, fb2, cb1)
+	st := state(sb1, sb2, su1, ss1, sdg1, ab1, ab2, ob1, ob2, sd1, sd2, sg1, sg2, be1, be2, cb1)
 	contract := func(id string, ev ...string) *Pattern {
 		return &Pattern{ID: id, Facet: string(entry.Interaction), Kind: KindContract, Hard: true, EvidenceIDs: ev}
 	}
@@ -187,11 +200,11 @@ func TestApplicabilityMergeTightenedGate(t *testing.T) {
 		{"defaulted global", contract("ov:def", "sdg1"), GateScenes},
 		{"about me, one source: unlimited never waives sources", contract("ov:ab1", "ab1"), GateSources},
 		{"about me, two sources", contract("ov:ab", "ab1", "ab2"), ""},
-		{"stated global without the flag is unknown", contract("ov:sg", "sg1", "sg2"), GateScenes},
-		{"stated global with the v1 flag", contract("ov:fl", "fl1", "fl2"), ""},
-		{"one entry without a basis keeps the scene gate", contract("ov:mix", "fl1", "sg2"), GateScenes},
-		{"other version and merge record are no basis", contract("ov:fv", "fv2", "fmu"), GateScenes},
-		{"stated global flag without its reference is no basis", contract("ov:fb", "fb1", "fb2"), GateScenes},
+		{"first-run answers, two sources", contract("ov:ob", "ob1", "ob2"), ""},
+		{"confirmed global seeds of this system, two sources", contract("ov:sd", "sd1", "sd2"), ""},
+		{"stated global behavior is unknown", contract("ov:sg", "sg1", "sg2"), GateScenes},
+		{"behavior claiming everywhere with nothing stored is unknown", contract("ov:be", "be1", "be2"), GateScenes},
+		{"one entry without a basis keeps the scene gate", contract("ov:mix", "ab1", "sg2"), GateScenes},
 		{"cross scene", contract("ov:cross", "sb1", "cb1"), ""},
 		{"ops runbook", &Pattern{ID: "ov:ops", Facet: string(entry.Tools), Kind: KindOpsRunbook, EvidenceIDs: []string{"sb1"}}, ""},
 	}

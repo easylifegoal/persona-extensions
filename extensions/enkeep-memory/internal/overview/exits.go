@@ -553,7 +553,9 @@ func ExitsRecallOnly(st *store.State, s *State) []memsrc.Extra {
 }
 
 // exitMode is the configured applicability_merge for the exits, set by the
-// app; the environment override still wins (resolveApplicabilityMerge).
+// app from its folded mode (a configured on arrives as shadow); the
+// environment override still wins (resolveApplicabilityMerge, which runs an
+// on from the environment as shadow).
 var exitMode atomic.Value
 
 // SetExitApplicabilityMerge records the configured applicability_merge for the
