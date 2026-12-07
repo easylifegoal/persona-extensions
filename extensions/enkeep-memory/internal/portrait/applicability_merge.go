@@ -1,19 +1,28 @@
 package portrait
 
 import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
-	ApplicabilityMergeOff        = "off"
-	ApplicabilityMergeShadow     = "shadow"
-	ApplicabilityMergeOn         = "on"
-	ApplicabilityMergeEnv        = "ENKEEP_APPLICABILITY_MERGE"
-	ApplicabilityMergeShadowFile = "applicability-merge-shadow.json"
+	ApplicabilityMergeOff    = "off"
+	ApplicabilityMergeShadow = "shadow"
+	ApplicabilityMergeOn     = "on"
+	ApplicabilityMergeEnv    = "ENKEEP_APPLICABILITY_MERGE"
+	// ShadowFile receives one append-only snapshot line each time a portrait
+	// built under shadow is saved; no other package writes it.
+	ShadowFile = "applicability-merge-shadow-portrait.jsonl"
 )
 
 func resolveApplicabilityMerge(configured string) string {
@@ -31,70 +40,108 @@ func resolveApplicabilityMerge(configured string) string {
 	}
 }
 
-// PortraitShadowDiff records sanitized guardrail OriginSpace retention counts
-// under applicability_merge=shadow.
-type PortraitShadowDiff struct {
-	UpdatedAt                string `json:"updated_at,omitempty"`
-	GuardrailOriginPreserved int    `json:"guardrail_origin_preserved"`
+// foldedGuardrailOrigin is the source space of guardrail claims folded into one
+// under on: kept only when every folded claim was said in that same space,
+// otherwise empty (what off carries). A fold never narrows a guardrail said
+// without a space, and never picks one space over another.
+func foldedGuardrailOrigin(kept []PortraitClaim, idxs []int, cl PortraitClaim) string {
+	origin := strings.TrimSpace(cl.OriginSpace)
+	for _, i := range idxs {
+		if strings.TrimSpace(kept[i].OriginSpace) != origin {
+			return ""
+		}
+	}
+	return origin
 }
 
-func updatePortraitShadowDiff(dir string, now time.Time, delta int) {
-	if strings.TrimSpace(dir) == "" || delta <= 0 {
-		return
-	}
-	path := filepath.Join(dir, ApplicabilityMergeShadowFile)
-	root := map[string]json.RawMessage{}
-	if raw, err := os.ReadFile(path); err == nil && len(raw) > 0 {
-		_ = json.Unmarshal(raw, &root)
-	}
-	var cur PortraitShadowDiff
-	if sec, ok := root["portrait"]; ok && len(sec) > 0 {
-		_ = json.Unmarshal(sec, &cur)
-	}
-	cur.GuardrailOriginPreserved += delta
-	ts := now.UTC().Format(time.RFC3339)
-	cur.UpdatedAt = ts
-	if curBytes, err := json.Marshal(cur); err == nil {
-		root["portrait"] = curBytes
-	}
-	if tsBytes, err := json.Marshal(ts); err == nil {
-		root["updated_at"] = tsBytes
-	}
-	out, err := json.MarshalIndent(root, "", "  ")
+// ShadowSnapshot is one line of ShadowFile: the guardrail claims of a saved
+// portrait that on would keep with their source space (claim ids only, no
+// user text).
+type ShadowSnapshot struct {
+	At                  string         `json:"at"`
+	Pass                string         `json:"pass"`
+	GuardrailOriginKept []string       `json:"guardrail_origin_kept,omitempty"`
+	Counts              map[string]int `json:"counts"`
+}
+
+var shadowLast = struct {
+	mu   sync.Mutex
+	last map[string]string
+}{last: map[string]string{}}
+
+func shadowDigest(ids []string) string {
+	sum := sha256.Sum256([]byte(strings.Join(ids, "\n")))
+	return hex.EncodeToString(sum[:])
+}
+
+// lastShadowDigest reads the file once and returns the digest of its last
+// snapshot.
+func lastShadowDigest(path string) (string, bool) {
+	f, err := os.Open(path)
 	if err != nil {
-		return
+		return "", false
 	}
-	out = append(out, '\n')
-	_ = writePortraitFileAtomic0600(path, out)
+	defer f.Close()
+	rd := bufio.NewReader(f)
+	last, ok := "", false
+	for {
+		line, err := rd.ReadBytes('\n')
+		if len(line) > 0 {
+			var snap ShadowSnapshot
+			if json.Unmarshal(line, &snap) == nil && snap.Pass != "" {
+				last, ok = shadowDigest(snap.GuardrailOriginKept), true
+			}
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				return last, ok
+			}
+			break
+		}
+	}
+	return last, ok
 }
 
-func writePortraitFileAtomic0600(path string, data []byte) error {
-	dir := filepath.Dir(path)
+// RecordShadowSnapshot appends the shadow snapshot of p, a portrait built under
+// shadow and just saved, to dir. It writes nothing for a portrait built under
+// off or on, for an empty dir, or when the snapshot equals the last one. Call
+// it only where the portrait is saved; read paths never call it.
+func RecordShadowSnapshot(dir string, p *Portrait, now time.Time) error {
+	if p == nil || !p.shadowBuilt || strings.TrimSpace(dir) == "" {
+		return nil
+	}
+	ids := slices.Clone(p.shadowOrigins)
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	path := filepath.Join(dir, ShadowFile)
+	d := shadowDigest(ids)
+	shadowLast.mu.Lock()
+	defer shadowLast.mu.Unlock()
+	prev, ok := shadowLast.last[path]
+	if !ok {
+		prev, ok = lastShadowDigest(path)
+	}
+	if ok && prev == d {
+		return nil
+	}
+	snap := ShadowSnapshot{At: now.UTC().Format(time.RFC3339), Pass: "portrait_save", GuardrailOriginKept: ids,
+		Counts: map[string]int{"guardrail_origin_kept": len(ids)}}
+	b, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".applicability-merge-*.tmp")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
+	_, werr := f.Write(append(b, '\n'))
+	cerr := f.Close()
+	if err := errors.Join(werr, cerr); err != nil {
 		return err
 	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
+	shadowLast.last[path] = d
 	return nil
 }

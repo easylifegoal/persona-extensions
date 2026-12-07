@@ -392,6 +392,10 @@ func tierColdExits(dir, promoteMode string) (map[string]string, error) {
 		out[fmt.Sprintf("hub_counts_%d", budget)] = jsonSHA256(counts)
 		memsrc.ClearPagePoolCache()
 	}
+	// The portrait build and overview refresh below run under the configured
+	// default (off) on purpose: they only feed digests that compare the state
+	// before and after compaction, both sides read the same environment
+	// override, and no state directory is passed, so nothing is written.
 	built := portrait.Build(proj, portrait.BuildOptions{
 		Now:              now,
 		Lang:             "zh-Hans",

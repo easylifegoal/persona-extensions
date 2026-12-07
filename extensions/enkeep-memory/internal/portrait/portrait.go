@@ -279,6 +279,11 @@ type Portrait struct {
 	// PreserveGuardrailOrigin retains OriginSpace on GroupGuardrails claims when
 	// built under applicability_merge=on (omitempty; false/absent under off/shadow).
 	PreserveGuardrailOrigin bool `json:"preserve_guardrail_origin,omitempty"`
+
+	// shadowBuilt and shadowOrigins are set by a build under
+	// applicability_merge=shadow for RecordShadowSnapshot; never saved.
+	shadowBuilt   bool
+	shadowOrigins []string
 }
 
 // New initializes an empty 10-dimension Portrait with all canonical sections in fixed order.

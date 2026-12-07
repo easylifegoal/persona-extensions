@@ -138,6 +138,9 @@ func profileCoreSignature(cands []candidate) string {
 // SyncProfileCore synthesizes 4–6 A1 profile_core items (user identity/stage/constraints + anti-misread boundaries)
 // in a single Sonnet call from T0 and multi-week cross-scene T1 Persona facts (v0.4.0 §1.3 A1).
 func (r *Runner) SyncProfileCore(ctx context.Context, st *store.State, s *State, run *Run, cutoff, now string) ([]string, error) {
+	if r.applicabilityMergeMode() == ApplicabilityMergeOn {
+		return r.syncProfileCoreScoped(ctx, st, s, run, cutoff, now)
+	}
 	cands := profileCoreCandidates(st, cutoff)
 	run.Counts["profile_core_candidates"] = len(cands)
 	if len(cands) == 0 {
@@ -229,31 +232,11 @@ func (r *Runner) SyncProfileCore(ctx context.Context, st *store.State, s *State,
 		if p == nil {
 			id := patternID(KindProfileCore, "", "", prop.Kind+"|"+text)
 			p = s.Patterns[id]
-		}
-		mode := r.applicabilityMergeMode()
-		if p != nil && mode == ApplicabilityMergeOn {
-			evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
-				r.StateDir, "overview_weekly", run.Period, dayOfStamp(now), st,
-				p.ID, union(p.EvidenceIDs, members...),
-				"weekly profile_core extension candidate", "extend_profile_core",
-				members, nil, prop.Reason, false,
-			)
-			if evWrote {
-				run.Counts["periodic_profile_core_evidence"]++
+			if p == nil {
+				p = &Pattern{ID: id, Facet: string(entry.Persona), Kind: KindProfileCore, Lifecycle: Core, Created: now}
+				s.Patterns[id] = p
+				run.Counts["profile_core_new"]++
 			}
-			if sugWrote {
-				run.Counts["periodic_profile_core_suggestions"]++
-			}
-			continue
-		}
-		if p != nil && mode == ApplicabilityMergeShadow {
-			r.recordShadowWeeklyMutationAvoided("extend_profile_core", 1)
-		}
-		if p == nil {
-			id := patternID(KindProfileCore, "", "", prop.Kind+"|"+text)
-			p = &Pattern{ID: id, Facet: string(entry.Persona), Kind: KindProfileCore, Lifecycle: Core, Created: now}
-			s.Patterns[id] = p
-			run.Counts["profile_core_new"]++
 		}
 		p.Kind = KindProfileCore
 		p.Facet = string(entry.Persona)
@@ -276,6 +259,9 @@ func (r *Runner) SyncProfileCore(ctx context.Context, st *store.State, s *State,
 		}
 		touched = union(touched, p.ID)
 		run.Counts["profile_core_synced"]++
+		if run.shadow != nil && p.Created != now {
+			run.shadow.avoided("extend_profile_core", p.ID)
+		}
 	}
 	if cutoff == "" {
 		s.ProfileCoreSig = sig

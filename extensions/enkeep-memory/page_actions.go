@@ -106,12 +106,13 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 		c.St.Lock()
 		var pt *portrait.Portrait
 		pt, err = portrait.Refresh(ctx, c.St.S, c.St.Dir, portrait.RefreshOptions{
-			Lang:             a.prefLang(),
-			DataThrough:      latestActiveDay(c.St.S),
-			LedgerItems:      a.ledgerResidentItems(c.St.S),
-			RejectedLineages: a.sharedRejectedLineages(),
-			SkipModel:        true,
-			Force:            true,
+			Lang:               a.prefLang(),
+			DataThrough:        latestActiveDay(c.St.S),
+			LedgerItems:        a.ledgerResidentItems(c.St.S),
+			RejectedLineages:   a.sharedRejectedLineages(),
+			SkipModel:          true,
+			Force:              true,
+			ApplicabilityMerge: a.applicabilityMergeMode(),
 		})
 		c.St.Unlock()
 		if err == nil {
@@ -851,11 +852,12 @@ func (a *app) mutatePortraitLocked(fn func(st *store.State, pt *portrait.Portrai
 	}
 	if pt == nil {
 		pt = portrait.Build(a.c.St.S, portrait.BuildOptions{
-			Now:              time.Now(),
-			Lang:             a.prefLang(),
-			DataThrough:      latestActiveDay(a.c.St.S),
-			LedgerItems:      a.ledgerResidentItems(a.c.St.S),
-			RejectedLineages: a.sharedRejectedLineages(),
+			Now:                time.Now(),
+			Lang:               a.prefLang(),
+			DataThrough:        latestActiveDay(a.c.St.S),
+			LedgerItems:        a.ledgerResidentItems(a.c.St.S),
+			RejectedLineages:   a.sharedRejectedLineages(),
+			ApplicabilityMerge: a.applicabilityMergeMode(),
 		})
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -868,6 +870,9 @@ func (a *app) mutatePortraitLocked(fn func(st *store.State, pt *portrait.Portrai
 	}
 	if err := portrait.Save(a.c.St.Dir, pt); err != nil {
 		return err
+	}
+	if err := portrait.RecordShadowSnapshot(a.c.St.Dir, pt, time.Now()); err != nil {
+		a.logf("portrait shadow snapshot not written: %v", err)
 	}
 	a.setPortrait(pt)
 	a.warmMemoryPoolAsync()

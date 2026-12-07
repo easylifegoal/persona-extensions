@@ -28,9 +28,6 @@ import (
 //go:embed contracts.md
 var contractsPrompt string
 
-//go:embed contracts_scoped.md
-var contractsScopedPrompt string
-
 //go:embed contracts.schema.json
 var contractsSchema []byte
 
@@ -242,10 +239,6 @@ func normalizePolarity(p string) string {
 // syncOpsRunbookEntries deterministically routes ops_runbook entries into KindOpsRunbook patterns in s (0 LLM calls)
 // so environment/tool/host/API runbooks stay out of global 4 KB standing while keeping rich Subjects for recall.
 func syncOpsRunbookEntries(st *store.State, s *State, opsRules []*entry.Entry, cutoff, now string, run *Run) []string {
-	return syncOpsRunbookEntriesWithMode(st, s, opsRules, cutoff, now, run, ApplicabilityMergeOff, "")
-}
-
-func syncOpsRunbookEntriesWithMode(st *store.State, s *State, opsRules []*entry.Entry, cutoff, now string, run *Run, mode, stateDir string) []string {
 	var touched []string
 	for _, e := range opsRules {
 		text := strings.TrimSpace(e.Shown())
@@ -255,21 +248,6 @@ func syncOpsRunbookEntriesWithMode(st *store.State, s *State, opsRules []*entry.
 		facet := string(e.Facet)
 		id := patternID(KindOpsRunbook+":"+facet, e.Object, e.Situation, text)
 		p := s.Patterns[id]
-		if p != nil && mode == ApplicabilityMergeOn {
-			evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
-				stateDir, "overview_weekly", run.Period, dayOfStamp(now), st,
-				p.ID, union(p.EvidenceIDs, e.ID),
-				"weekly ops_runbook extension candidate", "extend_ops_runbook",
-				[]string{e.ID}, nil, "ops_runbook: deterministic diversion", false,
-			)
-			if evWrote {
-				run.Counts["periodic_ops_evidence"]++
-			}
-			if sugWrote {
-				run.Counts["periodic_ops_suggestions"]++
-			}
-			continue
-		}
 		if p == nil {
 			p = &Pattern{ID: id, Facet: facet, Kind: KindOpsRunbook, Lifecycle: Core, Created: now}
 			s.Patterns[id] = p
@@ -321,6 +299,9 @@ func syncOpsRunbookEntriesWithMode(st *store.State, s *State, opsRules []*entry.
 // When cutoff is "" and the rule set signature has not changed since the last run (and s already holds contracts or
 // ops runbooks), it skips the model calls. Returns the ids of created or updated patterns.
 func (r *Runner) SyncContracts(ctx context.Context, st *store.State, s *State, run *Run, cutoff, now string) ([]string, error) {
+	if r.applicabilityMergeMode() == ApplicabilityMergeOn {
+		return r.syncContractsScoped(ctx, st, s, run, cutoff, now)
+	}
 	rules := contractCandidates(st, cutoff)
 	run.Counts["contract_candidates"] = len(rules)
 	if len(rules) == 0 {
@@ -349,7 +330,7 @@ func (r *Runner) SyncContracts(ctx context.Context, st *store.State, s *State, r
 
 	var touched []string
 	if len(opsRules) > 0 {
-		touched = union(touched, syncOpsRunbookEntriesWithMode(st, s, opsRules, cutoff, now, run, r.applicabilityMergeMode(), r.StateDir)...)
+		touched = union(touched, syncOpsRunbookEntries(st, s, opsRules, cutoff, now, run)...)
 	}
 
 	// Step 2: Process remaining universal collaboration rules in small batches (<= contractBatchSize).
@@ -392,12 +373,8 @@ func (r *Runner) SyncContracts(ctx context.Context, st *store.State, s *State, r
 			})
 		}
 
-		sysPrompt := contractsPrompt
-		if r.applicabilityMergeMode() == ApplicabilityMergeOn {
-			sysPrompt = contractsScopedPrompt
-		}
 		var out contractOutput
-		err := r.call(ctx, run, "contracts", model.Medium, sysPrompt, contractsSchema, in, contractMaxTokens, &out)
+		err := r.call(ctx, run, "contracts", model.Medium, contractsPrompt, contractsSchema, in, contractMaxTokens, &out)
 		if errors.Is(err, model.ErrRefused) {
 			run.Counts["contracts_refused"]++
 			run.Notes = append(run.Notes, fmt.Sprintf("contracts: the model declined batch %d", run.Counts["contract_batches"]))
@@ -407,7 +384,7 @@ func (r *Runner) SyncContracts(ctx context.Context, st *store.State, s *State, r
 			return touched, err
 		}
 
-		batchTouched := r.applyContractProposalsForMode(st, s, local, localP, out.Contracts, cutoff, now, r.lang(), run)
+		batchTouched := applyContractProposals(st, s, local, localP, out.Contracts, cutoff, now, r.lang(), run)
 		touched = union(touched, batchTouched...)
 	}
 
@@ -415,163 +392,6 @@ func (r *Runner) SyncContracts(ctx context.Context, st *store.State, s *State, r
 		s.ContractsSig = sig
 	}
 	return touched, nil
-}
-
-func (r *Runner) applyContractProposalsForMode(st *store.State, s *State, local map[string]*entry.Entry, localP map[string]*Pattern,
-	proposals []contractProposal, cutoff, now, lang string, run *Run) []string {
-	mode := r.applicabilityMergeMode()
-	if mode == ApplicabilityMergeOff {
-		return applyContractProposals(st, s, local, localP, proposals, cutoff, now, lang, run)
-	}
-	if mode == ApplicabilityMergeShadow {
-		preExisting := map[string]bool{}
-		for id := range s.Patterns {
-			preExisting[id] = true
-		}
-		touched := applyContractProposals(st, s, local, localP, proposals, cutoff, now, lang, run)
-		mutatedExisting := 0
-		for _, id := range touched {
-			p := s.Patterns[id]
-			if p == nil {
-				continue
-			}
-			if preExisting[id] {
-				mutatedExisting++
-				continue
-			}
-			if p.Used() && p.IsContract() {
-				sg, t, live := evaluateScopedGate(st, p, cutoff)
-				if sg != "" {
-					r.recordShadowNewPatternBlocked(st, p, live, t)
-				}
-			}
-		}
-		if mutatedExisting > 0 {
-			r.recordShadowWeeklyMutationAvoided("extend_contract", mutatedExisting)
-		}
-		return touched
-	}
-	// ApplicabilityMergeOn: never mutate existing patterns; brand-new contracts
-	// stay Candidate and only emit a promote_universal suggestion when they pass
-	// the tightened gateScoped.
-	used := map[string]bool{}
-	for _, prop := range proposals {
-		for _, cid := range prop.Conflicting {
-			used[cid] = true
-		}
-	}
-	var touched []string
-	day := dayOfStamp(now)
-	for _, prop := range proposals {
-		var members []*entry.Entry
-		for _, rid := range prop.Rules {
-			e := local[rid]
-			if e == nil || used[rid] || !e.Live() {
-				continue
-			}
-			if len(members) > 0 && e.Facet != members[0].Facet {
-				continue
-			}
-			members = append(members, e)
-			used[rid] = true
-		}
-		text := strings.TrimSpace(prop.Text)
-		if text == "" || len(members) == 0 {
-			run.Counts["contract_dropped"]++
-			continue
-		}
-		if norm.HasScriptContamination(text, lang) {
-			run.Counts["script_contaminated"]++
-			run.Counts["contract_dropped"]++
-			continue
-		}
-		facet := string(members[0].Facet)
-		var existing *Pattern
-		if ext := localP[prop.Extends]; ext != nil && ext.Facet == facet {
-			existing = ext
-		}
-		if existing == nil {
-			id := patternID(facet, prop.Situation, prop.Choice, text)
-			existing = s.Patterns[id]
-		}
-		var memberIDs, coveredIDs []string
-		for _, e := range members {
-			memberIDs = append(memberIDs, e.ID)
-			if isUserOwned(e) {
-				coveredIDs = append(coveredIDs, e.ID)
-			}
-		}
-		if existing != nil {
-			evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
-				r.StateDir, "overview_weekly", run.Period, day, st,
-				existing.ID, union(existing.EvidenceIDs, memberIDs...),
-				"weekly contract extension candidate", "extend_contract",
-				memberIDs, nil, prop.Reason, false,
-			)
-			if evWrote {
-				run.Counts["periodic_contract_evidence"]++
-			}
-			if sugWrote {
-				run.Counts["periodic_contract_suggestions"]++
-			}
-			continue
-		}
-		id := patternID(facet, prop.Situation, prop.Choice, text)
-		p := &Pattern{
-			ID:          id,
-			Facet:       facet,
-			Kind:        KindContract,
-			Lifecycle:   Candidate,
-			Text:        text,
-			Situation:   strings.TrimSpace(prop.Situation),
-			Choice:      strings.TrimSpace(prop.Choice),
-			Polarity:    normalizePolarity(prop.Polarity),
-			Exception:   mergeExceptions("", prop.Exception, members),
-			RuleType:    primaryRuleType(members),
-			EvidenceIDs: memberIDs,
-			CoveredIDs:  coveredIDs,
-			Reason:      strings.TrimSpace(prop.Reason),
-			Created:     now,
-			UpdatedAt:   now,
-		}
-		sort.Strings(p.CoveredIDs)
-		if !patternIsGuardrailExempt(st, p) && patternIsOpsRunbook(p) {
-			p.Kind = KindOpsRunbook
-			p.Hard = false
-			run.Counts["contracts_diverted_ops"]++
-		}
-		recountScoped(st, p, cutoff)
-		if p.IsOpsRunbook() && p.Gate == "" {
-			if p.Exception != "" {
-				p.Lifecycle = Scoped
-			} else {
-				p.Lifecycle = Core
-			}
-		} else {
-			p.Lifecycle = Candidate
-		}
-		s.Patterns[id] = p
-		run.Counts["contracts_new"]++
-		action := ""
-		summary := "weekly contract candidate stayed candidate"
-		if p.IsContract() && p.Gate == "" {
-			action = SuggestionPromoteUniversal
-			summary = "weekly contract candidate passed tightened universal gate"
-		}
-		evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
-			r.StateDir, "overview_weekly", run.Period, day, st,
-			p.ID, p.EvidenceIDs, summary, action, nil, nil, prop.Reason, false,
-		)
-		if evWrote {
-			run.Counts["periodic_contract_evidence"]++
-		}
-		if sugWrote {
-			run.Counts["periodic_contract_suggestions"]++
-		}
-		touched = union(touched, p.ID)
-		run.Counts["contracts_synced"]++
-	}
-	return touched
 }
 
 // applyContractProposals validates and writes the model's contract proposals into s.
@@ -677,6 +497,9 @@ func applyContractProposals(st *store.State, s *State, local map[string]*entry.E
 		}
 		touched = union(touched, p.ID)
 		run.Counts["contracts_synced"]++
+		if run.shadow != nil && p.Created != now {
+			run.shadow.avoided("extend_contract", p.ID)
+		}
 	}
 	return touched
 }

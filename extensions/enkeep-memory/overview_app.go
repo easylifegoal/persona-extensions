@@ -499,6 +499,13 @@ func (a *app) overviewBacktest(ctx context.Context, r *overview.Runner, st *stor
 	}
 	scratch := (&overview.State{}).Clone()
 	prev := curate.ISOWeek(addDay(days[0], -1))
+	// A backtest builds into a scratch state and must leave no evidence,
+	// suggestion or shadow lines beside the real one: run it without a state
+	// directory. Under applicability_merge on, new patterns start as candidates,
+	// so the backtest scores only what the stricter gate would let in.
+	bt := *r
+	bt.StateDir = ""
+	r = &bt
 	run, err := r.Weekly(ctx, st, scratch, prev, days[0])
 	if err != nil {
 		return err

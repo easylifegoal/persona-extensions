@@ -11,7 +11,10 @@ import (
 // RefreshOptions controls applicability_merge handling during RefreshWithOptions.
 type RefreshOptions struct {
 	ApplicabilityMerge string
-	StateDir           string
+	// StateDir receives the periodic sidecars (on) and the shadow snapshot
+	// (shadow); empty writes nothing.
+	StateDir string
+	Logf     func(format string, args ...any)
 }
 
 // Refresh is L3: on a new snapshot of the curated state, every pattern is counted again from what is still there, with
@@ -24,13 +27,22 @@ func Refresh(st *store.State, s *State, now time.Time) bool {
 }
 
 // RefreshWithOptions runs L3 refresh under the requested applicability_merge
-// mode. Under off it is byte-identical to Refresh. Under shadow it keeps legacy
-// refresh effective while counting existing used patterns that fail gateScoped.
-// Under on it evaluates the single tightened gateScoped: existing used patterns
-// whose evidence still exists are never demoted by refresh and instead emit a
-// sidecar suggestion record; non-used patterns stay Candidate unless restored.
+// mode. Off runs the legacy refresh unchanged. Shadow runs it too and appends a
+// snapshot of what the tightened gate would flag. On keeps the legacy refresh for
+// used and withdrawn patterns (recount, withdraw, restore, retire on gone
+// evidence) with categories and source space that may only narrow, and writes a
+// suggestion when such a pattern passes the old gate but not the tightened one;
+// candidates take the tightened gate.
 func RefreshWithOptions(st *store.State, s *State, now time.Time, opts RefreshOptions) bool {
 	mode := resolveApplicabilityMerge(opts.ApplicabilityMerge)
+	if mode == ApplicabilityMergeOn {
+		return refreshScoped(st, s, now, opts)
+	}
+	var startUsed map[string]bool
+	var sx *overviewShadow
+	if mode == ApplicabilityMergeShadow {
+		startUsed, sx = usedSet(s), newOverviewShadow(s)
+	}
 	changed := false
 	var dead []string
 	for _, p := range s.Patterns {
@@ -41,53 +53,10 @@ func RefreshWithOptions(st *store.State, s *State, now time.Time, opts RefreshOp
 		}
 	}
 	sort.Strings(dead)
-	shadowFlagged := 0
-	day := now.UTC().Format("2006-01-02")
 	for _, p := range s.Sorted(nil) {
 		if p.Lifecycle == Retired {
 			continue
 		}
-		if mode == ApplicabilityMergeOn {
-			if gone(st, p) {
-				before := *p
-				before.EvidenceIDs = slices.Clone(p.EvidenceIDs)
-				before.CounterIDs = slices.Clone(p.CounterIDs)
-				p.Lifecycle, p.Reason, p.Withdrawn = Retired, "its evidence is gone", ""
-				if !samePattern(&before, p) {
-					p.UpdatedAt = stamp(now)
-					changed = true
-				}
-				continue
-			}
-			if p.Used() {
-				sg, t, live := evaluateScopedGate(st, p, "")
-				if sg != "" {
-					action := SuggestionUniversalGateUnmet
-					if sg == GateScenes {
-						action = SuggestionSingleSceneNotUniversal
-					}
-					emitPatternPeriodicEvidenceAndSuggestion(
-						opts.StateDir, "overview_refresh", day, day, st,
-						p.ID, live, "existing used pattern failed tightened universal gate on refresh",
-						action, nil, patternScenesFromTally(t), "tightened universal gate: "+sg, true,
-					)
-				}
-				continue
-			}
-			before := *p
-			before.EvidenceIDs = slices.Clone(p.EvidenceIDs)
-			before.CounterIDs = slices.Clone(p.CounterIDs)
-			recountScoped(st, p, "")
-			if p.Withdrawn != "" && p.Gate == "" && p.Lifecycle == Candidate {
-				p.Lifecycle, p.Withdrawn, p.Reason = p.Withdrawn, "", "evidence restored"
-			}
-			if !samePattern(&before, p) {
-				p.UpdatedAt = stamp(now)
-				changed = true
-			}
-			continue
-		}
-		wasUsed := p.Used()
 		before := *p
 		before.EvidenceIDs = slices.Clone(p.EvidenceIDs)
 		before.CounterIDs = slices.Clone(p.CounterIDs)
@@ -100,18 +69,89 @@ func RefreshWithOptions(st *store.State, s *State, now time.Time, opts RefreshOp
 		case p.Withdrawn != "" && p.Gate == "" && p.Lifecycle == Candidate:
 			p.Lifecycle, p.Withdrawn, p.Reason = p.Withdrawn, "", "evidence restored"
 		}
-		if mode == ApplicabilityMergeShadow && wasUsed && p.Used() {
-			if sg, _, _ := evaluateScopedGate(st, p, ""); sg != "" {
-				shadowFlagged++
+		if !samePattern(&before, p) {
+			p.UpdatedAt = stamp(now)
+			changed = true
+		}
+	}
+	if !slices.Equal(dead, s.Dead) {
+		s.Dead = dead
+		changed = true
+	}
+	if changed {
+		s.Refreshed = stamp(now)
+	}
+	if sx != nil {
+		snap := shadowSnapshot(st, s, startUsed, sx, "overview_refresh", "", stamp(now), "")
+		if err := writeOverviewShadow(opts.StateDir, snap, true); err != nil && opts.Logf != nil {
+			opts.Logf("enkeep-memory: overview: shadow snapshot: %v", err)
+		}
+	}
+	return changed
+}
+
+// refreshScoped is the refresh under on. Used and withdrawn patterns keep the
+// legacy maintenance (merges followed first, then gone, withdraw and restore on
+// the old gate); the tightened gate only writes suggestions for them and never
+// goes into their Gate. Candidates take the tightened gate, merges followed
+// before gone; one that passes it gets a promote suggestion.
+func refreshScoped(st *store.State, s *State, now time.Time, opts RefreshOptions) bool {
+	r := &Runner{StateDir: opts.StateDir, Logf: opts.Logf, ApplicabilityMerge: ApplicabilityMergeOn}
+	day := stampDay(now)
+	changed := false
+	var dead []string
+	for _, p := range s.Patterns {
+		for _, id := range append(slices.Clone(p.EvidenceIDs), p.CounterIDs...) {
+			if !usable(st, st.Entries[id]) && !slices.Contains(dead, id) {
+				dead = append(dead, id)
+			}
+		}
+	}
+	sort.Strings(dead)
+	for _, p := range s.Sorted(nil) {
+		if p.Lifecycle == Retired {
+			continue
+		}
+		before := *p
+		before.EvidenceIDs = slices.Clone(p.EvidenceIDs)
+		before.CounterIDs = slices.Clone(p.CounterIDs)
+		if isStock(p) {
+			widened := recountLegacyOn(st, p, "")
+			switch {
+			case gone(st, p):
+				p.Lifecycle, p.Reason, p.Withdrawn = Retired, "its evidence is gone", ""
+			case p.Used() && p.Gate != "":
+				p.Withdrawn, p.Lifecycle, p.Reason = p.Lifecycle, Candidate, "evidence withdrawn: "+p.Gate
+			case p.Withdrawn != "" && p.Gate == "" && p.Lifecycle == Candidate:
+				p.Lifecycle, p.Withdrawn, p.Reason = p.Withdrawn, "", "evidence restored"
+			}
+			if p.Used() {
+				if sg, t, live := evaluateScopedGate(st, p, ""); sg != "" {
+					r.emit(nil, "refresh", st, periodicEmit{Pass: "overview_refresh", Period: day, Day: day, TargetID: p.ID,
+						EvidenceIDs: live, Summary: "used pattern does not pass the tightened universal gate",
+						Action: gateSuggestion(sg), Scenes: patternScenesFromTally(t), Reason: "tightened universal gate: " + sg})
+				}
+			}
+			if widened && p.Lifecycle != Retired {
+				r.emit(nil, "refresh", st, periodicEmit{Pass: "overview_refresh", Period: day, Day: day, TargetID: p.ID,
+					EvidenceIDs: p.EvidenceIDs, Summary: "evidence would widen the categories or source space of a kept pattern",
+					Action: SuggestionScopeWidenReview, Reason: "categories or source space kept; widening needs review"})
+			}
+		} else {
+			recountScoped(st, p, "")
+			if gone(st, p) {
+				p.Lifecycle, p.Reason = Retired, "its evidence is gone"
+			} else if p.Gate == "" && !p.IsOpsRunbook() {
+				_, t, live := evaluateScopedGate(st, p, "")
+				r.emit(nil, "refresh", st, periodicEmit{Pass: "overview_refresh", Period: day, Day: day, TargetID: p.ID,
+					EvidenceIDs: live, Summary: "candidate passes the tightened universal gate",
+					Action: SuggestionPromoteUniversal, Scenes: patternScenesFromTally(t), Reason: "tightened universal gate passed"})
 			}
 		}
 		if !samePattern(&before, p) {
 			p.UpdatedAt = stamp(now)
 			changed = true
 		}
-	}
-	if mode == ApplicabilityMergeShadow && shadowFlagged > 0 {
-		recordShadowExistingUsedFlagged(opts.StateDir, now, shadowFlagged)
 	}
 	if !slices.Equal(dead, s.Dead) {
 		s.Dead = dead

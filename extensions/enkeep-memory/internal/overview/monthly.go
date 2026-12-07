@@ -59,10 +59,12 @@ type (
 // patterns merged, every pattern through the gate put to its counter-examples again over the ninety days before end,
 // and lifecycles settled: drifting two months running → retired; project-bound and quiet for ninety days → era-closed.
 func (r *Runner) Monthly(ctx context.Context, st *store.State, s *State, month, end string) (*Run, error) {
+	if r.applicabilityMergeMode() == ApplicabilityMergeOn {
+		return r.monthlyScoped(ctx, st, s, month, end)
+	}
 	run := &Run{Period: month, At: stamp(r.now()), Counts: map[string]int{}}
 	now := stamp(r.now())
-	day := dayOfStamp(now)
-	mode := r.applicabilityMergeMode()
+	r, startUsed := r.beginPeriodic(s, run, "")
 	var touched []string
 	// 1. Rescue: quiet classes seen often (principle facets).
 	for _, f := range PrincipleFacets {
@@ -109,33 +111,6 @@ func (r *Runner) Monthly(ctx context.Context, st *store.State, s *State, month, 
 			if keep == nil || keep.Lifecycle == Retired {
 				continue
 			}
-			if mode == ApplicabilityMergeOn {
-				var relIDs, evIDs []string
-				evIDs = union(evIDs, keep.EvidenceIDs...)
-				for _, m := range g.Merge {
-					x := local[m]
-					if x == nil || x == keep || x.Lifecycle == Retired || x.KindOf() != keep.KindOf() {
-						continue
-					}
-					relIDs = append(relIDs, x.ID)
-					evIDs = union(evIDs, x.EvidenceIDs...)
-				}
-				if len(relIDs) == 0 {
-					continue
-				}
-				evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
-					r.StateDir, "overview_monthly", month, day, st,
-					keep.ID, evIDs, "monthly pattern merge candidate", "monthly_merge",
-					relIDs, nil, g.Reason, false,
-				)
-				if evWrote {
-					run.Counts["periodic_monthly_evidence"]++
-				}
-				if sugWrote {
-					run.Counts["periodic_monthly_suggestions"]++
-				}
-				continue
-			}
 			n := 0
 			for _, m := range g.Merge {
 				x := local[m]
@@ -174,57 +149,24 @@ func (r *Runner) Monthly(ctx context.Context, st *store.State, s *State, month, 
 			recount(st, keep, "")
 			touched = union(touched, keep.ID)
 			run.Counts["merged"] += n
-			if mode == ApplicabilityMergeShadow {
-				r.recordShadowMonthlyMutationAvoided("monthly_merge", n)
+			if run.shadow != nil {
+				run.shadow.avoided("monthly_merge", keep.ID)
 			}
 		}
 	}
 	// 3. Counter-search again for every pattern through the gate, then the month's lifecycle rules.
 	var check []string
-	shadowFlagged := 0
-	for _, p := range s.Sorted(nil) {
+	for _, p := range s.Patterns {
 		if p.Lifecycle == Retired {
 			continue
 		}
-		if mode == ApplicabilityMergeOn {
-			sg, t, live := evaluateScopedGate(st, p, "")
-			if sg == "" {
-				check = append(check, p.ID)
-			} else if p.Used() {
-				action := SuggestionUniversalGateUnmet
-				if sg == GateScenes {
-					action = SuggestionSingleSceneNotUniversal
-				}
-				evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
-					r.StateDir, "overview_monthly", month, day, st,
-					p.ID, live, "existing used pattern failed tightened universal gate on monthly check",
-					action, nil, patternScenesFromTally(t), "tightened universal gate: "+sg, false,
-				)
-				if evWrote {
-					run.Counts["periodic_monthly_evidence"]++
-				}
-				if sugWrote {
-					run.Counts["periodic_monthly_suggestions"]++
-				}
-			}
-			continue
-		}
-		wasUsed := p.Used()
 		recount(st, p, "")
 		if p.Gate == "" {
 			check = append(check, p.ID)
-			if mode == ApplicabilityMergeShadow && wasUsed {
-				if sg, _, _ := evaluateScopedGate(st, p, ""); sg != "" {
-					shadowFlagged++
-				}
-			}
 		} else if p.Used() {
 			p.Lifecycle, p.Reason = Candidate, "no longer through the gate: "+p.Gate
 			touched = union(touched, p.ID)
 		}
-	}
-	if mode == ApplicabilityMergeShadow && shadowFlagged > 0 {
-		recordShadowExistingUsedFlagged(r.StateDir, r.now(), shadowFlagged)
 	}
 	slices.Sort(check)
 	before := map[string]string{}
@@ -241,65 +183,32 @@ func (r *Runner) Monthly(ctx context.Context, st *store.State, s *State, month, 
 		touched = union(touched, recIDs...)
 	}
 	since := addDays(end, -eraDays)
-	if mode == ApplicabilityMergeOn {
-		for _, p := range s.Sorted(nil) {
-			if p.Lifecycle == Retired {
-				continue
-			}
-			if p.Lifecycle == Drifting && p.DriftMonths+1 >= driftRetire {
-				evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
-					r.StateDir, "overview_monthly", month, day, st,
-					p.ID, p.EvidenceIDs, "pattern drifting across consecutive months", "drift_review",
-					nil, nil, fmt.Sprintf("drifting %d months running", p.DriftMonths+1), false,
-				)
-				if evWrote {
-					run.Counts["periodic_monthly_evidence"]++
-				}
-				if sugWrote {
-					run.Counts["periodic_monthly_suggestions"]++
+	for _, p := range s.Patterns {
+		if p.Lifecycle == Retired {
+			continue
+		}
+		if p.Lifecycle == Drifting {
+			p.DriftMonths++
+			if p.DriftMonths >= driftRetire {
+				p.Lifecycle, p.Reason = Retired, fmt.Sprintf("drifting %d months running", p.DriftMonths)
+				if run.shadow != nil {
+					run.shadow.avoided("drift_retire", p.ID)
 				}
 			}
-			if p.Used() && !p.Rooted && p.LastEvidence < since && projectBound(st, p) {
-				evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
-					r.StateDir, "overview_monthly", month, day, st,
-					p.ID, p.EvidenceIDs, "project-bound pattern quiet for 90 days", "era_quiet_review",
-					nil, nil, "its projects have been quiet for 90 days", false,
-				)
-				if evWrote {
-					run.Counts["periodic_monthly_evidence"]++
-				}
-				if sugWrote {
-					run.Counts["periodic_monthly_suggestions"]++
-				}
+		} else {
+			p.DriftMonths = 0
+		}
+		if p.Used() && !p.Rooted && p.LastEvidence < since && projectBound(st, p) {
+			p.Lifecycle, p.Reason = EraClosed, "its projects have been quiet for 90 days"
+			if run.shadow != nil {
+				run.shadow.avoided("era_close", p.ID)
 			}
 		}
-	} else {
-		for _, p := range s.Patterns {
-			if p.Lifecycle == Retired {
-				continue
-			}
-			if p.Lifecycle == Drifting {
-				p.DriftMonths++
-				if p.DriftMonths >= driftRetire {
-					p.Lifecycle, p.Reason = Retired, fmt.Sprintf("drifting %d months running", p.DriftMonths)
-					if mode == ApplicabilityMergeShadow {
-						r.recordShadowMonthlyMutationAvoided("drift_retire", 1)
-					}
-				}
-			} else {
-				p.DriftMonths = 0
-			}
-			if p.Used() && !p.Rooted && p.LastEvidence < since && projectBound(st, p) {
-				p.Lifecycle, p.Reason = EraClosed, "its projects have been quiet for 90 days"
-				if mode == ApplicabilityMergeShadow {
-					r.recordShadowMonthlyMutationAvoided("era_close", 1)
-				}
-			}
-			if before[p.ID] != p.Lifecycle {
-				touched = union(touched, p.ID)
-			}
+		if before[p.ID] != p.Lifecycle {
+			touched = union(touched, p.ID)
 		}
 	}
+	r.endPeriodic(st, s, run, startUsed, "overview_monthly", "", now)
 	for _, id := range touched {
 		if p := s.Patterns[id]; p != nil {
 			run.Counts["lifecycle_"+p.Lifecycle]++

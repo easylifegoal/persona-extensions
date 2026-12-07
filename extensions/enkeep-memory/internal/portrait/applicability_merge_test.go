@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -96,7 +98,8 @@ func TestApplicabilityMergePortraitPreservesGuardrailOriginSpace(t *testing.T) {
 		t.Fatalf("off mode must clear guardrail OriginSpace, got %q", secOff.Claims[0].OriginSpace)
 	}
 
-	// 3. Shadow mode keeps off behavior effective and writes shadow diff count.
+	// 3. Shadow keeps off's effective result; only a save appends one snapshot
+	//    of claim ids, and an unchanged save appends nothing.
 	shadowDir := t.TempDir()
 	pSh := Build(st, BuildOptions{
 		Now:                fixedNow,
@@ -104,22 +107,34 @@ func TestApplicabilityMergePortraitPreservesGuardrailOriginSpace(t *testing.T) {
 		DataThrough:        "2026-12-06",
 		LedgerItems:        ledgerItems,
 		ApplicabilityMerge: ApplicabilityMergeShadow,
-		StateDir:           shadowDir,
 	})
 	if secSh, _ := pSh.Section(entry.PortraitDimGuardrails); secSh.Claims[0].OriginSpace != "" {
 		t.Fatalf("shadow mode must clear guardrail OriginSpace, got %q", secSh.Claims[0].OriginSpace)
 	}
-	raw, err := os.ReadFile(filepath.Join(shadowDir, ApplicabilityMergeShadowFile))
+	if ents, _ := os.ReadDir(shadowDir); len(ents) != 0 {
+		t.Fatal("a build alone must not write anything")
+	}
+	opts := RefreshOptions{Now: func() time.Time { return fixedNow }, Lang: "en", DataThrough: "2026-12-06",
+		LedgerItems: ledgerItems, SkipModel: true, ApplicabilityMerge: ApplicabilityMergeShadow}
+	for i := 0; i < 2; i++ {
+		if _, err := Refresh(context.Background(), st, shadowDir, opts); err != nil {
+			t.Fatalf("Refresh shadow %d: %v", i, err)
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(shadowDir, ShadowFile))
 	if err != nil {
 		t.Fatalf("read portrait shadow file: %v", err)
 	}
-	var root struct {
-		Portrait PortraitShadowDiff `json:"portrait"`
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("want one snapshot line, got %d", len(lines))
 	}
-	if err := json.Unmarshal(raw, &root); err != nil {
+	var snap ShadowSnapshot
+	if err := json.Unmarshal([]byte(lines[0]), &snap); err != nil {
 		t.Fatalf("unmarshal portrait shadow: %v", err)
 	}
-	if root.Portrait.GuardrailOriginPreserved < 1 {
-		t.Fatalf("expected guardrail_origin_preserved >= 1, got %+v", root.Portrait)
+	secSh, _ := pSh.Section(entry.PortraitDimGuardrails)
+	if snap.Counts["guardrail_origin_kept"] != len(snap.GuardrailOriginKept) || !slices.Contains(snap.GuardrailOriginKept, secSh.Claims[0].ID) {
+		t.Fatalf("snapshot %+v does not list guardrail claim %s", snap, secSh.Claims[0].ID)
 	}
 }

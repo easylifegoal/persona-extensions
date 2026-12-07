@@ -546,6 +546,13 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		log.Printf("enkeep-memory: settle_v2 is now %s", cfg.SettleV2Mode())
 	}
 	if applicabilityMergeChanged {
+		// The cached portrait was built under the previous mode (guardrail source
+		// spaces differ between off and on), so drop it and the memory caches; the
+		// next read rebuilds under the new mode.
+		a.portraitMu.Lock()
+		a.portraitSnap = nil
+		a.portraitMu.Unlock()
+		a.invalidateMemoryCaches()
 		log.Printf("enkeep-memory: applicability_merge is now %s", cfg.ApplicabilityMergeMode())
 	}
 	if selfcardAtlasChanged {
@@ -1635,10 +1642,13 @@ func (a *app) seedPortraitAtStart(st *store.State, dir string) {
 		LedgerItems:        a.ledgerResidentItems(st),
 		RejectedLineages:   a.sharedRejectedLineages(),
 		ApplicabilityMerge: a.applicabilityMergeMode(),
-		StateDir:           dir,
 	})
 	if pt.ConfirmedCount > 0 || pt.ProposedCount > 0 || pt.SensitiveCount > 0 || pt.BioOverview != "" {
-		_ = portrait.Save(dir, pt)
+		if err := portrait.Save(dir, pt); err == nil {
+			if err := portrait.RecordShadowSnapshot(dir, pt, time.Now()); err != nil {
+				log.Printf("enkeep-memory: portrait shadow snapshot not written: %v", err)
+			}
+		}
 		a.setPortrait(pt)
 	}
 }
@@ -1686,10 +1696,6 @@ func (a *app) portraitSnapshot(st *store.State) *portrait.Portrait {
 	if pt := a.portraitLoadedSnapshot(); pt != nil {
 		return pt
 	}
-	stateDir := ""
-	if a.c != nil && a.c.St != nil {
-		stateDir = a.c.St.Dir
-	}
 	return portrait.Build(st, portrait.BuildOptions{
 		Now:                time.Now(),
 		Lang:               a.prefLang(),
@@ -1697,7 +1703,6 @@ func (a *app) portraitSnapshot(st *store.State) *portrait.Portrait {
 		LedgerItems:        a.ledgerResidentItems(st),
 		RejectedLineages:   a.sharedRejectedLineages(),
 		ApplicabilityMerge: a.applicabilityMergeMode(),
-		StateDir:           stateDir,
 	})
 }
 

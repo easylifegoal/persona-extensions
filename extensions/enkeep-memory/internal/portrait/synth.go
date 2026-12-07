@@ -92,20 +92,22 @@ func Refresh(ctx context.Context, st *store.State, dir string, o RefreshOptions)
 		Existing:           existing,
 		RejectedLineages:   o.RejectedLineages,
 		ApplicabilityMerge: o.ApplicabilityMerge,
-		StateDir:           dir,
 	})
 
 	needsHydrate := needsQuoteHydration(existing, base)
-	originModeMatches := existing != nil && existing.PreserveGuardrailOrigin == base.PreserveGuardrailOrigin
-	if !o.Force && !needsHydrate && originModeMatches && existing.BasisHash == base.BasisHash {
-		if existing.Mode == ModeModel || o.SkipModel || o.Model == nil {
+	// A portrait saved under another applicability_merge mode keeps guardrail
+	// source spaces differently: it is rebuilt, never returned as is.
+	if existing == nil || existing.PreserveGuardrailOrigin == base.PreserveGuardrailOrigin {
+		if !o.Force && !needsHydrate && existing != nil && existing.BasisHash == base.BasisHash {
+			if existing.Mode == ModeModel || o.SkipModel || o.Model == nil {
+				return existing, nil
+			}
+		}
+		// A model portrait already merged with this very deterministic basis: nothing new to keep.
+		if !needsHydrate && existing != nil && existing.Mode == ModeModel && existing.DeterministicBasisHash == base.BasisHash &&
+			(o.SkipModel || o.Model == nil) {
 			return existing, nil
 		}
-	}
-	// A model portrait already merged with this very deterministic basis: nothing new to keep.
-	if !needsHydrate && originModeMatches && existing.Mode == ModeModel && existing.DeterministicBasisHash == base.BasisHash &&
-		(o.SkipModel || o.Model == nil) {
-		return existing, nil
 	}
 
 	out := base
@@ -128,8 +130,14 @@ func Refresh(ctx context.Context, st *store.State, dir string, o RefreshOptions)
 		out = preserveModelWithState(st, existing, base)
 	}
 
+	if out.PreserveGuardrailOrigin != base.PreserveGuardrailOrigin {
+		out.PreserveGuardrailOrigin = base.PreserveGuardrailOrigin // kept from a portrait saved under another mode
+	}
 	if err := Save(dir, out); err != nil {
 		return out, err
+	}
+	if err := RecordShadowSnapshot(dir, base, now); err != nil && o.Logf != nil {
+		o.Logf("portrait: shadow snapshot: %v", err)
 	}
 	return out, nil
 }

@@ -31,10 +31,10 @@ type BuildOptions struct {
 	RejectedLineages []entry.LineageTombstone
 	// ExtraEntries optionally supplies streaming-discovered cold candidate entries without copying st.Entries.
 	ExtraEntries []*entry.Entry
-	// ApplicabilityMerge selects off (default) | shadow | on for guardrail OriginSpace retention.
+	// ApplicabilityMerge selects off (default) | shadow | on: on keeps a
+	// guardrail claim's source space; shadow only notes which claims it would
+	// keep it on (see RecordShadowSnapshot). Building never writes a file.
 	ApplicabilityMerge string
-	// StateDir receives applicability-merge-shadow.json updates in shadow mode.
-	StateDir string
 }
 
 // EntryProducesClaim reports whether e yields a portrait claim in any of langs under st's switches/onboarding.
@@ -93,7 +93,6 @@ func buildWithKeep(st *store.State, opts BuildOptions, collectKeep bool) (*Portr
 	p.DataThrough = strings.TrimSpace(opts.DataThrough)
 	p.Mode = ModeDeterministic
 	p.PreserveGuardrailOrigin = preserveOrigin
-	shadowGuardrailOrigins := 0
 
 	var keep map[string]bool
 	if collectKeep {
@@ -186,7 +185,7 @@ func buildWithKeep(st *store.State, opts BuildOptions, collectKeep bool) (*Portr
 				continue
 			}
 			if mode == ApplicabilityMergeShadow && cl.Dimension == entry.PortraitDimGuardrails && strings.TrimSpace(e.OriginSpace) != "" {
-				shadowGuardrailOrigins++
+				p.shadowOrigins = append(p.shadowOrigins, cl.ID)
 			}
 			recordDay(e.Last, id)
 			byDim[cl.Dimension] = append(byDim[cl.Dimension], rawClaim{claim: cl, priority: prio, weight: wt, srcEntryID: id})
@@ -200,7 +199,7 @@ func buildWithKeep(st *store.State, opts BuildOptions, collectKeep bool) (*Portr
 			continue
 		}
 		if mode == ApplicabilityMergeShadow && cl.Dimension == entry.PortraitDimGuardrails && strings.TrimSpace(lr.OriginSpace) != "" {
-			shadowGuardrailOrigins++
+			p.shadowOrigins = append(p.shadowOrigins, cl.ID)
 		}
 		recordDay(lr.LastEvidenceAt, "")
 		byDim[cl.Dimension] = append(byDim[cl.Dimension], rawClaim{claim: cl, priority: prio, weight: wt})
@@ -313,6 +312,9 @@ func buildWithKeep(st *store.State, opts BuildOptions, collectKeep bool) (*Portr
 				for _, extraIdx := range matchIdxs[1:] {
 					merged = mergeDuplicateClaims(merged, kept[extraIdx])
 				}
+				if preserveOrigin && spec.Group == GroupGuardrails {
+					merged.OriginSpace = foldedGuardrailOrigin(kept, matchIdxs, cl)
+				}
 				merged = enforceTombstoneOnClaim(merged, p)
 				enforceClaimInvariantsWithOrigin(&merged, spec, preserveOrigin)
 				kept[first] = merged
@@ -371,8 +373,8 @@ func buildWithKeep(st *store.State, opts BuildOptions, collectKeep bool) (*Portr
 	p.BioOverview, p.BioSentences = buildDeterministicBio(p, zh)
 	p.recount()
 	p.BasisHash = computeBasisHash(lang, basisClaims, p.RejectedLineages)
-	if mode == ApplicabilityMergeShadow && shadowGuardrailOrigins > 0 {
-		updatePortraitShadowDiff(opts.StateDir, now, shadowGuardrailOrigins)
+	if mode == ApplicabilityMergeShadow {
+		p.shadowBuilt = true
 	}
 	return p, keep
 }
@@ -665,9 +667,6 @@ func mergeDuplicateClaims(a, b PortraitClaim) PortraitClaim {
 		a.Confidence = ConfidenceHigh
 	}
 	a.GuardrailExempt = a.GuardrailExempt || b.GuardrailExempt
-	if a.OriginSpace == "" && b.OriginSpace != "" {
-		a.OriginSpace = b.OriginSpace
-	}
 	if ref := firstNonEmpty(ClaimLedgerRef(a), ClaimLedgerRef(b)); ref != "" {
 		a.LedgerRef = ref
 	}
@@ -1319,12 +1318,14 @@ func claimFromLedgerItemWithOrigin(st *store.State, lr entry.ResidentLedgerItem,
 		SourceKind:      SourceLedgerSynced,
 		Confidence:      confidence,
 		GuardrailExempt: dim == entry.PortraitDimGuardrails,
-		OriginSpace:     lr.OriginSpace,
 		EvidenceIDs:     evIDs,
 		Subjects:        slices.Clone(lr.Subjects),
 		Quotes:          quotes,
 		UpdatedAt:       lr.LastEvidenceAt,
 		LedgerRef:       strings.TrimSpace(lr.ID),
+	}
+	if preserveOrigin && dim == entry.PortraitDimGuardrails {
+		cl.OriginSpace = lr.OriginSpace // on only: a guardrail keeps the space it was said in
 	}
 	if lr.UserEdited {
 		cl.SourceKind = SourceUserEdited

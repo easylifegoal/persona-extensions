@@ -138,91 +138,8 @@ func (r *Runner) Reconcile(ctx context.Context, st *store.State, s *State, run *
 	if err != nil {
 		return touched, err
 	}
-
-	mode := r.applicabilityMergeMode()
-	passName := "overview_weekly"
-	if !strings.Contains(run.Period, "-W") {
-		passName = "overview_monthly"
-	}
-	if mode == ApplicabilityMergeOn {
-		day := dayOfStamp(now)
-		for _, g := range out.Merges {
-			keep := local[g.Keep]
-			if keep == nil || keep.Lifecycle == Retired {
-				continue
-			}
-			var relIDs, evIDs []string
-			evIDs = union(evIDs, keep.EvidenceIDs...)
-			for _, mid := range g.Merge {
-				x := local[mid]
-				if x == nil || x == keep || x.Lifecycle == Retired {
-					continue
-				}
-				relIDs = append(relIDs, x.ID)
-				evIDs = union(evIDs, x.EvidenceIDs...)
-			}
-			if len(relIDs) == 0 {
-				continue
-			}
-			evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
-				r.StateDir, passName, run.Period, day, st,
-				keep.ID, evIDs, "reconcile synonym merge candidate", "reconcile_merge",
-				relIDs, nil, g.Reason, false,
-			)
-			if evWrote {
-				run.Counts["periodic_reconcile_evidence"]++
-			}
-			if sugWrote {
-				run.Counts["periodic_reconcile_suggestions"]++
-			}
-		}
-		for _, g := range out.Tensions {
-			keep := local[g.Keep]
-			if keep == nil || keep.Lifecycle == Retired || len(cleanPoles(g.Poles)) < 2 {
-				continue
-			}
-			var relIDs, evIDs []string
-			evIDs = union(evIDs, keep.EvidenceIDs...)
-			for _, mid := range g.Merge {
-				x := local[mid]
-				if x == nil || x == keep || x.Lifecycle == Retired {
-					continue
-				}
-				relIDs = append(relIDs, x.ID)
-				evIDs = union(evIDs, x.EvidenceIDs...)
-			}
-			evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
-				r.StateDir, passName, run.Period, day, st,
-				keep.ID, evIDs, "reconcile tension candidate", "reconcile_tension",
-				relIDs, nil, g.Reason, false,
-			)
-			if evWrote {
-				run.Counts["periodic_reconcile_evidence"]++
-			}
-			if sugWrote {
-				run.Counts["periodic_reconcile_suggestions"]++
-			}
-		}
-		for _, rc := range out.Reclassify {
-			p := local[rc.ID]
-			if p == nil || p.Lifecycle == Retired {
-				continue
-			}
-			if rc.TargetKind != KindOpsRunbook && rc.TargetKind != KindContract {
-				continue
-			}
-			evWrote, sugWrote := emitPatternPeriodicEvidenceAndSuggestion(
-				r.StateDir, passName, run.Period, day, st,
-				p.ID, p.EvidenceIDs, "reconcile reclassification candidate", "reconcile_reclassify",
-				nil, nil, rc.Reason, false,
-			)
-			if evWrote {
-				run.Counts["periodic_reconcile_evidence"]++
-			}
-			if sugWrote {
-				run.Counts["periodic_reconcile_suggestions"]++
-			}
-		}
+	if r.applicabilityMergeMode() == ApplicabilityMergeOn {
+		r.reconcileSuggest(st, run, local, out, now)
 		return touched, nil
 	}
 
@@ -295,12 +212,8 @@ func (r *Runner) Reconcile(ctx context.Context, st *store.State, s *State, run *
 		}
 		touched = union(touched, keep.ID)
 		run.Counts["reconcile_merged"] += n
-		if mode == ApplicabilityMergeShadow {
-			if passName == "overview_monthly" {
-				r.recordShadowMonthlyMutationAvoided("reconcile_merge", n)
-			} else {
-				r.recordShadowWeeklyMutationAvoided("reconcile_merge", n)
-			}
+		if run.shadow != nil {
+			run.shadow.avoided("reconcile_merge", keep.ID)
 		}
 	}
 
@@ -346,12 +259,8 @@ func (r *Runner) Reconcile(ctx context.Context, st *store.State, s *State, run *
 		}
 		touched = union(touched, keep.ID)
 		run.Counts["reconcile_tensions"]++
-		if mode == ApplicabilityMergeShadow {
-			if passName == "overview_monthly" {
-				r.recordShadowMonthlyMutationAvoided("reconcile_tension", 1)
-			} else {
-				r.recordShadowWeeklyMutationAvoided("reconcile_tension", 1)
-			}
+		if run.shadow != nil {
+			run.shadow.avoided("reconcile_tension", keep.ID)
 		}
 	}
 
@@ -392,15 +301,61 @@ func (r *Runner) Reconcile(ctx context.Context, st *store.State, s *State, run *
 		}
 		touched = union(touched, p.ID)
 		run.Counts["reconcile_reclassified"]++
-		if mode == ApplicabilityMergeShadow {
-			if passName == "overview_monthly" {
-				r.recordShadowMonthlyMutationAvoided("reconcile_reclassify", 1)
-			} else {
-				r.recordShadowWeeklyMutationAvoided("reconcile_reclassify", 1)
-			}
+		if run.shadow != nil {
+			run.shadow.avoided("reconcile_reclassify", p.ID)
 		}
 	}
 
 	_ = json.RawMessage(nil)
 	return touched, nil
+}
+
+// reconcileSuggest is the reconciliation outcome under on: merges, tensions
+// and reclassifications are written as suggestions; no pattern is changed.
+func (r *Runner) reconcileSuggest(st *store.State, run *Run, local map[string]*Pattern, out reconcileOutput, now string) {
+	pass, day := passOf(run), dayOfStamp(now)
+	group := func(keep *Pattern, merge []string) (related, evIDs []string) {
+		evIDs = union(evIDs, keep.EvidenceIDs...)
+		for _, mid := range merge {
+			x := local[mid]
+			if x == nil || x == keep || x.Lifecycle == Retired {
+				continue
+			}
+			related = union(related, x.ID)
+			evIDs = union(evIDs, x.EvidenceIDs...)
+		}
+		return related, evIDs
+	}
+	for _, g := range out.Merges {
+		keep := local[g.Keep]
+		if keep == nil || keep.Lifecycle == Retired {
+			continue
+		}
+		related, evIDs := group(keep, g.Merge)
+		if len(related) == 0 {
+			continue
+		}
+		r.emit(run, "reconcile", st, periodicEmit{Pass: pass, Period: run.Period, Day: day, TargetID: keep.ID,
+			EvidenceIDs: evIDs, Summary: "reconcile synonym merge candidate", Action: "reconcile_merge",
+			RelatedIDs: related, Reason: g.Reason})
+	}
+	for _, g := range out.Tensions {
+		keep := local[g.Keep]
+		if keep == nil || keep.Lifecycle == Retired || len(cleanPoles(g.Poles)) < 2 {
+			continue
+		}
+		related, evIDs := group(keep, g.Merge)
+		r.emit(run, "reconcile", st, periodicEmit{Pass: pass, Period: run.Period, Day: day, TargetID: keep.ID,
+			EvidenceIDs: evIDs, Summary: "reconcile tension candidate", Action: "reconcile_tension",
+			RelatedIDs: related, Reason: g.Reason})
+	}
+	for _, rc := range out.Reclassify {
+		p := local[rc.ID]
+		if p == nil || p.Lifecycle == Retired || (rc.TargetKind != KindOpsRunbook && rc.TargetKind != KindContract) {
+			continue
+		}
+		r.emit(run, "reconcile", st, periodicEmit{Pass: pass, Period: run.Period, Day: day, TargetID: p.ID,
+			EvidenceIDs: p.EvidenceIDs, Summary: "reconcile reclassification candidate", Action: "reconcile_reclassify",
+			Reason: rc.Reason})
+	}
 }

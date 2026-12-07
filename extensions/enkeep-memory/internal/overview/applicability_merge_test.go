@@ -4,14 +4,17 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
 func readOverviewJSONL[T any](t *testing.T, path string) []T {
@@ -26,7 +29,7 @@ func readOverviewJSONL[T any](t *testing.T, path string) []T {
 	defer f.Close()
 	var out []T
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
+	sc.Buffer(make([]byte, 0, 16*1024), 4*1024*1024)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -44,125 +47,289 @@ func readOverviewJSONL[T any](t *testing.T, path string) []T {
 	return out
 }
 
-func TestApplicabilityMergeContractsPromptSelection(t *testing.T) {
-	if strings.Contains(contractsScopedPrompt, "MANDATORY DE-SHELLING") {
-		t.Fatal("contracts_scoped.md must not mandate de-shelling")
-	}
-	if !strings.Contains(contractsPrompt, "MANDATORY DE-SHELLING") {
-		t.Fatal("legacy contracts.md must stay unchanged for off/shadow")
-	}
-	var seenSys string
-	recModel := stubFnModel(func(_ context.Context, r model.Request) (model.Response, error) {
-		if r.Step == "overview_contracts" {
-			seenSys = r.System
-		}
-		return model.Response{Text: `{"contracts":[]}`, Model: "stub"}, nil
-	})
-	i1 := action("i1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-14", "show rollback plan before shared config edits")
-	i1.Count = 6
-	i1.Flags = []string{"durable"}
-	i1.Leverage = &entry.Leverage{Reach: entry.ReachProject, Horizon: entry.HorizonLasting}
-	st := state(i1)
-
-	r := &Runner{M: recModel, Lang: "en", ApplicabilityMerge: ApplicabilityMergeOn, StateDir: t.TempDir()}
-	if _, err := r.SyncContracts(context.Background(), st, newState(), &Run{Period: "2026-W49", Counts: map[string]int{}}, "", "2026-12-06T12:00:00Z"); err != nil {
-		t.Fatalf("SyncContracts on: %v", err)
-	}
-	if seenSys != contractsScopedPrompt {
-		t.Fatal("expected contracts_scoped.md under applicability_merge=on")
-	}
-
-	seenSys = ""
-	rOff := &Runner{M: recModel, Lang: "en", ApplicabilityMerge: ApplicabilityMergeOff}
-	if _, err := rOff.SyncContracts(context.Background(), st, newState(), &Run{Period: "2026-W49", Counts: map[string]int{}}, "", "2026-12-06T12:00:00Z"); err != nil {
-		t.Fatalf("SyncContracts off: %v", err)
-	}
-	if seenSys != contractsPrompt {
-		t.Fatal("expected legacy contracts.md under applicability_merge=off")
-	}
-}
-
 type stubFnModel func(ctx context.Context, r model.Request) (model.Response, error)
 
 func (f stubFnModel) Complete(ctx context.Context, r model.Request) (model.Response, error) {
 	return f(ctx, r)
 }
 
-func TestApplicabilityMergeTightenedGate(t *testing.T) {
-	singleBehavior := action("sb1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-10", "summarize risks in ProjectAlpha")
-	singleBehavior2 := action("sb2", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-20", "list rollback steps in ProjectAlpha")
-	singleUserOwned := action("su1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-12", "show diff first in ProjectAlpha")
-	singleUserOwned.Origin = entry.SelfReport
-	singleSeed := action("ss1", entry.Interaction, "ProjectAlpha", "seed", "2026-11-12", "follow ProjectAlpha checklist")
-	singleSeed.Origin = entry.Seed
-	singleSeed.TrustLevel = entry.SeedTrustUserConfirmed
-	singleSeed.Seed = &entry.SeedInfo{Source: "archive", ID: "S-1", Kind: "rule"}
-	singleDefaultedGlobal := action("sdg1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-12", "show diff first")
-	singleDefaultedGlobal.OriginVersion = "daily/21@ruleset"
-	singleDefaultedGlobal.Scopes = []entry.Scope{{Kind: entry.ScopeGlobal}}
-	singleDefaultedGlobal.ScopeDefaulted = true
-	singleExplicitGlobal := action("seg1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-12", "never fabricate measurements anywhere")
-	singleExplicitGlobal.Origin = entry.SelfReport
-	singleExplicitGlobal.Scopes = []entry.Scope{{Kind: entry.ScopeGlobal}}
-	singleDaily21Explicit := action("sd21", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-12", "always show evidence everywhere")
-	singleDaily21Explicit.OriginVersion = "daily/21@ruleset"
-	singleDaily21Explicit.Scopes = []entry.Scope{{Kind: entry.ScopeGlobal}}
-	singleDaily21Explicit.Evidence[0].SessionClass = entry.SessionDirectHuman
-	singleDaily21Explicit.Evidence[0].Authority = entry.AuthDirectSelfStatement
-	crossBeta := action("cb1", entry.Interaction, "ProjectBeta", entry.SrcAsk, "2026-11-22", "summarize risks before edits")
+func clearApplicabilityEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv(ApplicabilityMergeEnv, "")
+}
 
-	st := state(singleBehavior, singleBehavior2, singleUserOwned, singleSeed, singleDefaultedGlobal, singleExplicitGlobal, singleDaily21Explicit, crossBeta)
+// selfFactEntry is a persona fact the user stated about themself.
+func selfFactEntry(id, project, day, text string) *entry.Entry {
+	e := action(id, entry.Persona, project, entry.SrcAbout, day, text)
+	e.Origin = entry.SelfReport
+	e.Type = "role"
+	e.Evidence[0].Who = entry.WhoSelf
+	e.Evidence[0].Role = "user"
+	return e
+}
 
-	// 1. Hard single-scene contract -> blocked.
-	pHard := &Pattern{ID: "ov:hard", Facet: string(entry.Interaction), Kind: KindContract, Hard: true, EvidenceIDs: []string{"sb1", "sb2"}}
-	if g, _, _ := evaluateScopedGate(st, pHard, ""); g != GateScenes {
-		t.Fatalf("single-scene hard contract gateScoped = %q, want %q", g, GateScenes)
+func TestApplicabilityMergeScopedPromptSelection(t *testing.T) {
+	clearApplicabilityEnv(t)
+	if strings.Contains(contractsScopedPrompt, "MANDATORY DE-SHELLING") {
+		t.Fatal("contracts_scoped.md must not mandate de-shelling")
 	}
-	// 2. User-owned single-scene contract -> blocked.
-	pUO := &Pattern{ID: "ov:uo", Facet: string(entry.Interaction), Kind: KindContract, EvidenceIDs: []string{"su1"}}
-	if g, _, _ := evaluateScopedGate(st, pUO, ""); g != GateScenes {
-		t.Fatalf("single-scene user-owned contract gateScoped = %q, want %q", g, GateScenes)
+	if !strings.Contains(contractsPrompt, "MANDATORY DE-SHELLING") {
+		t.Fatal("legacy contracts.md must stay unchanged for off/shadow")
 	}
-	// 3. Confirmed-seed single-scene contract -> blocked.
-	pSeed := &Pattern{ID: "ov:seed", Facet: string(entry.Interaction), Kind: KindContract, EvidenceIDs: []string{"ss1"}}
-	if g, _, _ := evaluateScopedGate(st, pSeed, ""); g != GateScenes {
-		t.Fatalf("single-scene confirmed-seed contract gateScoped = %q, want %q", g, GateScenes)
+	if synthScopedPrompt == synthPrompt || !strings.Contains(synthScopedPrompt, "PRESERVE CONDITIONS") {
+		t.Fatal("synth_scoped.md must be its own prompt that keeps conditions")
 	}
-	// 4. Defaulted global single-scene contract -> blocked.
-	pDef := &Pattern{ID: "ov:def", Facet: string(entry.Interaction), Kind: KindContract, EvidenceIDs: []string{"sdg1"}}
-	if g, _, _ := evaluateScopedGate(st, pDef, ""); g != GateScenes {
-		t.Fatalf("single-scene defaulted-global contract gateScoped = %q, want %q", g, GateScenes)
+	if profileCoreScopedPrompt == profileCorePrompt || strings.Contains(profileCoreScopedPrompt, "Strip single-incident names") {
+		t.Fatal("profile_core_scoped.md must be its own prompt that keeps conditions")
 	}
-	// 5. E1 explicit unlimited single-scene contract -> passes (both SelfReport and daily/21@ruleset direct-human).
-	pExp := &Pattern{ID: "ov:exp", Facet: string(entry.Interaction), Kind: KindContract, EvidenceIDs: []string{"seg1"}}
-	if g, _, _ := evaluateScopedGate(st, pExp, ""); g != "" {
-		t.Fatalf("explicit-global contract gateScoped = %q, want pass", g)
-	}
-	pExp21 := &Pattern{ID: "ov:exp21", Facet: string(entry.Interaction), Kind: KindContract, EvidenceIDs: []string{"sd21"}}
-	if g, _, _ := evaluateScopedGate(st, pExp21, ""); g != "" {
-		t.Fatalf("daily/21@ruleset explicit-global contract gateScoped = %q, want pass", g)
-	}
-	// 6. Cross-scene contract -> passes.
-	pCross := &Pattern{ID: "ov:cross", Facet: string(entry.Interaction), Kind: KindContract, EvidenceIDs: []string{"sb1", "cb1"}}
-	if g, _, _ := evaluateScopedGate(st, pCross, ""); g != "" {
-		t.Fatalf("cross-scene contract gateScoped = %q, want pass", g)
-	}
-	// 7. KindProfileCore and KindOpsRunbook unchanged.
-	pPC := &Pattern{ID: "ov:pc", Facet: string(entry.Persona), Kind: KindProfileCore, EvidenceIDs: []string{"su1"}}
-	if g, _, _ := evaluateScopedGate(st, pPC, ""); g != "" {
-		t.Fatalf("profile_core gateScoped = %q, want pass", g)
-	}
-	pOps := &Pattern{ID: "ov:ops", Facet: string(entry.Tools), Kind: KindOpsRunbook, EvidenceIDs: []string{"sb1"}}
-	if g, _, _ := evaluateScopedGate(st, pOps, ""); g != "" {
-		t.Fatalf("ops_runbook gateScoped = %q, want pass", g)
+	seen := map[string]string{}
+	rec := stubFnModel(func(_ context.Context, r model.Request) (model.Response, error) {
+		seen[r.Step] = r.System
+		switch r.Step {
+		case "overview_contracts":
+			return model.Response{Text: `{"contracts":[]}`}, nil
+		case "overview_synth":
+			return model.Response{Text: `{"patterns":[]}`}, nil
+		case "overview_profile_core":
+			return model.Response{Text: `{"items":[]}`}, nil
+		}
+		return model.Response{Text: `{}`}, nil
+	})
+	i1 := action("i1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-14", "show rollback plan before shared config edits")
+	i1.Count = 6
+	i1.Flags = []string{"durable"}
+	i1.Leverage = &entry.Leverage{Reach: entry.ReachProject, Horizon: entry.HorizonLasting}
+	st := state(i1)
+	run := func() *Run { return &Run{Period: "2026-W49", Counts: map[string]int{}} }
+	for _, mode := range []string{ApplicabilityMergeOn, ApplicabilityMergeOff} {
+		seen = map[string]string{}
+		r := &Runner{M: rec, Lang: "en", ApplicabilityMerge: mode, StateDir: t.TempDir()}
+		if _, err := r.SyncContracts(context.Background(), st, newState(), run(), "", "2026-12-06T12:00:00Z"); err != nil {
+			t.Fatalf("SyncContracts %s: %v", mode, err)
+		}
+		f := fixture()
+		cands := candidates(f, entry.Judgement, "2026-11-01", "", nil)
+		if _, err := r.synthesize(context.Background(), f, newState(), run(), entry.Judgement, cands, "", "2026-12-06T12:00:00Z"); err != nil {
+			t.Fatalf("synthesize %s: %v", mode, err)
+		}
+		want := map[string]string{"overview_contracts": contractsPrompt, "overview_synth": synthPrompt}
+		if mode == ApplicabilityMergeOn {
+			want = map[string]string{"overview_contracts": contractsScopedPrompt, "overview_synth": synthScopedPrompt}
+		}
+		for step, sys := range want {
+			if seen[step] != sys {
+				t.Fatalf("%s: %s used the wrong system prompt", mode, step)
+			}
+		}
 	}
 }
 
+func TestApplicabilityMergeTightenedGate(t *testing.T) {
+	clearApplicabilityEnv(t)
+	sb1 := action("sb1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-10", "summarize risks in ProjectAlpha")
+	sb2 := action("sb2", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-20", "list rollback steps in ProjectAlpha")
+	su1 := action("su1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-12", "show diff first in ProjectAlpha")
+	su1.Origin = entry.SelfReport
+	ss1 := action("ss1", entry.Interaction, "ProjectAlpha", "seed", "2026-11-12", "follow ProjectAlpha checklist")
+	ss1.Origin = entry.Seed
+	ss1.TrustLevel = entry.SeedTrustUserConfirmed
+	ss1.Seed = &entry.SeedInfo{Source: "archive", ID: "S-1", Kind: "rule"}
+	sdg1 := action("sdg1", entry.Interaction, "", entry.SrcAssistant, "2026-11-12", "show diff first")
+	sdg1.Scopes = []entry.Scope{{Kind: entry.ScopeGlobal}}
+	sdg1.ScopeDefaulted = true
+	global := func(id, src, day, text string) *entry.Entry {
+		e := action(id, entry.Interaction, "", src, day, text)
+		e.Scopes = []entry.Scope{{Kind: entry.ScopeGlobal}}
+		return e
+	}
+	// About me, account-wide by its channel and with no concrete scope: a
+	// derived basis even without a flag.
+	ab1 := global("ab1", entry.SrcAbout, "2026-11-12", "never fabricate measurements")
+	ab1.Origin = entry.SelfReport
+	ab2 := global("ab2", entry.SrcAbout, "2026-11-13", "never invent numbers")
+	ab2.Origin = entry.SelfReport
+	// Stated-global behavior lines: unknown without the flag, a basis with it.
+	sg1 := global("sg1", entry.SrcAssistant, "2026-11-12", "always show evidence everywhere")
+	sg1.OriginVersion = "daily/21@ruleset"
+	sg1.Evidence[0].SessionClass = entry.SessionDirectHuman
+	sg1.Evidence[0].Authority = entry.AuthDirectSelfStatement
+	sg2 := global("sg2", entry.SrcAssistant, "2026-11-14", "show evidence in every answer")
+	sg2.OriginVersion = "daily/21@ruleset"
+	fl1 := global("fl1", entry.SrcAssistant, "2026-11-12", "cite the source everywhere")
+	fl1.Flags = []string{FlagStatedGlobalV1 + ":unit/fl1"}
+	fl2 := global("fl2", entry.SrcAssistant, "2026-11-14", "cite sources in every reply")
+	fl2.Flags = []string{"durable", FlagStatedGlobalV1}
+	// A later judgement version, and the merge record, are not a v1 basis.
+	fv2 := global("fv2", entry.SrcAssistant, "2026-11-12", "cite the source in all places")
+	fv2.Flags = []string{"applies:stated-global:v2:unit/fv2"}
+	fmu := global("fmu", entry.SrcAssistant, "2026-11-14", "cite sources wherever asked")
+	fmu.Flags = []string{FlagMergedUnstatedV1}
+	cb1 := action("cb1", entry.Interaction, "ProjectBeta", entry.SrcAsk, "2026-11-22", "summarize risks before edits")
+
+	st := state(sb1, sb2, su1, ss1, sdg1, ab1, ab2, sg1, sg2, fl1, fl2, fv2, fmu, cb1)
+	contract := func(id string, ev ...string) *Pattern {
+		return &Pattern{ID: id, Facet: string(entry.Interaction), Kind: KindContract, Hard: true, EvidenceIDs: ev}
+	}
+	cases := []struct {
+		name string
+		p    *Pattern
+		want string
+	}{
+		{"hard single scene", contract("ov:hard", "sb1", "sb2"), GateScenes},
+		{"user-owned single scene", contract("ov:uo", "su1"), GateScenes},
+		{"confirmed seed single scene", contract("ov:seed", "ss1"), GateScenes},
+		{"defaulted global", contract("ov:def", "sdg1"), GateScenes},
+		{"about me, one source: unlimited never waives sources", contract("ov:ab1", "ab1"), GateSources},
+		{"about me, two sources", contract("ov:ab", "ab1", "ab2"), ""},
+		{"stated global without the flag is unknown", contract("ov:sg", "sg1", "sg2"), GateScenes},
+		{"stated global with the v1 flag", contract("ov:fl", "fl1", "fl2"), ""},
+		{"one entry without a basis keeps the scene gate", contract("ov:mix", "fl1", "sg2"), GateScenes},
+		{"other version and merge record are no basis", contract("ov:fv", "fv2", "fmu"), GateScenes},
+		{"cross scene", contract("ov:cross", "sb1", "cb1"), ""},
+		{"ops runbook", &Pattern{ID: "ov:ops", Facet: string(entry.Tools), Kind: KindOpsRunbook, EvidenceIDs: []string{"sb1"}}, ""},
+	}
+	for _, c := range cases {
+		if g, _, _ := evaluateScopedGate(st, c.p, ""); g != c.want {
+			t.Errorf("%s: gateScoped = %q, want %q", c.name, g, c.want)
+		}
+	}
+}
+
+func TestApplicabilityMergeProfileCoreFactAndRuleClasses(t *testing.T) {
+	clearApplicabilityEnv(t)
+	f1 := selfFactEntry("pf1", "", "2026-11-10", "I lead the platform team")
+	fw := selfFactEntry("pfw", "ProjectAlpha", "2026-11-11", "I own the release train")
+	r1 := action("pr1", entry.Persona, "ProjectAlpha", entry.SrcAssistant, "2026-11-12", "prefers short status notes")
+	r1.Type = "habit"
+	st := state(f1, fw, r1)
+	fact := &Pattern{ID: "ov:pc-fact", Facet: string(entry.Persona), Kind: KindProfileCore, RuleType: "boundary", EvidenceIDs: []string{"pf1"}}
+	if g, _, _ := evaluateScopedGate(st, fact, ""); g != "" {
+		t.Fatalf("fact-class profile core gate = %q, want pass", g)
+	}
+	// A self fact with a workspace scope still follows the person.
+	if !entryPlaceUnlimited(fw) {
+		t.Fatal("a self fact with a project scope must stay unlimited in place")
+	}
+	rule := &Pattern{ID: "ov:pc-rule", Facet: string(entry.Persona), Kind: KindProfileCore, RuleType: "identity", EvidenceIDs: []string{"pr1"}}
+	if g, _, _ := evaluateScopedGate(st, rule, ""); g != GateScenes {
+		t.Fatalf("rule-class profile core typed identity gate = %q, want %q", g, GateScenes)
+	}
+	mixed := &Pattern{ID: "ov:pc-mixed", Facet: string(entry.Persona), Kind: KindProfileCore, RuleType: "identity", EvidenceIDs: []string{"pf1", "pr1"}}
+	if profileCoreFactClass(st, mixed.EvidenceIDs) {
+		t.Fatal("a fact mixed with a rule-like entry is rule-class")
+	}
+	snap := shadowSnapshot(st, &State{Patterns: map[string]*Pattern{rule.ID: rule}}, nil, nil, "overview_weekly", "", "", "")
+	if !slices.Equal(snap.ProfileCoreTypedAsRule, []string{rule.ID}) {
+		t.Fatalf("identity-typed rule-class item not listed: %+v", snap.ProfileCoreTypedAsRule)
+	}
+}
+
+// Two same-text siblings (id and id-ap1) are one source for the tightened gate,
+// while the legacy count sees two.
+func TestApplicabilityMergeSameTextSiblingsCountAsOneSource(t *testing.T) {
+	clearApplicabilityEnv(t)
+	a := action("cx", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-10", "state the blast radius first")
+	b := action("cx-ap1", entry.Interaction, "ProjectBeta", entry.SrcAsk, "2026-11-18", "state the blast radius first")
+	b.Evidence[0].Quote = "quote said again in another project"
+	st := state(a, b)
+	ids := []string{"cx", "cx-ap1"}
+	if n := len(count(st, ids, "").sources); n != 2 {
+		t.Fatalf("legacy sources = %d, want 2", n)
+	}
+	if n := len(countScoped(st, ids, "").sources); n != 1 {
+		t.Fatalf("scoped sources = %d, want 1 (same-text group)", n)
+	}
+	p := &Pattern{ID: "ov:sib", Facet: string(entry.Interaction), Kind: KindContract, EvidenceIDs: ids}
+	if g, _, _ := evaluateScopedGate(st, p, ""); g != GateSources {
+		t.Fatalf("sibling-only contract gate = %q, want %q", g, GateSources)
+	}
+	if sameTextGroupID("cx-rw-ap12") != "cx-rw" || sameTextGroupID("cx-ap0") != "cx-ap0" {
+		t.Fatal("sameTextGroupID must strip only a trailing -ap<N>, N from 1")
+	}
+}
+
+// History-lane evidence never counts toward the tightened gate; a suggestion
+// whose basis is history only is not written, its evidence record is.
+func TestApplicabilityMergeHistoryEvidence(t *testing.T) {
+	clearApplicabilityEnv(t)
+	cur := action("hc1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-10", "summarize risks first")
+	cur2 := action("hc2", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-12", "risks up front")
+	old := action("hh1", entry.Interaction, "ProjectOld", entry.SrcChat, "2024-04-01", "summarize risks before edits")
+	old.Evidence[0].Era = entry.EraHistory
+	st := state(cur, cur2, old)
+	mixed := &Pattern{ID: "ov:mixed", Facet: string(entry.Interaction), Kind: KindContract, EvidenceIDs: []string{"hc1", "hc2", "hh1"}}
+	if !count(st, mixed.EvidenceIDs, "").crossScene() {
+		t.Fatal("legacy tally must see the history project as a second scene")
+	}
+	if g, _, _ := evaluateScopedGate(st, mixed, ""); g != GateScenes {
+		t.Fatalf("mixed history gate = %q, want %q", g, GateScenes)
+	}
+	dir := t.TempDir()
+	ev, sug, err := emitPeriodic(dir, st, periodicEmit{Pass: "overview_weekly", Period: "2026-W49", Day: "2026-12-06",
+		TargetID: mixed.ID, EvidenceIDs: mixed.EvidenceIDs, Action: SuggestionSingleSceneNotUniversal})
+	if err != nil || !ev || !sug {
+		t.Fatalf("mixed basis: evidence=%v suggestion=%v err=%v", ev, sug, err)
+	}
+	ev, sug, err = emitPeriodic(dir, st, periodicEmit{Pass: "overview_weekly", Period: "2026-W49", Day: "2026-12-06",
+		TargetID: mixed.ID, EvidenceIDs: mixed.EvidenceIDs, Action: "overturn_review", RelatedIDs: []string{"hh1"}, SuggestBasis: []string{"hh1"}})
+	if err != nil || !ev || sug {
+		t.Fatalf("history-only counter basis: evidence=%v suggestion=%v err=%v", ev, sug, err)
+	}
+}
+
+func TestApplicabilityMergeSidecarDedupAndProvenanceCap(t *testing.T) {
+	clearApplicabilityEnv(t)
+	var es []*entry.Entry
+	var ids []string
+	for i := 0; i < 40; i++ {
+		id := fmt.Sprintf("dp%02d", i)
+		es = append(es, action(id, entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-10", "line "+id))
+		ids = append(ids, id)
+	}
+	st := state(es...)
+	dir := t.TempDir()
+	e := periodicEmit{Pass: "overview_weekly", Period: "2026-W49", Day: "2026-12-06", TargetID: "ov:dp",
+		EvidenceIDs: ids, Action: SuggestionSingleSceneNotUniversal}
+	if ev, sug, err := emitPeriodic(dir, st, e); err != nil || !ev || !sug {
+		t.Fatalf("first emit: %v %v %v", ev, sug, err)
+	}
+	e.Period, e.Day = "2026-W50", "2026-12-13"
+	if ev, sug, err := emitPeriodic(dir, st, e); err != nil || ev || sug {
+		t.Fatalf("same target, action and evidence must not be written again: %v %v %v", ev, sug, err)
+	}
+	evs := readOverviewJSONL[PeriodicEvidenceRecord](t, filepath.Join(dir, PeriodicEvidenceFile))
+	sugs := readOverviewJSONL[PeriodicSuggestionRecord](t, filepath.Join(dir, PeriodicSuggestionsFile))
+	if len(evs) != 1 || len(sugs) != 1 {
+		t.Fatalf("records: %d evidence, %d suggestions", len(evs), len(sugs))
+	}
+	if len(sugs[0].Provenance) != maxPeriodicCitations || sugs[0].ProvenanceTotal != 40 {
+		t.Fatalf("provenance %d of %d", len(sugs[0].Provenance), sugs[0].ProvenanceTotal)
+	}
+}
+
+func TestApplicabilityMergeNarrowOnly(t *testing.T) {
+	p := &Pattern{Categories: []string{"health"}, OriginSpace: ""}
+	if narrowOnly(p, []string{"health"}, "") {
+		t.Fatal("no change is no widening")
+	}
+	p.Categories, p.OriginSpace = []string{"finance", "health"}, "work"
+	if narrowOnly(p, []string{"health"}, "") || p.OriginSpace != "work" {
+		t.Fatal("more categories and a new source space narrow and are kept")
+	}
+	p.Categories, p.OriginSpace = nil, ""
+	if !narrowOnly(p, []string{"health"}, "work") || !slices.Equal(p.Categories, []string{"health"}) || p.OriginSpace != "work" {
+		t.Fatalf("a lost category and a cleared space are put back: %+v", p)
+	}
+}
+
+// A new single-scene ordinary behavior contract stays a candidate without a
+// promote suggestion; an existing used contract that passes the old gate but
+// not the tightened one stays used with a suggestion; refresh keeps it as off
+// does.
 func TestApplicabilityMergeSingleSceneOrdinaryBehaviorGapAndExistingPreserved(t *testing.T) {
+	clearApplicabilityEnv(t)
 	fixedNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	dir := t.TempDir()
-
-	// Single-scene ordinary behavior rule (two weeks in ProjectAlpha only).
 	b1 := action("ord1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-10", "run linter before staging config edits in ProjectAlpha")
 	b1.Count = 6
 	b1.Flags = []string{"durable"}
@@ -171,20 +338,19 @@ func TestApplicabilityMergeSingleSceneOrdinaryBehaviorGapAndExistingPreserved(t 
 	b2.Count = 6
 	b2.Flags = []string{"durable"}
 	b2.Leverage = &entry.Leverage{Reach: entry.ReachProject, Horizon: entry.HorizonLasting}
-
-	// Existing single-scene used pattern (already in overview-state.json before switch).
-	eExist := action("ex1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-05", "include rollback section in ProjectAlpha notes")
-	eExist.Count = 3
-
-	st := state(b1, b2, eExist)
-	s := newState()
-	s.Weeks["2026-W48"] = &Run{Period: "2026-W48", At: "2026-11-30T00:00:00Z"}
-	s.Patterns["ov:existing-used"] = &Pattern{
-		ID: "ov:existing-used", Facet: string(entry.Interaction), Kind: KindContract, Lifecycle: Core,
-		Text: "Include rollback section in ProjectAlpha notes", EvidenceIDs: []string{"ex1"},
-		Created: "2026-11-15T00:00:00Z",
+	ex1 := action("ex1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-05", "include rollback section in ProjectAlpha notes")
+	ex2 := action("ex2", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-06", "rollback section first in ProjectAlpha notes")
+	mk := func() (*store.State, *State) {
+		st := state(b1, b2, ex1, ex2)
+		s := newState()
+		s.Weeks["2026-W48"] = &Run{Period: "2026-W48", At: "2026-11-30T00:00:00Z"}
+		s.Patterns["ov:existing-used"] = &Pattern{
+			ID: "ov:existing-used", Facet: string(entry.Interaction), Kind: KindContract, Lifecycle: Core,
+			Text: "Include rollback section in ProjectAlpha notes", EvidenceIDs: []string{"ex1", "ex2"},
+			Created: "2026-11-15T00:00:00Z",
+		}
+		return st, s
 	}
-
 	m := stubFnModel(func(_ context.Context, r model.Request) (model.Response, error) {
 		if r.Step == "overview_contracts" {
 			var in contractInput
@@ -197,206 +363,256 @@ func TestApplicabilityMergeSingleSceneOrdinaryBehaviorGapAndExistingPreserved(t 
 			}
 			out := contractOutput{}
 			if len(newIDs) > 0 {
-				out.Contracts = []contractProposal{{
-					Rules:     newIDs,
-					Polarity:  PolarityCheck,
-					Text:      "Run linter before ProjectAlpha config edits",
-					Situation: "ProjectAlpha config edits",
-					Choice:    "Run linter first",
-					Reason:    "single-scene ordinary behavior rule",
-				}}
+				out.Contracts = []contractProposal{{Rules: newIDs, Polarity: PolarityCheck, Text: "Run linter before ProjectAlpha config edits",
+					Situation: "ProjectAlpha config edits", Choice: "Run linter first", Reason: "single-scene ordinary behavior rule"}}
 			}
 			b, _ := json.Marshal(out)
-			return model.Response{Text: string(b), Model: "stub"}, nil
+			return model.Response{Text: string(b)}, nil
 		}
-		return model.Response{Text: `{}`, Model: "stub"}, nil
+		return model.Response{Text: `{}`}, nil
 	})
-
+	st, s := mk()
 	r := &Runner{M: m, Lang: "en", Now: func() time.Time { return fixedNow }, ApplicabilityMerge: ApplicabilityMergeOn, StateDir: dir}
 	if _, err := r.Weekly(context.Background(), st, s, "2026-W49", ""); err != nil {
 		t.Fatalf("Weekly on: %v", err)
 	}
-
-	// 1. Underlying L0 entries remain Stable in state.Entries.
-	if st.Entries["ord1"].Status != entry.Stable || st.Entries["ord2"].Status != entry.Stable {
-		t.Fatalf("underlying L0 entries must remain Stable: ord1=%q ord2=%q", st.Entries["ord1"].Status, st.Entries["ord2"].Status)
-	}
-	// 2. Existing used pattern is NOT demoted or overwritten.
 	exP := s.Patterns["ov:existing-used"]
-	if exP.Lifecycle != Core || exP.Text != "Include rollback section in ProjectAlpha notes" {
-		t.Fatalf("existing used pattern mutated under on mode: %+v", exP)
+	if exP.Lifecycle != Core || exP.Gate != "" || exP.Text != "Include rollback section in ProjectAlpha notes" {
+		t.Fatalf("existing used pattern changed under on: %+v", exP)
 	}
-	// 3. New single-scene pattern stays Candidate and does NOT emit promote_universal.
 	var newP *Pattern
 	for id, p := range s.Patterns {
 		if id != "ov:existing-used" {
 			newP = p
 		}
 	}
-	if newP == nil {
-		t.Fatal("expected new single-scene candidate pattern in overview state")
+	if newP == nil || newP.Lifecycle != Candidate || newP.Gate != GateScenes {
+		t.Fatalf("new single-scene pattern = %+v, want candidate/scenes", newP)
 	}
-	if newP.Lifecycle != Candidate || newP.Gate != GateScenes {
-		t.Fatalf("new single-scene pattern = lifecycle:%q gate:%q, want candidate/scenes", newP.Lifecycle, newP.Gate)
-	}
-
-	sugs := readOverviewJSONL[PeriodicSuggestionRecord](t, filepath.Join(dir, PeriodicSuggestionsFile))
-	sawExistingFlag := false
-	for _, sg := range sugs {
+	sawExisting := false
+	for _, sg := range readOverviewJSONL[PeriodicSuggestionRecord](t, filepath.Join(dir, PeriodicSuggestionsFile)) {
 		if sg.TargetID == newP.ID && sg.Action == SuggestionPromoteUniversal {
-			t.Fatalf("single-scene candidate must not emit promote_universal suggestion: %+v", sg)
+			t.Fatalf("single-scene candidate must not get promote_universal: %+v", sg)
 		}
 		if sg.TargetID == "ov:existing-used" && sg.Action == SuggestionSingleSceneNotUniversal {
-			sawExistingFlag = true
-			if len(sg.Scenes) == 0 || len(sg.Provenance) == 0 {
-				t.Fatalf("single_scene_not_universal suggestion missing scenes or provenance: %+v", sg)
-			}
+			sawExisting = len(sg.Scenes) > 0 && len(sg.Provenance) > 0
 		}
 	}
-	if !sawExistingFlag {
-		t.Fatalf("expected single_scene_not_universal suggestion for existing used pattern; got %+v", sugs)
+	if !sawExisting {
+		t.Fatal("expected single_scene_not_universal with scenes and provenance for the existing used pattern")
 	}
-
-	// 4. RefreshWithOptions on the same state must ALSO preserve existing used pattern and emit suggestion.
-	refreshDir := t.TempDir()
-	RefreshWithOptions(st, s, fixedNow, RefreshOptions{ApplicabilityMerge: ApplicabilityMergeOn, StateDir: refreshDir})
-	if s.Patterns["ov:existing-used"].Lifecycle != Core {
-		t.Fatalf("RefreshWithOptions demoted existing used pattern: %+v", s.Patterns["ov:existing-used"])
-	}
-	refSugs := readOverviewJSONL[PeriodicSuggestionRecord](t, filepath.Join(refreshDir, PeriodicSuggestionsFile))
-	if len(refSugs) != 1 || refSugs[0].Action != SuggestionSingleSceneNotUniversal || refSugs[0].TargetID != "ov:existing-used" {
-		t.Fatalf("unexpected refresh suggestions: %+v", refSugs)
+	// Refresh: on keeps the stock exactly as off does.
+	stOff, sOff := mk()
+	RefreshWithOptions(stOff, sOff, fixedNow, RefreshOptions{ApplicabilityMerge: ApplicabilityMergeOff})
+	RefreshWithOptions(st, s, fixedNow, RefreshOptions{ApplicabilityMerge: ApplicabilityMergeOn, StateDir: t.TempDir()})
+	if got, want := s.Patterns["ov:existing-used"].Lifecycle, sOff.Patterns["ov:existing-used"].Lifecycle; got != want || got != Core {
+		t.Fatalf("refresh on lifecycle %q, off %q, want core", got, want)
 	}
 }
 
-func TestApplicabilityMergeMonthlyNonMutatingAndHistoryNoSuggestions(t *testing.T) {
+// The same fixture run on and off: every pattern in use before the second week
+// is in use after it in both modes (the stock follows the legacy rules).
+func TestApplicabilityMergeOnOffUsedCounts(t *testing.T) {
+	clearApplicabilityEnv(t)
+	base := fixture()
+	s0 := newState()
+	if _, err := runner(&fakeModel{}).Weekly(context.Background(), base, s0, "2026-W47", ""); err != nil {
+		t.Fatal(err)
+	}
+	startUsed := usedSet(s0)
+	if len(startUsed) == 0 {
+		t.Fatal("fixture has no used pattern")
+	}
+	used := map[string]map[string]bool{}
+	for _, mode := range []string{ApplicabilityMergeOff, ApplicabilityMergeOn} {
+		st := fixture()
+		s := s0.clone()
+		r := runner(&fakeModel{})
+		r.ApplicabilityMerge, r.StateDir = mode, t.TempDir()
+		if _, err := r.Weekly(context.Background(), st, s, "2026-W48", ""); err != nil {
+			t.Fatalf("Weekly %s: %v", mode, err)
+		}
+		used[mode] = usedSet(s)
+	}
+	for id := range startUsed {
+		if used[ApplicabilityMergeOff][id] && !used[ApplicabilityMergeOn][id] {
+			t.Fatalf("%s used under off but not under on", id)
+		}
+	}
+}
+
+// A drifting pattern is counted on under on, but retiring it is a suggestion;
+// alike patterns are not merged; history-only patterns get no suggestion.
+func TestApplicabilityMergeMonthlyStock(t *testing.T) {
+	clearApplicabilityEnv(t)
 	fixedNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	dir := t.TempDir()
-
 	e1 := action("m1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-10", "summarize risks first")
 	e2 := action("m2", entry.Interaction, "ProjectBeta", entry.SrcAsk, "2026-11-18", "state risks up front")
+	d1 := action("md1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-10", "summarize open risks")
 	eHist := action("mh1", entry.Interaction, "ProjectOld", entry.SrcChat, "2024-04-01", "legacy historical habit")
 	eHist.Evidence[0].Era = entry.EraHistory
-
-	st := state(e1, e2, eHist)
+	st := state(e1, e2, d1, eHist)
 	s := newState()
-	s.Patterns["ov:m-keep"] = &Pattern{
-		ID: "ov:m-keep", Facet: string(entry.Interaction), Kind: KindContract, Lifecycle: Core,
-		Text: "Summarize risks before edits", EvidenceIDs: []string{"m1", "m2"}, Created: "2026-11-01T00:00:00Z",
-	}
-	s.Patterns["ov:m-dup"] = &Pattern{
-		ID: "ov:m-dup", Facet: string(entry.Interaction), Kind: KindContract, Lifecycle: Core,
-		Text: "State risks up front before edits", EvidenceIDs: []string{"m1"}, Created: "2026-11-05T00:00:00Z",
-	}
-	s.Patterns["ov:m-hist"] = &Pattern{
-		ID: "ov:m-hist", Facet: string(entry.Interaction), Kind: KindContract, Lifecycle: Core,
-		Text: "Legacy historical habit", EvidenceIDs: []string{"mh1"}, LastEvidence: "2024-04-01", Created: "2024-04-05T00:00:00Z",
-	}
-
-	beforeJSON, _ := json.Marshal(s.Patterns)
-	r := &Runner{M: overviewBaselineStubModel{}, Lang: "en", Now: func() time.Time { return fixedNow }, ApplicabilityMerge: ApplicabilityMergeOn, StateDir: dir}
+	s.Patterns["ov:m-keep"] = &Pattern{ID: "ov:m-keep", Facet: string(entry.Interaction), Kind: KindContract, Lifecycle: Core,
+		Text: "Summarize risks before edits", EvidenceIDs: []string{"m1", "m2"}, Created: "2026-11-01T00:00:00Z"}
+	s.Patterns["ov:m-dup"] = &Pattern{ID: "ov:m-dup", Facet: string(entry.Interaction), Kind: KindContract, Lifecycle: Core,
+		Text: "State risks up front before edits", EvidenceIDs: []string{"m1", "m2"}, Created: "2026-11-05T00:00:00Z"}
+	s.Patterns["ov:m-drift"] = &Pattern{ID: "ov:m-drift", Facet: string(entry.Interaction), Kind: KindContract, Lifecycle: Drifting,
+		DriftMonths: 1, Text: "Summarize open risks first", EvidenceIDs: []string{"md1"}, Created: "2026-09-01T00:00:00Z"}
+	s.Patterns["ov:m-hist"] = &Pattern{ID: "ov:m-hist", Facet: string(entry.Interaction), Kind: KindContract, Lifecycle: Core,
+		Text: "Legacy historical habit", EvidenceIDs: []string{"mh1"}, Created: "2024-04-05T00:00:00Z"}
+	merger := stubFnModel(func(_ context.Context, r model.Request) (model.Response, error) {
+		switch r.Step {
+		case "overview_merge":
+			var in mergeInput
+			_ = json.Unmarshal([]byte(r.User), &in)
+			var keep, dup string
+			for _, p := range in.Patterns {
+				switch p.Text {
+				case "Summarize risks before edits":
+					keep = p.ID
+				case "State risks up front before edits":
+					dup = p.ID
+				}
+			}
+			out := mergeOutput{}
+			if keep != "" && dup != "" {
+				out.Groups = []mergeGroup{{Keep: keep, Merge: []string{dup}, Text: "Summarize risks before edits", Reason: "same"}}
+			}
+			b, _ := json.Marshal(out)
+			return model.Response{Text: string(b)}, nil
+		case "overview_counter":
+			var in counterInput
+			_ = json.Unmarshal([]byte(r.User), &in)
+			var o counterOutput
+			for _, p := range in.Patterns {
+				o.Verdicts = append(o.Verdicts, counterVerdict{ID: p.ID, Counters: []string{}, Reason: "none"})
+			}
+			b, _ := json.Marshal(o)
+			return model.Response{Text: string(b)}, nil
+		}
+		return model.Response{Text: `{}`}, nil
+	})
+	r := &Runner{M: merger, Lang: "en", Now: func() time.Time { return fixedNow }, ApplicabilityMerge: ApplicabilityMergeOn, StateDir: dir}
 	if _, err := r.Monthly(context.Background(), st, s, "2026-11", "2026-12-01"); err != nil {
 		t.Fatalf("Monthly on: %v", err)
 	}
-	afterJSON, _ := json.Marshal(s.Patterns)
-	if string(beforeJSON) != string(afterJSON) {
-		t.Fatal("Monthly mutated existing patterns under applicability_merge=on")
+	if p := s.Patterns["ov:m-dup"]; p.Lifecycle == Retired {
+		t.Fatalf("on must not merge alike patterns: %+v", p)
 	}
-
-	sugs := readOverviewJSONL[PeriodicSuggestionRecord](t, filepath.Join(dir, PeriodicSuggestionsFile))
-	if len(sugs) == 0 {
-		t.Fatal("expected monthly periodic suggestions")
+	if p := s.Patterns["ov:m-drift"]; p.Lifecycle != Drifting || p.DriftMonths != 2 {
+		t.Fatalf("drifting pattern under on = %s/%d, want drifting/2", p.Lifecycle, p.DriftMonths)
 	}
-	for _, sg := range sugs {
+	var actions []string
+	for _, sg := range readOverviewJSONL[PeriodicSuggestionRecord](t, filepath.Join(dir, PeriodicSuggestionsFile)) {
 		if sg.TargetID == "ov:m-hist" {
-			t.Fatalf("history-only pattern must never emit suggestions: %+v", sg)
+			t.Fatalf("history-only pattern must not get a suggestion: %+v", sg)
+		}
+		actions = append(actions, sg.TargetID+"="+sg.Action)
+	}
+	for _, want := range []string{"ov:m-keep=monthly_merge", "ov:m-drift=drift_review"} {
+		if !slices.Contains(actions, want) {
+			t.Fatalf("missing suggestion %s in %v", want, actions)
 		}
 	}
 }
 
-func TestApplicabilityMergeOverviewShadowCounts(t *testing.T) {
-	fixedNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+// A counter-example review that overturns a used pattern leaves it in use
+// under on and writes an overturn suggestion.
+func TestApplicabilityMergeCounterOverturnIsSuggestion(t *testing.T) {
+	clearApplicabilityEnv(t)
+	st, s, p := reworkUsedPilot(t)
 	dir := t.TempDir()
-
-	// Single-scene ordinary behavior rule passing legacy gate via 2 weeks.
-	b1 := action("sh1", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-10", "check staging metrics first in ProjectAlpha")
-	b1.Count = 6
-	b1.Flags = []string{"durable"}
-	b1.Leverage = &entry.Leverage{Reach: entry.ReachProject, Horizon: entry.HorizonLasting}
-	b2 := action("sh2", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-24", "verify staging metrics before ProjectAlpha deploy")
-	b2.Count = 6
-	b2.Flags = []string{"durable"}
-	b2.Leverage = &entry.Leverage{Reach: entry.ReachProject, Horizon: entry.HorizonLasting}
-
-	// Single-scene user-owned rule (direct_carried).
-	uo := action("sh3", entry.Interaction, "ProjectAlpha", entry.SrcAssistant, "2026-11-15", "always verify lint in ProjectAlpha")
-	uo.Origin = entry.SelfReport
-	uo.Count = 2
-
-	st := state(b1, b2, uo)
-	s := newState()
-	s.Weeks["2026-W48"] = &Run{Period: "2026-W48", At: "2026-11-30T00:00:00Z"}
-	s.Patterns["ov:exist-single"] = &Pattern{
-		ID: "ov:exist-single", Facet: string(entry.Interaction), Kind: KindContract, Lifecycle: Core,
-		Text: "Existing single-scene contract", EvidenceIDs: []string{"sh1", "sh2"}, Created: "2026-11-12T00:00:00Z",
-	}
-
-	m := stubFnModel(func(_ context.Context, r model.Request) (model.Response, error) {
-		if r.Step == "overview_contracts" {
-			var in contractInput
-			_ = json.Unmarshal([]byte(r.User), &in)
-			var ordIDs, uoIDs []string
-			for _, rl := range in.Rules {
-				if strings.Contains(rl.Text, "lint") {
-					uoIDs = append(uoIDs, rl.ID)
-				} else {
-					ordIDs = append(ordIDs, rl.ID)
-				}
+	m := &fakeModel{counter: func(in counterInput) counterOutput {
+		var o counterOutput
+		for _, cp := range in.Patterns {
+			v := counterVerdict{ID: cp.ID, Overturned: true, Reason: "user stopped doing this", Counters: []string{}}
+			if len(cp.Candidates) > 0 {
+				v.Counters = []string{cp.Candidates[0].ID}
 			}
-			out := contractOutput{}
-			if len(ordIDs) > 0 {
-				out.Contracts = append(out.Contracts, contractProposal{
-					Rules: ordIDs, Polarity: PolarityCheck, Text: "Verify staging metrics before ProjectAlpha deploy",
-					Situation: "ProjectAlpha deploy", Choice: "Check metrics", Reason: "ordinary behavior",
-				})
-			}
-			if len(uoIDs) > 0 {
-				out.Contracts = append(out.Contracts, contractProposal{
-					Rules: uoIDs, Polarity: PolarityCheck, Text: "Verify lint before ProjectAlpha merge",
-					Situation: "ProjectAlpha merge", Choice: "Run lint", Reason: "user owned",
-				})
-			}
-			b, _ := json.Marshal(out)
-			return model.Response{Text: string(b), Model: "stub"}, nil
+			o.Verdicts = append(o.Verdicts, v)
 		}
-		return model.Response{Text: `{}`, Model: "stub"}, nil
-	})
+		return o
+	}}
+	r := runner(m)
+	r.ApplicabilityMerge, r.StateDir = ApplicabilityMergeOn, dir
+	run := &Run{Period: "2026-W48", Counts: map[string]int{}}
+	if err := r.counterSearch(context.Background(), st, s, run, []string{p.ID}, "2026-11-30", "", "2026-11-30T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	if p.Lifecycle == Retired {
+		t.Fatalf("overturn retired a used pattern under on: %+v", p)
+	}
+	found := false
+	for _, sg := range readOverviewJSONL[PeriodicSuggestionRecord](t, filepath.Join(dir, PeriodicSuggestionsFile)) {
+		found = found || (sg.TargetID == p.ID && sg.Action == "overturn_review")
+	}
+	if !found {
+		t.Fatal("expected an overturn_review suggestion")
+	}
+}
 
-	r := &Runner{M: m, Lang: "en", Now: func() time.Time { return fixedNow }, ApplicabilityMerge: ApplicabilityMergeShadow, StateDir: dir}
-	if _, err := r.Weekly(context.Background(), st, s, "2026-W49", ""); err != nil {
-		t.Fatalf("Weekly shadow: %v", err)
+// A backtest (cutoff set) writes no sidecar or shadow file in any mode.
+func TestApplicabilityMergeBacktestWritesNothing(t *testing.T) {
+	clearApplicabilityEnv(t)
+	for _, mode := range []string{ApplicabilityMergeShadow, ApplicabilityMergeOn} {
+		dir := t.TempDir()
+		r := runner(&fakeModel{})
+		r.ApplicabilityMerge, r.StateDir = mode, dir
+		if _, err := r.Weekly(context.Background(), fixture(), newState(), "2026-W47", "2026-11-23"); err != nil {
+			t.Fatalf("backtest %s: %v", mode, err)
+		}
+		if ents, _ := os.ReadDir(dir); len(ents) != 0 {
+			t.Fatalf("backtest under %s wrote %d files", mode, len(ents))
+		}
 	}
+}
 
-	raw, err := os.ReadFile(filepath.Join(dir, ApplicabilityMergeShadowFile))
-	if err != nil {
-		t.Fatalf("read shadow file: %v", err)
+// Shadow appends one snapshot per weekly pass, of pattern ids; a refresh that
+// finds nothing new appends nothing. The effective state equals off.
+func TestApplicabilityMergeOverviewShadowSnapshots(t *testing.T) {
+	clearApplicabilityEnv(t)
+	dir := t.TempDir()
+	stOff, sOff := fixture(), newState()
+	if _, err := runner(&fakeModel{}).Weekly(context.Background(), stOff, sOff, "2026-W47", ""); err != nil {
+		t.Fatal(err)
 	}
-	var root struct {
-		Overview OverviewShadowDiff `json:"overview"`
+	st, s := fixture(), newState()
+	r := runner(&fakeModel{})
+	r.ApplicabilityMerge, r.StateDir = ApplicabilityMergeShadow, dir
+	if _, err := r.Weekly(context.Background(), st, s, "2026-W47", ""); err != nil {
+		t.Fatal(err)
 	}
-	if err := json.Unmarshal(raw, &root); err != nil {
-		t.Fatalf("unmarshal shadow: %v", err)
+	offJSON, _ := json.Marshal(sOff.Patterns)
+	shJSON, _ := json.Marshal(s.Patterns)
+	if string(offJSON) != string(shJSON) {
+		t.Fatal("shadow changed the effective overview state")
 	}
-	if root.Overview.NewPatternsBlockedTotal != 2 {
-		t.Fatalf("expected 2 blocked new patterns, got %+v", root.Overview)
+	path := filepath.Join(dir, OverviewShadowFile)
+	snaps := readOverviewJSONL[OverviewShadowSnapshot](t, path)
+	if len(snaps) != 1 || snaps[0].Pass != "overview_weekly" {
+		t.Fatalf("weekly shadow snapshots: %+v", snaps)
 	}
-	if root.Overview.NewPatternsBlockedByLegacyBypass["weeks_or_entries"] != 1 || root.Overview.NewPatternsBlockedByLegacyBypass["user_owned"] != 1 {
-		t.Fatalf("unexpected legacy bypass breakdown: %+v", root.Overview.NewPatternsBlockedByLegacyBypass)
+	used := usedSet(s)
+	for _, id := range snaps[0].NewBlocked {
+		if !used[id] {
+			t.Fatalf("blocked new pattern %s is not in use", id)
+		}
 	}
-	if root.Overview.NewPatternsBlockedBySourceClass["ordinary_behavior"] != 1 || root.Overview.NewPatternsBlockedBySourceClass["direct_carried"] != 1 {
-		t.Fatalf("unexpected source class breakdown: %+v", root.Overview.NewPatternsBlockedBySourceClass)
+	if snaps[0].Counts["new_patterns_blocked"] != len(snaps[0].NewBlocked) {
+		t.Fatalf("snapshot counts are not set sizes: %+v", snaps[0])
 	}
-	if root.Overview.ExistingUsedPatternsFlagged != 1 {
-		t.Fatalf("expected existing_used_patterns_flagged=1, got %d", root.Overview.ExistingUsedPatternsFlagged)
+	opts := RefreshOptions{ApplicabilityMerge: ApplicabilityMergeShadow, StateDir: dir}
+	RefreshWithOptions(st, s, now, opts)
+	RefreshWithOptions(st, s, now, opts)
+	refreshes := 0
+	for _, sn := range readOverviewJSONL[OverviewShadowSnapshot](t, path) {
+		if sn.Pass == "overview_refresh" {
+			refreshes++
+		}
+	}
+	if refreshes != 1 {
+		t.Fatalf("unchanged refresh appended %d snapshots, want 1", refreshes)
 	}
 }

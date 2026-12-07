@@ -174,6 +174,10 @@ type Run struct {
 	Notes   []string       `json:"notes,omitempty"`
 	Error   string         `json:"error,omitempty"`
 	Changed []string       `json:"changed,omitempty"` // patterns made or moved by it
+
+	// shadow collects what the tightened applicability rules would have done
+	// differently in this run (applicability_merge shadow only); never saved.
+	shadow *overviewShadow
 }
 
 // Holdout is one forward check: the patterns frozen before a week, asked to predict the user's choices in it, against
