@@ -423,6 +423,7 @@ func CloneExits(ex *entry.Exits) *entry.Exits {
 		cp.Projects = make([]entry.KBProject, len(ex.Projects))
 		for i, p := range ex.Projects {
 			p.Aliases = slices.Clone(p.Aliases)
+			p.Dirs = slices.Clone(p.Dirs)
 			cp.Projects[i] = p
 		}
 	}

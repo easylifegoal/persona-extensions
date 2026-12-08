@@ -184,6 +184,10 @@ func (a *app) runPublishRefresh(st *store.State) {
 	if a.isClosed() {
 		return
 	}
+	a.syncWirePlaceIndexForState(st)
+	if a.isClosed() {
+		return
+	}
 	a.warmMemoryPoolForSnapshot(st)
 }
 

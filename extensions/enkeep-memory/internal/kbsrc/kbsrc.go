@@ -66,6 +66,7 @@ type Meta struct {
 	Chats      []string  `json:"chats"`
 	Projects   []string  `json:"projects"`
 	Aliases    []string  `json:"aliases"`
+	Dirs       []string  `json:"dirs,omitempty"`
 	Mine       bool      `json:"mine"`
 	Note       string    `json:"note"`
 	Importance string    `json:"importance"`

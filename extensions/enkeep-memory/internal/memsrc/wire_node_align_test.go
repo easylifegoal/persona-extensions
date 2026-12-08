@@ -16,13 +16,11 @@ func TestAlignWireWhereDeterministicFourKindsAndCoarsening(t *testing.T) {
 	now := "2026-08-15"
 	idx := BuildWirePlaceIndex(
 		[]entry.KBProject{
-			{ID: "orchard-alpha", Name: "Orchard Alpha", Aliases: []string{"North Orchard", "shared-alias"}},
-			{ID: "bakery-north", Name: "Bakery North", Aliases: []string{"Sourdough Loft", "shared-alias"}},
+			{ID: "orchard-alpha", Name: "Orchard Alpha", Aliases: []string{"North Orchard", "shared-alias"}, Dirs: []string{"mac-north:/work/trees/orchard-wt/", "mac-north:/work/common-dir"}},
+			{ID: "bakery-north", Name: "Bakery North", Aliases: []string{"Sourdough Loft", "shared-alias"}, Dirs: []string{"mac-south:/work/shops/bakery-wt", "mac-south:/other/common-dir"}},
+			{ID: "Orchard / North@V2+#1", Name: "Punctuated Orchard", Dirs: []string{"/work/punct-plot"}},
 		},
-		map[string][]string{
-			"orchard-alpha": {"/work/trees/orchard-wt", "/work/common-dir"},
-			"bakery-north":  {"/work/shops/bakery-wt", "/other/common-dir"},
-		},
+		nil,
 		map[string]WireSessionPlace{
 			"mac-north/sess-exact":  {Found: true, Space: "botanical", Project: "orchard-alpha"},
 			"mac-north/sess-todo":   {Found: true, Space: "botanical", Project: "orchard-alpha", TodoID: "todo-prune-09"},
@@ -37,14 +35,15 @@ func TestAlignWireWhereDeterministicFourKindsAndCoarsening(t *testing.T) {
 		},
 	)
 
-	// 1. System & space alignment (preserving main conversation {system:persona} and explicit {space:main}).
+	// 1. System & space alignment (preserving main conversation {system:persona},
+	// explicit {space:main}, and exact ID casing without trimming or lowercasing).
 	t.Run("system_and_space", func(t *testing.T) {
 		var audit WireApplicabilityAudit
 		res := finalizeFoldedWireWithContext("e-sys-space", settle.WireApplicability{
 			Where: settle.WireWhere{
 				Mode:     settle.WireModeUnstated,
 				Places:   []settle.WirePlace{{Kind: settle.WirePlaceSystem, ID: "persona"}},
-				Excluded: []settle.WirePlace{{Kind: settle.WirePlaceSpace, ID: "main"}, {Kind: settle.WirePlaceSpace, ID: "  Botanical "}},
+				Excluded: []settle.WirePlace{{Kind: settle.WirePlaceSpace, ID: "main"}, {Kind: settle.WirePlaceSpace, ID: "Botanical"}},
 			},
 			Who:  settle.WireWho{Mode: settle.WireModeUnstated},
 			When: settle.WireWhen{Mode: settle.WireModeUnstated},
@@ -53,13 +52,109 @@ func TestAlignWireWhereDeterministicFourKindsAndCoarsening(t *testing.T) {
 			t.Fatalf("unexpected res=%+v audit=%+v", res, audit)
 		}
 		gotJSON, _ := json.Marshal(res.Where)
-		wantJSON := `{"mode":"unstated","places":[{"kind":"system","id":"persona"}],"excluded":[{"kind":"space","id":"main"},{"kind":"space","id":"botanical"}]}`
+		wantJSON := `{"mode":"unstated","places":[{"kind":"system","id":"persona"}],"excluded":[{"kind":"space","id":"main"},{"kind":"space","id":"Botanical"}]}`
 		if string(gotJSON) != wantJSON {
 			t.Fatalf("where = %s, want %s", string(gotJSON), wantJSON)
 		}
 		if audit.AlignedExact != 1 || audit.AlignedCoarsened != 0 || audit.AlignedDegraded != 0 || audit.AlignedNoSend != 0 {
 			t.Fatalf("audit = %+v, want AlignedExact=1", audit)
 		}
+	})
+
+	// 1b. Leading/trailing whitespace IDs are conservatively rejected as pre-check
+	// failures routed through resolveWireWhereIssue without trimming or rewriting.
+	t.Run("outer_whitespace_conservative_precheck", func(t *testing.T) {
+		t.Run("limited_space_outer_whitespace_degrades", func(t *testing.T) {
+			var audit WireApplicabilityAudit
+			res := finalizeFoldedWireWithContext("e-ws-space", settle.WireApplicability{
+				Where: settle.WireWhere{
+					Mode:   settle.WireModeLimited,
+					Places: []settle.WirePlace{{Kind: settle.WirePlaceSpace, ID: "  Botanical "}},
+				},
+				Who:  settle.WireWho{Mode: settle.WireModeUnstated},
+				When: settle.WireWhen{Mode: settle.WireModeUnstated},
+			}, nil, false, WireFoldOptions{Now: now, PlaceIndex: idx}, &audit)
+			if res.NoSend || !res.Degraded || res.Where == nil || res.Where.Mode != settle.WireModeUnstated || len(res.Where.Places) != 0 {
+				t.Fatalf("res=%+v want degraded unstated with no places", res)
+			}
+			if audit.DegradedReasons[WireDegradeInvalidOtherPlaceID] != 1 {
+				t.Fatalf("DegradedReasons=%+v want %s=1", audit.DegradedReasons, WireDegradeInvalidOtherPlaceID)
+			}
+		})
+
+		t.Run("limited_project_outer_whitespace_not_repaired_by_kb_lookup", func(t *testing.T) {
+			var audit WireApplicabilityAudit
+			res := finalizeFoldedWireWithContext("e-ws-proj", settle.WireApplicability{
+				Where: settle.WireWhere{
+					Mode:   settle.WireModeLimited,
+					Places: []settle.WirePlace{{Kind: settle.WirePlaceProject, ID: "  orchard-alpha  "}},
+				},
+				Who:  settle.WireWho{Mode: settle.WireModeUnstated},
+				When: settle.WireWhen{Mode: settle.WireModeUnstated},
+			}, nil, false, WireFoldOptions{Now: now, PlaceIndex: idx}, &audit)
+			if res.NoSend || !res.Degraded || res.Where == nil || res.Where.Mode != settle.WireModeUnstated || len(res.Where.Places) != 0 {
+				t.Fatalf("res=%+v want degraded unstated", res)
+			}
+			if audit.DegradedReasons[WireDegradeInvalidProjectPlaceID] != 1 {
+				t.Fatalf("DegradedReasons=%+v want %s=1", audit.DegradedReasons, WireDegradeInvalidProjectPlaceID)
+			}
+		})
+
+		t.Run("limited_task_conv_leading_whitespace_after_prefix_degrades", func(t *testing.T) {
+			var audit WireApplicabilityAudit
+			res := finalizeFoldedWireWithContext("e-ws-task", settle.WireApplicability{
+				Where: settle.WireWhere{
+					Mode:   settle.WireModeLimited,
+					Places: []settle.WirePlace{{Kind: settle.WirePlaceTask, ID: "chats/persona-  conv-orchard-12"}},
+				},
+				Who:  settle.WireWho{Mode: settle.WireModeUnstated},
+				When: settle.WireWhen{Mode: settle.WireModeUnstated},
+			}, nil, false, WireFoldOptions{Now: now, PlaceIndex: idx}, &audit)
+			if res.NoSend || !res.Degraded || res.Where == nil || res.Where.Mode != settle.WireModeUnstated || len(res.Where.Places) != 0 {
+				t.Fatalf("res=%+v want degraded unstated", res)
+			}
+			if audit.DegradedReasons[WireDegradeInvalidTaskPlaceID] != 1 {
+				t.Fatalf("DegradedReasons=%+v want %s=1", audit.DegradedReasons, WireDegradeInvalidTaskPlaceID)
+			}
+		})
+
+		t.Run("user_excluded_outer_whitespace_no_send", func(t *testing.T) {
+			var audit WireApplicabilityAudit
+			res := finalizeFoldedWireWithContext("e-ws-user-excl", settle.WireApplicability{
+				Where: settle.WireWhere{
+					Mode:     settle.WireModeUnstated,
+					Excluded: []settle.WirePlace{{Kind: settle.WirePlaceSpace, ID: "  main  "}},
+				},
+				Who:  settle.WireWho{Mode: settle.WireModeUnstated},
+				When: settle.WireWhen{Mode: settle.WireModeUnstated},
+			}, nil, false, WireFoldOptions{Now: now, PlaceIndex: idx}, &audit)
+			if !res.NoSend {
+				t.Fatalf("expected NoSend for user-grade outer-whitespace exclusion, got %+v", res)
+			}
+			if audit.NoSendReasons[WireNoSendExcludedWhereBounds] != 1 || !slices.Equal(audit.NoSendIDs, []string{"e-ws-user-excl"}) {
+				t.Fatalf("audit=%+v want excluded_where_bounds=1 and NoSendIDs=[e-ws-user-excl]", audit)
+			}
+		})
+
+		t.Run("reading_excluded_outer_whitespace_widens", func(t *testing.T) {
+			badRead := settle.WirePlace{Kind: settle.WirePlaceSpace, ID: "  botanical  "}
+			var audit WireApplicabilityAudit
+			res := finalizeFoldedWireWithContext("e-ws-read-excl", settle.WireApplicability{
+				Where: settle.WireWhere{
+					Mode:     settle.WireModeUnstated,
+					Excluded: []settle.WirePlace{badRead},
+				},
+				ReadingExcluded: []settle.WirePlace{badRead},
+				Who:             settle.WireWho{Mode: settle.WireModeUnstated},
+				When:            settle.WireWhen{Mode: settle.WireModeUnstated},
+			}, nil, false, WireFoldOptions{Now: now, PlaceIndex: idx}, &audit)
+			if res.NoSend || !res.Degraded || res.Where == nil || len(res.Where.Excluded) != 0 {
+				t.Fatalf("expected reading-grade outer-whitespace exclusion dropped, got res=%+v", res)
+			}
+			if audit.DegradedReasons[WireDegradeReadingExclusionBoundsDropped] != 1 {
+				t.Fatalf("DegradedReasons=%+v want %s=1", audit.DegradedReasons, WireDegradeReadingExclusionBoundsDropped)
+			}
+		})
 	})
 
 	// 2. All 4 task kinds: chats/persona-, todos/, agents/ (exact vs coarsened vs unfound), external & non-session.
@@ -152,16 +247,23 @@ func TestAlignWireWhereDeterministicFourKindsAndCoarsening(t *testing.T) {
 				if res.NoSend || res.Where == nil || res.Where.Mode != tc.wantMode {
 					t.Fatalf("res=%+v want mode=%s", res, tc.wantMode)
 				}
-				if tc.wantID != "" {
+				if tc.wantMode == settle.WireModeLimited {
 					if len(res.Where.Places) != 1 || res.Where.Places[0].ID != tc.wantID {
 						t.Fatalf("places = %+v, want [%s]", res.Where.Places, tc.wantID)
+					}
+					if len(audit.DegradedReasons) != 0 {
+						t.Fatalf("DegradedReasons = %+v, want empty on exact/coarsened alignment", audit.DegradedReasons)
+					}
+				} else {
+					if len(res.Where.Places) != 0 {
+						t.Fatalf("places = %+v, want empty on degraded unstated", res.Where.Places)
+					}
+					if audit.DegradedReasons[tc.wantReason] != 1 {
+						t.Fatalf("DegradedReasons=%+v want %s=1", audit.DegradedReasons, tc.wantReason)
 					}
 				}
 				if audit.AlignedExact != tc.wantExact || audit.AlignedCoarsened != tc.wantCoarsened || audit.AlignedDegraded != tc.wantDegraded {
 					t.Fatalf("audit=%+v want exact=%d coarsened=%d degraded=%d", audit, tc.wantExact, tc.wantCoarsened, tc.wantDegraded)
-				}
-				if tc.wantReason != "" && audit.DegradedReasons[tc.wantReason] != 1 {
-					t.Fatalf("DegradedReasons=%+v want %s=1", audit.DegradedReasons, tc.wantReason)
 				}
 			})
 		}
@@ -266,6 +368,13 @@ func TestAlignWireWhereDeterministicFourKindsAndCoarsening(t *testing.T) {
 				wantCoarsened: 1,
 			},
 			{
+				name:          "tier2_mixed_case_punctuated_slug_preserved_verbatim",
+				rawProjectID:  "punct-plot",
+				wantMode:      settle.WireModeLimited,
+				wantSlug:      "Orchard / North@V2+#1",
+				wantCoarsened: 1,
+			},
+			{
 				name:         "tier2_poisoned_shared_alias_unaligned",
 				rawProjectID: "shared-alias",
 				wantMode:     settle.WireModeUnstated,
@@ -298,16 +407,20 @@ func TestAlignWireWhereDeterministicFourKindsAndCoarsening(t *testing.T) {
 				if res.NoSend || res.Where == nil || res.Where.Mode != tc.wantMode {
 					t.Fatalf("res=%+v want mode=%s", res, tc.wantMode)
 				}
-				if tc.wantSlug != "" {
+				if tc.wantMode == settle.WireModeLimited {
 					if len(res.Where.Places) != 1 || res.Where.Places[0].ID != tc.wantSlug {
 						t.Fatalf("places=%+v want [%s]", res.Where.Places, tc.wantSlug)
+					}
+				} else {
+					if len(res.Where.Places) != 0 {
+						t.Fatalf("places=%+v want empty on degraded unstated", res.Where.Places)
+					}
+					if audit.DegradedReasons[WireDegradeUnalignedProject] != 1 {
+						t.Fatalf("DegradedReasons=%+v want %s=1", audit.DegradedReasons, WireDegradeUnalignedProject)
 					}
 				}
 				if audit.AlignedExact != tc.wantExact || audit.AlignedCoarsened != tc.wantCoarsened || audit.AlignedDegraded != tc.wantDegraded {
 					t.Fatalf("audit=%+v want exact=%d coarsened=%d degraded=%d", audit, tc.wantExact, tc.wantCoarsened, tc.wantDegraded)
-				}
-				if tc.wantDegraded > 0 && audit.DegradedReasons[WireDegradeUnalignedProject] != 1 {
-					t.Fatalf("DegradedReasons=%+v want %s=1", audit.DegradedReasons, WireDegradeUnalignedProject)
 				}
 			})
 		}

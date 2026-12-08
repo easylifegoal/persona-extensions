@@ -189,6 +189,7 @@ func (c *Curator) kbProjects(ctx context.Context) []entry.KBProject {
 				continue
 			}
 			p.Aliases = m.Aliases
+			p.Dirs = m.Dirs
 		}
 		out = append(out, p)
 	}

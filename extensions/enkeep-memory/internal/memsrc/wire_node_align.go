@@ -93,11 +93,11 @@ func BuildWirePlaceIndex(projects []entry.KBProject, projectDirs map[string][]st
 		idx.projectKeys[k] = slug
 	}
 	for _, pr := range projects {
-		slug := normalizeWirePlaceID(pr.ID)
-		if slug == "" {
-			slug = normalizeWirePlaceID(export.KBSlug(pr.Name))
+		slug := pr.ID
+		if strings.TrimSpace(slug) == "" {
+			slug = export.KBSlug(pr.Name)
 		}
-		if slug == "" {
+		if strings.TrimSpace(slug) == "" {
 			continue
 		}
 		candidates := []string{
@@ -114,19 +114,22 @@ func BuildWirePlaceIndex(projects []entry.KBProject, projectDirs map[string][]st
 			addProjectKey(c, slug)
 		}
 		var dirs []string
+		if len(pr.Dirs) > 0 {
+			dirs = append(dirs, pr.Dirs...)
+		}
 		if len(projectDirs) > 0 {
 			dirs = append(dirs, projectDirs[pr.ID]...)
-			if slug != pr.ID {
-				dirs = append(dirs, projectDirs[slug]...)
+			if normID := normalizeWirePlaceID(pr.ID); normID != "" && normID != pr.ID {
+				dirs = append(dirs, projectDirs[normID]...)
 			}
 		}
 		for _, d := range dirs {
-			cleaned := cleanWireDirPath(d)
-			if cleaned == "" {
+			dirPath := parseWireKBDirPath(d)
+			if dirPath == "" {
 				continue
 			}
-			addProjectKey(cleaned, slug)
-			if base := path.Base(cleaned); base != "" && base != "." && base != "/" {
+			addProjectKey(dirPath, slug)
+			if base := path.Base(dirPath); base != "" && base != "." && base != "/" {
 				addProjectKey(base, slug)
 			}
 		}
@@ -140,9 +143,9 @@ func BuildWirePlaceIndex(projects []entry.KBProject, projectDirs map[string][]st
 			}
 			idx.Sessions[nk] = WireSessionPlace{
 				Found:   v.Found,
-				Space:   normalizeWirePlaceID(v.Space),
-				Project: normalizeWirePlaceID(v.Project),
-				TodoID:  strings.TrimSpace(v.TodoID),
+				Space:   v.Space,
+				Project: v.Project,
+				TodoID:  v.TodoID,
 			}
 		}
 	}
@@ -154,8 +157,8 @@ func BuildWirePlaceIndex(projects []entry.KBProject, projectDirs map[string][]st
 				continue
 			}
 			idx.Conversations[nk] = WireConversationPlace{
-				Space:   normalizeWirePlaceID(v.Space),
-				Project: normalizeWirePlaceID(v.Project),
+				Space:   v.Space,
+				Project: v.Project,
 			}
 		}
 	}
@@ -163,17 +166,19 @@ func BuildWirePlaceIndex(projects []entry.KBProject, projectDirs map[string][]st
 	return idx
 }
 
-func cleanWireDirPath(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
+// parseWireKBDirPath mirrors the hub's kb.Engine.ProjectsForDir directory
+// format ("<machine>:<path>" or bare "<path>"), returning the path with
+// trailing slashes trimmed and no other rewriting.
+func parseWireKBDirPath(raw string) string {
+	_, p, ok := strings.Cut(raw, ":")
+	if !ok {
+		p = raw
+	}
+	p = strings.TrimRight(p, "/")
+	if strings.TrimSpace(p) == "" {
 		return ""
 	}
-	s = strings.ReplaceAll(s, "\\", "/")
-	s = path.Clean(s)
-	if s == "." || s == "/" {
-		return ""
-	}
-	return strings.TrimSuffix(s, "/")
+	return p
 }
 
 func normalizeWireSessionKey(raw string) string {
@@ -226,8 +231,8 @@ func (idx *WirePlaceIndex) LookupKBProject(raw string) (string, bool) {
 		return "", false
 	}
 	cands := []string{trimmed}
-	if cleaned := cleanWireDirPath(trimmed); cleaned != "" && cleaned != trimmed {
-		cands = append(cands, cleaned)
+	if dirPath := parseWireKBDirPath(trimmed); dirPath != "" && dirPath != trimmed {
+		cands = append(cands, dirPath)
 	}
 	stripped := stripWireProjectPrefix(trimmed)
 	if stripped != "" && stripped != trimmed {
@@ -519,7 +524,7 @@ func resolveProjectFromEvidence(rawProjectID string, backing []*entry.Entry, idx
 			}
 			if resolved == "" {
 				resolved = proj
-			} else if resolved != proj {
+			} else if normalizeWirePlaceID(resolved) != normalizeWirePlaceID(proj) {
 				return "", false, true
 			}
 		}
@@ -532,32 +537,30 @@ func resolveProjectFromEvidence(rawProjectID string, backing []*entry.Entry, idx
 
 // alignWirePlaceNode deterministically converts one extension-internal
 // WirePlace to Hub coordinates using idx and backing evidence. Never guesses on
-// ambiguity or conflict.
+// ambiguity or conflict, and never trims, lowercases, or collapses whitespace
+// on emitted place IDs (the hub's placeCoord owns normalization).
 func alignWirePlaceNode(node settle.WirePlace, backing []*entry.Entry, idx *WirePlaceIndex) (aligned settle.WirePlace, coarsened bool, ok bool, unalignedReason string) {
 	switch node.Kind {
 	case settle.WirePlaceSystem:
-		id := normalizeWirePlaceID(node.ID)
-		if id == "" {
+		if !validWirePlaceID(node.ID) {
 			return settle.WirePlace{}, false, false, WireDegradeUnalignedSpace
 		}
-		out := node
-		out.ID = id
-		return out, false, true, ""
+		return node, false, true, ""
 
 	case settle.WirePlaceSpace:
-		id := normalizeWirePlaceID(node.ID)
-		if id == "" {
+		if !validWirePlaceID(node.ID) {
 			return settle.WirePlace{}, false, false, WireDegradeUnalignedSpace
 		}
-		out := node
-		out.ID = id
-		return out, false, true, ""
+		return node, false, true, ""
 
 	case settle.WirePlaceTask:
-		raw := strings.TrimSpace(node.ID)
+		raw := node.ID
+		if raw == "" || !utf8.ValidString(raw) || strings.TrimSpace(raw) != raw || hasWireControlChar(raw) {
+			return settle.WirePlace{}, false, false, WireDegradeUnalignedTask
+		}
 		switch {
 		case strings.HasPrefix(raw, "chats/persona-"):
-			convID := strings.TrimSpace(strings.TrimPrefix(raw, "chats/persona-"))
+			convID := strings.TrimPrefix(raw, "chats/persona-")
 			if convID == "" {
 				return settle.WirePlace{}, false, false, WireDegradeUnalignedTask
 			}
@@ -571,7 +574,7 @@ func alignWirePlaceNode(node settle.WirePlace, backing []*entry.Entry, idx *Wire
 			return out, false, true, ""
 
 		case strings.HasPrefix(raw, "todos/"):
-			todoID := strings.TrimSpace(strings.TrimPrefix(raw, "todos/"))
+			todoID := strings.TrimPrefix(raw, "todos/")
 			if todoID == "" {
 				return settle.WirePlace{}, false, false, WireDegradeUnalignedTask
 			}
@@ -582,9 +585,7 @@ func alignWirePlaceNode(node settle.WirePlace, backing []*entry.Entry, idx *Wire
 		case strings.HasPrefix(raw, "agents/"):
 			rest := strings.TrimPrefix(raw, "agents/")
 			machine, session, hasSlash := strings.Cut(rest, "/")
-			machine = strings.TrimSpace(machine)
-			session = strings.TrimSpace(session)
-			if !hasSlash || machine == "" || session == "" {
+			if !hasSlash || strings.TrimSpace(machine) == "" || session == "" {
 				return settle.WirePlace{}, false, false, WireDegradeUnalignedTask
 			}
 			sp, found := idx.lookupSession(machine, session)
@@ -606,18 +607,21 @@ func alignWirePlaceNode(node settle.WirePlace, backing []*entry.Entry, idx *Wire
 		}
 
 	case settle.WirePlaceProject:
+		if !validWirePlaceID(node.ID) {
+			return settle.WirePlace{}, false, false, WireDegradeUnalignedProject
+		}
 		origNorm := normalizeWirePlaceID(node.ID)
 		if slug, found, conflict := resolveProjectFromEvidence(node.ID, backing, idx); conflict {
 			return settle.WirePlace{}, false, false, WireDegradeUnalignedProject
 		} else if found {
 			out := node
 			out.ID = slug
-			return out, origNorm != slug, true, ""
+			return out, origNorm != normalizeWirePlaceID(slug), true, ""
 		}
 		if slug, found := idx.LookupKBProject(node.ID); found {
 			out := node
 			out.ID = slug
-			return out, origNorm != slug, true, ""
+			return out, origNorm != normalizeWirePlaceID(slug), true, ""
 		}
 		return settle.WirePlace{}, false, false, WireDegradeUnalignedProject
 

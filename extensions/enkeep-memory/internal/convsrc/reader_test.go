@@ -245,3 +245,96 @@ func TestHubConversationsIncludesArchived(t *testing.T) {
 		t.Fatalf("conversations = %v, want %v (archived one must not be dropped)", ids, want)
 	}
 }
+
+func TestHubConversationPlacesAndLeaderGeometry(t *testing.T) {
+	at := func(h int) time.Time { return time.Date(2026, 11, 12, h, 0, 0, 0, time.UTC) }
+	var reqs []wire.AssistantConversationsParams
+	var msgCalls int
+
+	hub := hubFor(t, map[string]func(json.RawMessage) (any, error){
+		"assistant.conversations": func(raw json.RawMessage) (any, error) {
+			var p wire.AssistantConversationsParams
+			if err := json.Unmarshal(raw, &p); err != nil {
+				t.Fatal(err)
+			}
+			reqs = append(reqs, p)
+			if p.Offset == 0 {
+				next := 2
+				return map[string]any{
+					"items": []map[string]any{
+						{"id": "conv-main", "title": "Main", "main": true, "space": "should-clear", "project": "should-clear", "origin": "user", "updated": at(9)},
+						{"id": "conv-leader-1", "title": "SPACE:botanical Orchard Plan", "project": "Orchard-Alpha", "space": "should-clear", "origin": "spawned", "archived": true, "updated": at(10)},
+					},
+					"total":       4,
+					"next_offset": next,
+				}, nil
+			}
+			return map[string]any{
+				"items": []map[string]any{
+					{"id": "conv-space-1", "title": "Greenhouse Notes", "space": "Botanical", "origin": "extension", "updated": at(11)},
+					{"id": "conv-plain-1", "title": "General Chat", "origin": "user", "updated": at(12)},
+				},
+				"total": 4,
+			}, nil
+		},
+		"assistant.messages": func(json.RawMessage) (any, error) {
+			msgCalls++
+			return wire.AssistantMessagesResult{
+				Messages: []wire.AssistantMessage{
+					{Seq: 1, At: at(10), Role: wire.AssistantRoleUser, Text: "Review orchard irrigation schedule for next week."},
+				},
+			}, nil
+		},
+	})
+
+	places, err := (Hub{H: hub}).ConversationPlaces(context.Background(), time.Time{})
+	if err != nil {
+		t.Fatalf("ConversationPlaces: %v", err)
+	}
+	if msgCalls != 0 {
+		t.Fatalf("ConversationPlaces called assistant.messages %d times, want 0", msgCalls)
+	}
+	if len(reqs) != 2 {
+		t.Fatalf("pages requested = %d, want 2", len(reqs))
+	}
+	for i, req := range reqs {
+		if req.Since != ConversationPlacesDefaultSince || !req.IncludeArchived || req.Limit != 200 {
+			t.Fatalf("page %d params = %+v, want since=%q include_archived=true limit=200", i, req, ConversationPlacesDefaultSince)
+		}
+	}
+	if reqs[0].Offset != 0 || reqs[1].Offset != 2 {
+		t.Fatalf("offsets = [%d, %d], want [0, 2]", reqs[0].Offset, reqs[1].Offset)
+	}
+
+	wantPlaces := []ConversationPlace{
+		{ID: "conv-main", Main: true, Space: "", Project: ""},
+		{ID: "conv-leader-1", Main: false, Space: "", Project: "Orchard-Alpha"},
+		{ID: "conv-space-1", Main: false, Space: "Botanical", Project: ""},
+		{ID: "conv-plain-1", Main: false, Space: "", Project: ""},
+	}
+	if !slices.Equal(places, wantPlaces) {
+		t.Fatalf("places = %+v, want %+v", places, wantPlaces)
+	}
+
+	// Conversations also decodes Project for admitted direction-leader chats and
+	// never infers a space onto a direction leader even when the title carries SPACE:.
+	cs, err := (Hub{H: hub}).Conversations(context.Background(), time.Date(2026, 11, 12, 0, 0, 0, 0, time.UTC), time.Time{})
+	if err != nil {
+		t.Fatalf("Conversations: %v", err)
+	}
+	byID := map[string]Conversation{}
+	for _, c := range cs {
+		byID[c.ID] = c
+	}
+	leader, ok := byID["conv-leader-1"]
+	if !ok {
+		t.Fatalf("conv-leader-1 missing from Conversations: %+v", cs)
+	}
+	if leader.Space != "" || leader.Project != "Orchard-Alpha" {
+		t.Fatalf("leader conversation = %+v, want Space=\"\" Project=\"Orchard-Alpha\"", leader)
+	}
+	mainConv, ok := byID["conv-main"]
+	if !ok || !mainConv.Main || mainConv.Space != "" || mainConv.Project != "" {
+		t.Fatalf("main conversation = %+v, want Main=true Space=\"\" Project=\"\"", mainConv)
+	}
+}

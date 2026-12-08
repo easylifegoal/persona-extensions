@@ -1,5 +1,13 @@
 # enkeep-memory changelog
 
+## 0.7.18
+
+- **Deterministic wire node-ID alignment and grade-aware disposal on `memory.entries`.**
+  - Add a pure deterministic coordinate aligner (`internal/memsrc/wire_node_align.go`) backed by an immutable `WirePlaceIndex` (exact conflict-poisoned KB project index without substring matching, `system="persona"`, `space` slug preserving `{system:persona}` main-conversation provenance and `{space:main}` explicit exclusion, bare conversation/todo `task` IDs, two-tier evidence + KB `project` alignment, and same-set deduplication with user-grade inheritance and cross-set collision detection) without mutating emitted place IDs.
+  - Unify all Hub pre-check and coordinate alignment failures through the single `resolveWireWhereIssue` disposal function with user-grade vs reading-grade separation (user-grade exclusions, reinclusions, dropped exclusions, and user×user collisions omit the entry whole with entry ID recorded; reading-grade failures widen cleanly with zero orphan `reincluded` nodes) and expose `aligned_exact`, `aligned_coarsened`, `aligned_degraded`, `aligned_no_send`, and `aligned_no_send_ids` on `WireApplicabilityAudit` and `exit-audit`.
+  - Decode KB project `dirs` (`<machine>:<path>`) through `kbsrc.Meta`, `entry.KBProject`, `store.ReadProjection`, and `curate/exits.go`; decode optional `space` and `project` on `assistant.conversations` (`internal/convsrc/reader.go`) preserving direction-leader `space=""` geometry and paging with `include_archived=true`, `limit=200`, and fixed early `ConversationPlacesDefaultSince`.
+  - Add a lightweight atomic sidecar (`wire-places-cache.json`) with singleflight async refresh on startup, `Publish`, and `kb.changed(projects)` (`wire_places_cache.go`) plus read-only loading in `exit-audit`, discarding any corrupt, truncated, or expired sidecar wholesale and leaving a read-only `WireSessionPlacesFetcher` extension point defaulting to unavailable until the hub exposes batch session-place lookup.
+
 ## 0.7.17
 
 - **Optional wire applicability triples on `memory.entries` behind capability- and reader-gated `wire_applicability` switch (default off).**

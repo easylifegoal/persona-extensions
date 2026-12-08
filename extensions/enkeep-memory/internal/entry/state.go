@@ -211,11 +211,12 @@ type Exits struct {
 	Projects []KBProject `json:"projects,omitempty"`
 }
 
-// KBProject is a knowledge-base project as exit D matches entries to it.
+// KBProject is a knowledge-base project as exit D and wire coordinate alignment match entries to it.
 type KBProject struct {
 	ID      string   `json:"id"`
 	Name    string   `json:"name"`
 	Aliases []string `json:"aliases,omitempty"`
+	Dirs    []string `json:"dirs,omitempty"`
 }
 
 // Adoption is the hub's answer on one exit.

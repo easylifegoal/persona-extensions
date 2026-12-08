@@ -213,6 +213,10 @@ var exitAuditWireHubPage = func(st *store.State, extras []memsrc.Extra, p memsrc
 // the shared offline extras, the applicability correction log, and the assumed
 // Hub capability list.
 func exitAuditWireApplicability(st *store.State, extras []memsrc.Extra, today string, room int, mode string, log []settle.ApplicabilityLogEvent, groupOf func(string) string, hubCaps []string) (*exitaudit.WireAssumptions, *memsrc.WireApplicabilityAudit) {
+	return exitAuditWireApplicabilityWithPlaces(st, extras, today, room, mode, log, groupOf, hubCaps, nil)
+}
+
+func exitAuditWireApplicabilityWithPlaces(st *store.State, extras []memsrc.Extra, today string, room int, mode string, log []settle.ApplicabilityLogEvent, groupOf func(string) string, hubCaps []string, sidecar *wirePlacesSidecar) (*exitaudit.WireAssumptions, *memsrc.WireApplicabilityAudit) {
 	if !memsrc.HubSupportsWireApplicability(hubCaps) {
 		assumptions, audit, _ := exitaudit.ResolveWireEvaluation(hubCaps, nil, nil)
 		return assumptions, audit
@@ -262,6 +266,12 @@ func exitAuditWireApplicability(st *store.State, extras []memsrc.Extra, today st
 	if st != nil && st.Exits != nil {
 		projects = st.Exits.Projects
 	}
+	var sessions map[string]memsrc.WireSessionPlace
+	var conversations map[string]memsrc.WireConversationPlace
+	if sidecar != nil {
+		sessions = sidecar.Sessions
+		conversations = sidecar.Conversations
+	}
 	_, counts, err := exitAuditWireHubPage(st, extras, memsrc.Params{
 		Contribution:      memorySourceID,
 		Limit:             1,
@@ -274,7 +284,7 @@ func exitAuditWireApplicability(st *store.State, extras []memsrc.Extra, today st
 			KnownProjects: exitAuditKnownProjects(st),
 		},
 		WireReader:     reader,
-		WirePlaceIndex: memsrc.BuildWirePlaceIndex(projects, nil, nil, nil),
+		WirePlaceIndex: memsrc.BuildWirePlaceIndex(projects, nil, sessions, conversations),
 	})
 	assumptions, audit, _ := exitaudit.ResolveWireEvaluation(hubCaps, counts.WireAudit, err)
 	return assumptions, audit
@@ -339,7 +349,12 @@ func runExitAudit(o exitAuditOpts) (*exitaudit.Report, error) {
 		return nil, err
 	}
 	entries := exitAuditEntries(st, cands, files, log)
-	wireAssumptions, wireAudit := exitAuditWireApplicability(st, extras, today, room, mode, log, exitAuditGroupOf, wireHubCaps)
+	auditRefTime := time.Now().UTC()
+	if parsedDay, perr := time.Parse("2006-01-02", today); perr == nil {
+		auditRefTime = parsedDay.Add(24 * time.Hour)
+	}
+	wirePlaces, _ := loadWirePlacesSidecarAt(dir, auditRefTime)
+	wireAssumptions, wireAudit := exitAuditWireApplicabilityWithPlaces(st, extras, today, room, mode, log, exitAuditGroupOf, wireHubCaps, wirePlaces)
 	facts := settle.SessionFacts{
 		Place:            settle.Place{System: settle.SystemPersona},
 		MainConversation: true,

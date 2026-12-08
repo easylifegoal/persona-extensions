@@ -21,7 +21,9 @@ type Conversation struct {
 	Title   string
 	Updated time.Time // its last activity
 	Origin  string    // hub conversation origin: user, channel, extension, spawned, task…
-	Space   string    // assistant space slug ("": main space, "health", "finance"…)
+	Main    bool      // true for the main conversation
+	Space   string    // non-main space slug ("": main conversation, main space, or direction leader)
+	Project string    // bound KB project slug of a direction-leader conversation ("" elsewhere)
 }
 
 // Reader is where the conversations come from: the hub (assistant.read, nwverse/persona#1292) or, offline, a copy of
@@ -123,10 +125,13 @@ func (s *Source) SpaceOf(chatID string) string {
 	return ""
 }
 
-// hubConversation mirrors wire.AssistantConversation while capturing optional space metadata that newer hubs emit.
+// hubConversation is the single pre-SDK adapter for wire.AssistantConversation
+// capturing the optional space and project coordinates added on newer hubs
+// until sdk/go/wire/wire_gen.go carries them directly.
 type hubConversation struct {
 	wire.AssistantConversation
 	Space       string `json:"space,omitempty"`
+	Project     string `json:"project,omitempty"`
 	OriginSpace string `json:"origin_space,omitempty"`
 }
 
@@ -135,6 +140,25 @@ type hubConversationsResult struct {
 	Total      int               `json:"total"`
 	NextOffset *int              `json:"next_offset,omitempty"`
 }
+
+// ConversationPlace holds the hub's authoritative space and bound project slug
+// for one assistant conversation returned by assistant.conversations.
+type ConversationPlace struct {
+	ID      string
+	Main    bool
+	Space   string
+	Project string
+}
+
+// ConversationPlacesDefaultSince is the fixed early RFC 3339 lower bound
+// passed to assistant.conversations (with include_archived=true and limit=200
+// pagination) because the hub requires a non-empty RFC 3339 since parameter
+// even when scanning archived historical conversations for wire alignment.
+const ConversationPlacesDefaultSince = "2020-01-01T00:00:00Z"
+
+// maxConversationPlacePages bounds assistant.conversations pagination during
+// coordinate-cache refreshes so an unexpected next_offset cannot loop forever.
+const maxConversationPlacePages = 200
 
 // Hub reads the conversations with assistant.conversations and assistant.messages (scope assistant.read).
 type Hub struct{ H *ext.Hub }
@@ -156,7 +180,18 @@ func (h Hub) Conversations(ctx context.Context, since, until time.Time) ([]Conve
 			if c.Updated.Before(since) {
 				continue
 			}
-			space := firstSpace(c.Space, c.OriginSpace, InferSpace(c.ID, c.Title))
+			project := strings.TrimSpace(c.Project)
+			var space string
+			switch {
+			case c.Main:
+				space, project = "", ""
+			case project != "":
+				// Direction-leader conversations have an empty space coordinate even
+				// when they plan work for a space.
+				space = ""
+			default:
+				space = firstSpace(c.Space, c.OriginSpace, InferSpace(c.ID, c.Title))
+			}
 			switch {
 			case UserOrigin(c.Origin):
 				// User-opened main, channel, or space-extension conversation.
@@ -185,13 +220,69 @@ func (h Hub) Conversations(ctx context.Context, since, until time.Time) ([]Conve
 			default:
 				continue
 			}
-			out = append(out, Conversation{ID: c.ID, Title: c.Title, Updated: c.Updated, Origin: c.Origin, Space: space})
+			out = append(out, Conversation{ID: c.ID, Title: c.Title, Updated: c.Updated, Origin: c.Origin, Main: c.Main, Space: space, Project: project})
 		}
 		if r.NextOffset == nil || *r.NextOffset <= p.Offset {
 			return out, nil
 		}
 		p.Offset = *r.NextOffset
 	}
+}
+
+// ConversationPlaces pages assistant.conversations (with include_archived=true
+// and limit=200) from since without fetching message bodies, returning the
+// hub's authoritative space and project coordinates verbatim for wire node-ID
+// alignment (no trimming, lowercasing, or whitespace rewriting).
+func (h Hub) ConversationPlaces(ctx context.Context, since time.Time) ([]ConversationPlace, error) {
+	if h.H == nil {
+		return nil, ErrNoAccess
+	}
+	sinceStr := ConversationPlacesDefaultSince
+	if !since.IsZero() {
+		sinceStr = since.UTC().Format(time.RFC3339)
+	}
+	p := wire.AssistantConversationsParams{
+		Since:           sinceStr,
+		Limit:           200,
+		IncludeArchived: true,
+	}
+	seen := make(map[string]bool)
+	var out []ConversationPlace
+	for page := 0; page < maxConversationPlacePages; page++ {
+		var r hubConversationsResult
+		if err := h.H.Call(ctx, "assistant.conversations", p, &r); err != nil {
+			return out, mapErr(err)
+		}
+		for _, c := range r.Items {
+			id := c.ID
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			project := c.Project
+			space := c.Space
+			if space == "" {
+				space = c.OriginSpace
+			}
+			if c.Main {
+				space, project = "", ""
+			} else if project != "" {
+				// Direction-leader conversations always keep space empty.
+				space = ""
+			}
+			out = append(out, ConversationPlace{
+				ID:      id,
+				Main:    c.Main,
+				Space:   space,
+				Project: project,
+			})
+		}
+		if r.NextOffset == nil || *r.NextOffset <= p.Offset {
+			return out, nil
+		}
+		p.Offset = *r.NextOffset
+	}
+	return out, nil
 }
 
 // maxPages bounds one conversation-day's reading: a page can be empty after a long stretch of tool work, so the

@@ -163,6 +163,9 @@ type app struct {
 	histSeams *historyRunSeams
 	// dailyBackoff tracks per-day consecutive non-paused daily failure backoff under a.mu (0.7.8).
 	dailyBackoff map[string]dailyBackoffState
+	// wirePlaces keeps the persisted wire-places-cache.json copy and singleflight
+	// async refresher for WirePlaceIndex snapshots (wire_places_cache.go).
+	wirePlaces wirePlacesState
 }
 
 const (
@@ -274,10 +277,12 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 		}
 		a.seedPortraitAtStart(st.S, st.Dir)
 	}
+	a.openWirePlaces(st.Dir, st.S)
 	a.c.Publish()
 	st.Unlock()
 	memguard.Reclaim("startup")
 	if !a.readOnly {
+		a.scheduleWirePlacesRefresh("startup", false)
 		go a.applyMarks(context.WithoutCancel(ctx)) // marks a pass's run left queued when the process stopped
 		a.scheduleLiveDeltaDrain()                  // replay any un-drained live-delta.jsonl left by a prior crash
 		go a.applyReruns()                          // rerun requests a pass's run left queued when the process stopped
@@ -361,6 +366,8 @@ func (a *app) Close() {
 	}
 	a.deltaDrainMu.Unlock()
 
+	a.closeWirePlaces()
+
 	a.pubWG.Wait()
 	a.warmWG.Wait()
 	a.forgetWG.Wait()
@@ -369,6 +376,7 @@ func (a *app) Close() {
 	a.idleReclaimWG.Wait()
 	a.rbJobsWG.Wait()
 	a.deltaDrainWG.Wait()
+	a.waitWirePlaces()
 	if a.c != nil && a.c.St != nil {
 		_ = a.c.St.Close()
 	}
@@ -1593,6 +1601,9 @@ func (a *app) event(ctx context.Context, method string, params json.RawMessage) 
 					reason = "kb.changed:" + reason
 				}
 				a.markRecordingDirty(strings.TrimSpace(e.ID), reason)
+			}
+			if kind == "projects" || kind == "project" {
+				a.scheduleWirePlacesRefresh("kb.changed:projects", true)
 			}
 			// H2 History Lane: durable chats message-change hint. Disabled by default and
 			// fully best-effort; the watermark/fingerprint reconciliation is authoritative.
