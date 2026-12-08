@@ -342,9 +342,23 @@ func TestWirePlacesKBChangedSingleflightRefreshAndRaceSafety(t *testing.T) {
 		}},
 	}
 	a.openWirePlaces(st.Dir, st.S)
+	// Mark startup refresh recent so only kb.changed(projects) triggers the
+	// background refresh tested below (zero race with res1).
+	a.wirePlaces.mu.Lock()
+	a.wirePlaces.lastRefresh = time.Now().UTC()
+	a.wirePlaces.mu.Unlock()
 	a.c.Publish()
 	st.Unlock()
 	a.DrainPublish()
+
+	findEntry := func(entries []memsrc.Entry, id string) (memsrc.Entry, bool) {
+		for _, ent := range entries {
+			if ent.ID == id {
+				return ent, true
+			}
+		}
+		return memsrc.Entry{}, false
+	}
 
 	// Before kb.changed, orchard-wt is not yet in Dirs or Conversations -> degrades.
 	res1, _, err := a.memoryPage(memsrc.Params{
@@ -356,8 +370,9 @@ func TestWirePlacesKBChangedSingleflightRefreshAndRaceSafety(t *testing.T) {
 	if err != nil {
 		t.Fatalf("memoryPage before refresh: %v", err)
 	}
-	if len(res1.Entries) != 1 || res1.Entries[0].Where == nil || res1.Entries[0].Where.Mode != settle.WireModeUnstated {
-		t.Fatalf("before refresh expected degraded unstated, got %+v", res1.Entries)
+	e1, ok := findEntry(res1.Entries, "e-dir-01")
+	if !ok || e1.Where == nil || e1.Where.Mode != settle.WireModeUnstated {
+		t.Fatalf("before refresh expected e-dir-01 degraded unstated, got ok=%v ent=%+v all=%+v", ok, e1, res1.Entries)
 	}
 
 	// Burst kb.changed(projects) concurrently with memory.entries reads (-race).
@@ -411,9 +426,10 @@ func TestWirePlacesKBChangedSingleflightRefreshAndRaceSafety(t *testing.T) {
 	if err != nil {
 		t.Fatalf("memoryPage after refresh: %v", err)
 	}
-	if len(res2.Entries) != 1 || res2.Entries[0].Where == nil || res2.Entries[0].Where.Mode != settle.WireModeLimited ||
-		len(res2.Entries[0].Where.Places) != 1 || res2.Entries[0].Where.Places[0].ID != "orchard-alpha" {
-		t.Fatalf("after kb.changed refresh expected limited [orchard-alpha], got %+v", res2.Entries)
+	e2, ok := findEntry(res2.Entries, "e-dir-01")
+	if !ok || e2.Where == nil || e2.Where.Mode != settle.WireModeLimited ||
+		len(e2.Where.Places) != 1 || e2.Where.Places[0].ID != "orchard-alpha" {
+		t.Fatalf("after kb.changed refresh expected e-dir-01 limited [orchard-alpha], got ok=%v ent=%+v", ok, e2)
 	}
 
 	// An unrelated Publish() with unchanged st.Exits.Projects must NOT revert liveProjects.

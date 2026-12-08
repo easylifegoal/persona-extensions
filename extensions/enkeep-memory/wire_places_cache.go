@@ -353,13 +353,14 @@ func (a *app) openWirePlaces(dir string, st *store.State) {
 	a.setWirePlaceIndex(idx)
 }
 
-// syncWirePlaceIndexForState updates the published immutable WirePlaceIndex
-// whenever st.Exits.Projects changes (such as after a daily compile), drops
-// any sidecar data that has crossed wirePlacesSidecarMaxAge, and schedules an
-// async sidecar refresh if the cached hub coordinates are due for refresh.
-func (a *app) syncWirePlaceIndexForState(st *store.State) {
-	if a == nil || st == nil || a.isClosed() {
-		return
+// syncWirePlaceIndexProjectsSync synchronously updates the published immutable
+// WirePlaceIndex whenever st.Exits.Projects changes (such as inside onPublish).
+// Pure in-memory (leaf mutex only; zero disk I/O, zero RPCs, safe while the
+// caller holds c.St.Lock()) so memory.entries never observes a stale
+// WirePlaceIndex during the async onPublish debounce window.
+func (a *app) syncWirePlaceIndexProjectsSync(st *store.State) bool {
+	if a == nil || st == nil {
+		return false
 	}
 	var stateProjects []entry.KBProject
 	if st.Exits != nil {
@@ -367,12 +368,11 @@ func (a *app) syncWirePlaceIndexForState(st *store.State) {
 	}
 	stateHash := fingerprintKBProjects(stateProjects)
 	now := time.Now().UTC()
-	active, _ := a.wireApplicabilityFlags()
 
 	a.wirePlaces.mu.Lock()
 	if a.wirePlaces.closed {
 		a.wirePlaces.mu.Unlock()
-		return
+		return false
 	}
 	if a.wirePlaces.cache == nil || a.wirePlaces.cache.isExpired(now) {
 		a.wirePlaces.cache = emptyWirePlacesSidecar()
@@ -386,15 +386,34 @@ func (a *app) syncWirePlaceIndexForState(st *store.State) {
 		effectiveProjects = cloneKBProjects(a.wirePlaces.liveProjects)
 	}
 	sc := cloneWirePlacesSidecar(a.wirePlaces.cache)
-	shouldRefresh := active && !a.readOnly && (a.hub != nil || a.wirePlaces.fetchConvs != nil || a.wirePlaces.sessionFetcher != nil) &&
-		(a.wirePlaces.lastRefresh.IsZero() || now.Sub(a.wirePlaces.lastRefresh) >= wirePlacesRefreshTTL)
 	a.wirePlaces.mu.Unlock()
 
 	idx := memsrc.BuildWirePlaceIndex(effectiveProjects, nil, sc.Sessions, sc.Conversations)
 	if prev := a.wirePlaceIndexSnapshot(); prev == nil || prev.Version != idx.Version {
 		a.setWirePlaceIndex(idx)
+		return true
+	}
+	return false
+}
+
+// syncWirePlaceIndexForState updates the published immutable WirePlaceIndex
+// whenever st.Exits.Projects changes (such as after a daily compile), drops
+// any sidecar data that has crossed wirePlacesSidecarMaxAge, and schedules an
+// async sidecar refresh if the cached hub coordinates are due for refresh.
+func (a *app) syncWirePlaceIndexForState(st *store.State) {
+	if a == nil || st == nil || a.isClosed() {
+		return
+	}
+	if a.syncWirePlaceIndexProjectsSync(st) {
 		a.invalidateMemoryCaches()
 	}
+	now := time.Now().UTC()
+	active, _ := a.wireApplicabilityFlags()
+	a.wirePlaces.mu.Lock()
+	shouldRefresh := !a.wirePlaces.closed && active && !a.readOnly &&
+		(a.hub != nil || a.wirePlaces.fetchConvs != nil || a.wirePlaces.sessionFetcher != nil) &&
+		(a.wirePlaces.lastRefresh.IsZero() || now.Sub(a.wirePlaces.lastRefresh) >= wirePlacesRefreshTTL)
+	a.wirePlaces.mu.Unlock()
 	if shouldRefresh {
 		a.scheduleWirePlacesRefresh("publish", false)
 	}

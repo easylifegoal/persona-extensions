@@ -69,6 +69,7 @@ func (a *app) openOverview(dir string) {
 // c.St.Lock()) and enqueues the heavy ledger/overview/portrait/pool refresh into a lock-free, debounced,
 // singleflight background worker keeping only the latest published snapshot.
 func (a *app) onPublish(st *store.State) {
+	a.syncWirePlaceIndexProjectsSync(st)
 	a.invalidateMemoryCaches()
 	if a == nil || st == nil {
 		return
