@@ -231,7 +231,7 @@ func TestWirePlaceVectorsProvenance(t *testing.T) {
 			Day:    "2026-08-10",
 		}},
 	}
-	rMain := settle.ReadEntryClaims(eMain, settle.ClaimsContext{ID: eMain.ID})
+	rMain := settle.ReadEntryClaims(eMain, nil, entry.ClaimBirthChannel(eMain), settle.ClaimsContext{ID: eMain.ID})
 	var audit WireApplicabilityAudit
 	res := foldReadingForWire(eMain.ID, rMain, nil, []*entry.Entry{eMain}, WireFoldOptions{
 		Now:           now,

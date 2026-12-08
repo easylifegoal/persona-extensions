@@ -132,37 +132,45 @@ func TestDefaultUnavailableSessionPlacesFetcherConservativePath(t *testing.T) {
 	}
 	byID := map[string][]settle.ClaimsCorrection{
 		"e-sess-user-excl": {{
-			Event: settle.ApplicabilityLogEvent{
+			Event: settle.ApplicabilityCorrection{
 				ID:         "corr-sess-excl-1",
-				Kind:       settle.LogNotHere,
+				At:         "2026-08-12",
+				Type:       settle.ApplicabilityNotHere,
+				Dimension:  settle.CorrectionDimensionPlace,
 				DirectUser: true,
-				Place:      settle.Place{System: settle.SystemPersona, Task: "agents/mac-north/sess-1"},
+				Place:      &settle.Place{System: settle.SystemPersona, Task: "agents/mac-north/sess-1"},
 			},
 		}},
 		"e-sess-user-reinc": {
 			{
-				Event: settle.ApplicabilityLogEvent{
+				Event: settle.ApplicabilityCorrection{
 					ID:         "corr-sess-reinc-parent",
-					Kind:       settle.LogNotHere,
+					At:         "2026-08-11",
+					Type:       settle.ApplicabilityNotHere,
+					Dimension:  settle.CorrectionDimensionPlace,
 					DirectUser: true,
-					Place:      settle.Place{System: settle.SystemPersona, Project: "orchard-alpha"},
+					Place:      &settle.Place{System: settle.SystemPersona, Project: "orchard-alpha"},
 				},
 			},
 			{
-				Event: settle.ApplicabilityLogEvent{
+				Event: settle.ApplicabilityCorrection{
 					ID:         "corr-sess-reinc-child",
-					Kind:       settle.LogHereToo,
+					At:         "2026-08-12",
+					Type:       settle.ApplicabilityHereToo,
+					Dimension:  settle.CorrectionDimensionPlace,
 					DirectUser: true,
-					Place:      settle.Place{System: settle.SystemPersona, Project: "orchard-alpha", Task: "agents/mac-north/sess-2"},
+					Place:      &settle.Place{System: settle.SystemPersona, Project: "orchard-alpha", Task: "agents/mac-north/sess-2"},
 				},
 			},
 		},
 		"e-sess-proj-excl": {{
-			Event: settle.ApplicabilityLogEvent{
+			Event: settle.ApplicabilityCorrection{
 				ID:         "corr-sess-proj-1",
-				Kind:       settle.LogNotHere,
+				At:         "2026-08-12",
+				Type:       settle.ApplicabilityNotHere,
+				Dimension:  settle.CorrectionDimensionPlace,
 				DirectUser: true,
-				Place:      settle.Place{System: settle.SystemPersona, Project: "unlisted-worktree"},
+				Place:      &settle.Place{System: settle.SystemPersona, Project: "unlisted-worktree"},
 			},
 		}},
 	}
