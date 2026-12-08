@@ -555,7 +555,7 @@ func alignWirePlaceNode(node settle.WirePlace, backing []*entry.Entry, idx *Wire
 
 	case settle.WirePlaceTask:
 		raw := node.ID
-		if raw == "" || !utf8.ValidString(raw) || strings.TrimSpace(raw) != raw || hasWireControlChar(raw) {
+		if raw == "" || !utf8.ValidString(raw) || strings.TrimSpace(raw) == "" || hasWireControlChar(raw) {
 			return settle.WirePlace{}, false, false, WireDegradeUnalignedTask
 		}
 		switch {

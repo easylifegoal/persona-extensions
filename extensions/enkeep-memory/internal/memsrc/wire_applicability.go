@@ -46,9 +46,8 @@ func HubSupportsWireReincluded(caps []string) bool {
 //   - where.mode / who.mode / when.mode: closed enum {limited, any, unstated}
 //   - where.places / where.excluded / where.reincluded: each len <= 32
 //   - place.kind: closed enum {system, space, project, task}
-//   - place.id: opaque string; valid UTF-8, 1..128 runes, not empty or
-//     whitespace-only, no Unicode control characters (Cc), and (conservatively
-//     while the hub reconciles schema vs runtime) no leading/trailing whitespace
+//   - place.id: opaque string; valid UTF-8, 1..128 runes, at least one
+//     non-whitespace character, and no Unicode control characters (Cc)
 //   - place.name: utf8.RuneCountInString <= 128
 //   - who.executors: len <= 4, each in closed enum {main, leader, worker, background}
 //   - when.start / when.end.date: empty or real calendar date matching YYYY, YYYY-MM, or YYYY-MM-DD
@@ -1708,8 +1707,8 @@ func cloneWireWhen(in settle.WireWhen) *settle.WireWhen {
 //   - where: mode in {limited, any, unstated}; len(places)<=32, len(excluded)<=32,
 //     len(reincluded)<=32; each place has kind in {system, space, project, task},
 //     opaque id (valid UTF-8, 1..128 runes, not empty or whitespace-only, no
-//     control characters, no leading/trailing whitespace, counted separately by
-//     task/project/other kind), and rune count of name <= 128.
+//     control characters, counted separately by task/project/other kind), and
+//     rune count of name <= 128.
 //   - who: mode in {limited, any, unstated}; len(executors)<=4; each executor
 //     in {main, leader, worker, background}.
 //   - when: mode in {limited, any, unstated}; start empty or a real calendar
@@ -1803,20 +1802,13 @@ func hasWireControlChar(s string) bool {
 	return false
 }
 
-// validWirePlaceID checks Hub's opaque MemoryPlaceID rule: valid UTF-8,
-// 1..128 Unicode code points before normalization, not empty or
-// whitespace-only, and no Unicode control characters (Cc).
-//
-// Conservative check pending platform schema finalization: while the hub's
-// memory.schema.json pattern rejects leading whitespace whereas its Go
-// placeIDOK accepts it, IDs with leading or trailing whitespace are treated as
-// pre-check failures here so they route through resolveWireWhereIssue without
-// mutating IDs on the extension side.
+// validWirePlaceID matches Hub's opaque MemoryPlaceID rule (placeIDOK and
+// memory.schema.json): valid UTF-8, 1..128 Unicode code points before
+// normalization, at least one non-whitespace character, and no Unicode control
+// characters (Cc). Leading and trailing whitespace are allowed and emitted
+// verbatim; the hub's placeCoord owns normalization.
 func validWirePlaceID(s string) bool {
 	if s == "" || !utf8.ValidString(s) || utf8.RuneCountInString(s) > wirePlaceIDMax || strings.TrimSpace(s) == "" {
-		return false
-	}
-	if strings.TrimSpace(s) != s {
 		return false
 	}
 	return !hasWireControlChar(s)
