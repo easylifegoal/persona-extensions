@@ -226,9 +226,10 @@ func TestWirePlaceVectorsProvenance(t *testing.T) {
 		First:  "2026-08-01",
 		Last:   "2026-08-10",
 		Evidence: []entry.Evidence{{
-			Source: entry.SrcAssistant,
-			Ref:    "chats/persona-conv-main",
-			Day:    "2026-08-10",
+			Source:       entry.SrcAssistant,
+			Ref:          "chats/persona-conv-main",
+			Day:          "2026-08-10",
+			SessionClass: entry.SessionDirectHuman,
 		}},
 	}
 	rMain := settle.ReadEntryClaims(eMain, nil, entry.ClaimBirthChannel(eMain), settle.ClaimsContext{ID: eMain.ID})

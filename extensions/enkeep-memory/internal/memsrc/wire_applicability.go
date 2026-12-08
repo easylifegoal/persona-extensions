@@ -952,11 +952,6 @@ func whereHasUserGradeExclusion(where *settle.WireWhere, meta wireWhereGradeMeta
 			return true
 		}
 	}
-	for _, r := range where.Reincluded {
-		if !meta.isReadingReincluded(wirePlaceKey(r)) {
-			return true
-		}
-	}
 	return false
 }
 

@@ -367,6 +367,7 @@ func (a *app) syncWirePlaceIndexForState(st *store.State) {
 	}
 	stateHash := fingerprintKBProjects(stateProjects)
 	now := time.Now().UTC()
+	active, _ := a.wireApplicabilityFlags()
 
 	a.wirePlaces.mu.Lock()
 	if a.wirePlaces.closed {
@@ -385,7 +386,7 @@ func (a *app) syncWirePlaceIndexForState(st *store.State) {
 		effectiveProjects = cloneKBProjects(a.wirePlaces.liveProjects)
 	}
 	sc := cloneWirePlacesSidecar(a.wirePlaces.cache)
-	shouldRefresh := !a.readOnly && (a.hub != nil || a.wirePlaces.fetchConvs != nil || a.wirePlaces.sessionFetcher != nil) &&
+	shouldRefresh := active && !a.readOnly && (a.hub != nil || a.wirePlaces.fetchConvs != nil || a.wirePlaces.sessionFetcher != nil) &&
 		(a.wirePlaces.lastRefresh.IsZero() || now.Sub(a.wirePlaces.lastRefresh) >= wirePlacesRefreshTTL)
 	a.wirePlaces.mu.Unlock()
 
@@ -404,6 +405,11 @@ func (a *app) syncWirePlaceIndexForState(st *store.State) {
 // block the memory.entries read path.
 func (a *app) scheduleWirePlacesRefresh(_ string, refreshKB bool) {
 	if a == nil || a.readOnly {
+		return
+	}
+	// Do not issue background hub coordinate RPCs while wire_applicability is
+	// inactive (disabled by default or unsupported by the hub).
+	if active, _ := a.wireApplicabilityFlags(); !active {
 		return
 	}
 	a.wirePlaces.mu.Lock()

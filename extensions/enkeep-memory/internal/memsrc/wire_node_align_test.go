@@ -847,8 +847,8 @@ func TestResolveWireWhereIssuePreCheckAndDroppedExclusionsByGrade(t *testing.T) 
 			t.Fatalf("auditRead = %+v", auditRead)
 		}
 
-		// User-grade exclusion dropped because reading-grade widening sat below it -> MUST NoSend!
-		eUserDropped := makeGlobal("e-drop-user-by-read-widen")
+		// User-grade exclusion dropped because user-grade reopening sat below it while Hub lacks reincluded -> MUST NoSend!
+		eUserDropped := makeGlobal("e-drop-user-by-user-reopen")
 		userDropCorrs := []settle.ClaimsCorrection{
 			{
 				Event: settle.ApplicabilityCorrection{
@@ -861,11 +861,12 @@ func TestResolveWireWhereIssuePreCheckAndDroppedExclusionsByGrade(t *testing.T) 
 			},
 			{
 				Event: settle.ApplicabilityCorrection{
-					ID: "c-r-reinc2", At: "2026-08-06", Type: settle.ApplicabilityHereToo,
-					Dimension: settle.CorrectionDimensionPlace,
-					Place:     &settle.Place{System: settle.SystemPersona, Space: "botanical", Project: "orchard-alpha"},
+					ID: "c-u-reinc2", At: "2026-08-06", Type: settle.ApplicabilityHereToo,
+					Dimension:  settle.CorrectionDimensionPlace,
+					Place:      &settle.Place{System: settle.SystemPersona, Space: "botanical", Project: "orchard-alpha"},
+					DirectUser: true,
 				},
-				Reading: true,
+				Reading: false,
 			},
 		}
 		var auditUserDrop WireApplicabilityAudit
@@ -875,7 +876,7 @@ func TestResolveWireWhereIssuePreCheckAndDroppedExclusionsByGrade(t *testing.T) 
 			Reader:        testPerEntryWireReader(map[string][]settle.ClaimsCorrection{eUserDropped.ID: userDropCorrs}),
 		}, &auditUserDrop)
 		if !resUserDrop.NoSend || auditUserDrop.NoSendReasons[WireNoSendExclusionNotExpressible] != 1 {
-			t.Fatalf("user-grade exclusion dropped by reading widening must NoSend, got res=%+v audit=%+v", resUserDrop, auditUserDrop)
+			t.Fatalf("dropped user-grade exclusion when hub lacks reincluded must NoSend, got res=%+v audit=%+v", resUserDrop, auditUserDrop)
 		}
 
 		// User-grade exclusion on storage survives while reading-grade exclusion on kitchen is dropped -> emits with storage excluded!
