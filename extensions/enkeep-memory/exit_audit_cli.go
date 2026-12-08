@@ -258,6 +258,10 @@ func exitAuditWireApplicability(st *store.State, extras []memsrc.Extra, today st
 			PerEntryCorrections: true,
 		}
 	}
+	var projects []entry.KBProject
+	if st != nil && st.Exits != nil {
+		projects = st.Exits.Projects
+	}
 	_, counts, err := exitAuditWireHubPage(st, extras, memsrc.Params{
 		Contribution:      memorySourceID,
 		Limit:             1,
@@ -269,7 +273,8 @@ func exitAuditWireApplicability(st *store.State, extras []memsrc.Extra, today st
 		WireBase: memsrc.WireReadingBase{
 			KnownProjects: exitAuditKnownProjects(st),
 		},
-		WireReader: reader,
+		WireReader:     reader,
+		WirePlaceIndex: memsrc.BuildWirePlaceIndex(projects, nil, nil, nil),
 	})
 	assumptions, audit, _ := exitaudit.ResolveWireEvaluation(hubCaps, counts.WireAudit, err)
 	return assumptions, audit

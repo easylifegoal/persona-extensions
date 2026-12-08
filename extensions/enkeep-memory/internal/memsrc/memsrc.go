@@ -141,6 +141,12 @@ type Params struct {
 	// WireReaderKey optionally identifies a deterministic non-nil WireReader in the
 	// snapshot pool cache key. Wire-invisible (json:"-").
 	WireReaderKey string `json:"-"`
+	// WirePlaceIndex optionally supplies the immutable deterministic coordinate
+	// alignment index for AlignWireWhereForHub. When nil and WireApplicability
+	// is true, HubPageWith builds a default index from st.Exits.Projects so the
+	// production and offline audit paths never bypass node-ID alignment.
+	// Wire-invisible (json:"-").
+	WirePlaceIndex *WirePlaceIndex `json:"-"`
 	// WireAudit optionally receives a copy of the snapshot-level deduplicated wire
 	// applicability audit when WireApplicability is true. Wire-invisible (json:"-").
 	WireAudit *WireApplicabilityAudit `json:"-"`
@@ -996,6 +1002,14 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 	w2WireKey := ""
 	wireBacking := p.WireApplicability
 	if p.WireApplicability {
+		placeIndex := p.WirePlaceIndex
+		if placeIndex == nil {
+			var projects []entry.KBProject
+			if st != nil && st.Exits != nil {
+				projects = st.Exits.Projects
+			}
+			placeIndex = BuildWirePlaceIndex(projects, nil, nil, nil)
+		}
 		wo := WireFoldOptions{
 			Now:                 asOfDay,
 			HubReincluded:       p.WireHubReincluded,
@@ -1004,11 +1018,12 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 			Source:              p.WireSource,
 			Reader:              p.WireReader,
 			ReaderKey:           p.WireReaderKey,
+			PlaceIndex:          placeIndex,
 		}
 		wireOpts = &wo
 		cacheable := (p.WireReader == nil && p.WireSource == nil) || p.WireReaderKey != ""
 		if cacheable {
-			ck := wireApplicabilityCacheKey(true, p.WireHubReincluded, p.WireSystemID, p.WireBase, p.WireReaderKey)
+			ck := wireApplicabilityCacheKey(true, p.WireHubReincluded, p.WireSystemID, p.WireBase, p.WireReaderKey, placeIndex.Version)
 			if w2Active {
 				w2WireKey = ck
 			} else {

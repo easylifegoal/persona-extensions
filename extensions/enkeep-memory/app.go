@@ -54,12 +54,13 @@ type app struct {
 	source         kbsrc.Source // tests can inject a source before init; production uses the hub
 	hubAPI         hubapi.Hub   // the hub beyond the knowledge base: the assistant's runtime, the weekly report's notify
 	hubLoc         *time.Location
-	hubCaps        atomic.Pointer[[]string]       // immutable snapshot of hub capabilities reported at initialize
-	wireAuditEpoch atomic.Uint64                  // monotonic epoch bumped on cache invalidation to reject stale in-flight audit writes
-	wireAudit      atomic.Pointer[wireAuditBoard] // latest snapshot-scoped per-pool wire applicability audits
-	wireReader     memsrc.WireEntriesReader       // immutable after construction; nil in production (defaults to exitline.ReadingFromEntriesResolved)
-	wireReaderKey  string                         // immutable after construction; optional cache key paired with wireReader in tests
-	rt             string                         // the assistant's runtime, cached (page_v4.go)
+	hubCaps        atomic.Pointer[[]string]              // immutable snapshot of hub capabilities reported at initialize
+	wireAuditEpoch atomic.Uint64                         // monotonic epoch bumped on cache invalidation to reject stale in-flight audit writes
+	wireAudit      atomic.Pointer[wireAuditBoard]        // latest snapshot-scoped per-pool wire applicability audits
+	wirePlaceIndex atomic.Pointer[memsrc.WirePlaceIndex] // latest immutable coordinate alignment snapshot for memory.entries
+	wireReader     memsrc.WireEntriesReader              // immutable after construction; nil in production (defaults to exitline.ReadingFromEntriesResolved)
+	wireReaderKey  string                                // immutable after construction; optional cache key paired with wireReader in tests
+	rt             string                                // the assistant's runtime, cached (page_v4.go)
 	rtAt           time.Time
 	exitDir        string             // where the exit files are when not in the store's directory (the page subcommand)
 	route          *model.Route       // initial model route (runtime readers use currentRoute())

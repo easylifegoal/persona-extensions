@@ -53,6 +53,7 @@ func newWireApplicabilityTestApp(t *testing.T, count int, hubCaps []string, read
 	}
 
 	st.Lock()
+	st.S.Exits = &entry.Exits{Projects: []entry.KBProject{{ID: "orchard-alpha", Name: "Orchard Alpha"}}}
 	for i := 0; i < count; i++ {
 		id := fmt.Sprintf("e-botanical-%03d", i)
 		st.S.Entries[id] = &entry.Entry{
@@ -366,6 +367,7 @@ func TestAppWireApplicabilityCapabilityGatingPerEntryExclusionsAndStatus(t *test
 			t.Fatalf("app.init: %v", err)
 		}
 		a.c.St.Lock()
+		a.c.St.S.Exits = &entry.Exits{Projects: []entry.KBProject{{ID: "orchard-alpha", Name: "Orchard Alpha"}}}
 		a.c.St.S.Entries["e-botanical-clean"] = &entry.Entry{
 			ID:     "e-botanical-clean",
 			Facet:  entry.Workflow,
@@ -574,6 +576,12 @@ func TestAppWireApplicabilityHardcodedBaselineAllFiveOffCombinations(t *testing.
 		}
 		a := newApp()
 		a.setHubCapabilities(caps)
+		a.setWirePlaceIndex(memsrc.BuildWirePlaceIndex(
+			[]entry.KBProject{{ID: "orchard-alpha", Name: "Orchard Alpha"}},
+			map[string][]string{"orchard-alpha": {"/work/orchard-alpha"}},
+			map[string]memsrc.WireSessionPlace{"mac-north/sess-01": {Found: true, Space: "botanical", Project: "orchard-alpha", TodoID: "todo-01"}},
+			map[string]memsrc.WireConversationPlace{"conv-01": {Space: "botanical", Project: "orchard-alpha"}},
+		))
 		a.wireReader = reader
 		a.wireReaderKey = readerKey
 		t.Cleanup(a.Close)
@@ -587,6 +595,7 @@ func TestAppWireApplicabilityHardcodedBaselineAllFiveOffCombinations(t *testing.
 			Lang: "zh-Hans",
 		}
 		st.Lock()
+		st.S.Exits = &entry.Exits{Projects: []entry.KBProject{{ID: "orchard-alpha", Name: "Orchard Alpha"}}}
 		st.S.Entries["e-base-01"] = &entry.Entry{
 			ID:     "e-base-01",
 			Facet:  entry.World,
@@ -1075,5 +1084,81 @@ func TestAppWireApplicabilityStatusExcludesNonServingPoolWhenW2Active(t *testing
 	stAfter := a.wireApplicabilityStatusLine()
 	if !strings.Contains(stAfter, "w2/legacy/4096B:") || strings.Contains(stAfter, "standard/") {
 		t.Fatalf("status under W2 must list only w2/legacy/4096B, got %q", stAfter)
+	}
+}
+
+// TestAppWirePlaceIndexSwapAndOffModeByteIdentical verifies that swapping the
+// app's immutable WirePlaceIndex takes effect on the next memoryPage without
+// cache bleed while wire_applicability=false ignores the index completely.
+func TestAppWirePlaceIndexSwapAndOffModeByteIdentical(t *testing.T) {
+	t.Setenv(curate.WireApplicabilityEnv, "")
+	memsrc.ClearPagePoolCache()
+
+	a := newWireApplicabilityTestApp(t, 1,
+		[]string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded},
+		testAppPerEntryWireReader(nil), "place-idx-swap")
+	a.asOfDay = "2026-08-15"
+
+	a.c.St.Lock()
+	a.c.St.S.Entries["e-botanical-000"].Scopes = []entry.Scope{{Kind: entry.ScopeProject, Name: "orchard-wt"}}
+	a.c.St.S.Entries["e-botanical-000"].Evidence[0].Workspace = "orchard-wt"
+	a.c.Publish()
+	a.c.St.Unlock()
+
+	idx1 := memsrc.BuildWirePlaceIndex(
+		[]entry.KBProject{{ID: "orchard-alpha", Name: "Orchard Alpha"}},
+		map[string][]string{"orchard-alpha": {"/work/orchard-wt"}},
+		nil, nil,
+	)
+	idx2 := memsrc.BuildWirePlaceIndex(
+		[]entry.KBProject{{ID: "orchard-beta", Name: "Orchard Beta"}},
+		map[string][]string{"orchard-beta": {"/work/orchard-wt"}},
+		nil, nil,
+	)
+
+	// Off mode must be byte-for-byte identical with nil vs populated WirePlaceIndex.
+	resOffNil, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 20})
+	if err != nil {
+		t.Fatalf("off nil idx: %v", err)
+	}
+	a.setWirePlaceIndex(idx1)
+	resOffIdx, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 20})
+	if err != nil {
+		t.Fatalf("off populated idx: %v", err)
+	}
+	bOffNil, _ := json.Marshal(resOffNil)
+	bOffIdx, _ := json.Marshal(resOffIdx)
+	if !bytes.Equal(bOffNil, bOffIdx) {
+		t.Fatalf("off mode drifted when WirePlaceIndex populated:\nnil=%s\nidx=%s", string(bOffNil), string(bOffIdx))
+	}
+
+	// Enable wire_applicability: idx1 aligns orchard-wt -> orchard-alpha.
+	if err := a.UpdateConfig(json.RawMessage(`{"wire_applicability":true}`)); err != nil {
+		t.Fatalf("UpdateConfig(true): %v", err)
+	}
+	res1, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 20})
+	if err != nil {
+		t.Fatalf("on idx1: %v", err)
+	}
+	findEntry := func(res memsrc.Result, id string) (memsrc.Entry, bool) {
+		for _, ent := range res.Entries {
+			if ent.ID == id {
+				return ent, true
+			}
+		}
+		return memsrc.Entry{}, false
+	}
+	if ent, ok := findEntry(res1, "e-botanical-000"); !ok || ent.Where == nil || len(ent.Where.Places) != 1 || ent.Where.Places[0].ID != "orchard-alpha" {
+		t.Fatalf("idx1 entry where = %+v, want project:orchard-alpha", ent)
+	}
+
+	// Swap atomic WirePlaceIndex -> idx2 takes effect immediately on next page (cache key includes index version).
+	a.setWirePlaceIndex(idx2)
+	res2, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 20})
+	if err != nil {
+		t.Fatalf("on idx2: %v", err)
+	}
+	if ent, ok := findEntry(res2, "e-botanical-000"); !ok || ent.Where == nil || len(ent.Where.Places) != 1 || ent.Where.Places[0].ID != "orchard-beta" {
+		t.Fatalf("idx2 entry where = %+v, want project:orchard-beta", ent)
 	}
 }

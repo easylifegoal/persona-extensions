@@ -381,6 +381,7 @@ func TestExitAuditWireHubCapsAssumptionFlag(t *testing.T) {
 	e.Scopes = []entry.Scope{{Kind: entry.ScopeGlobal}}
 	e.Text = "Water the sunlit terracotta herbs before breakfast."
 	st.S.Entries[e.ID] = e
+	st.S.Exits = &entry.Exits{Projects: []entry.KBProject{{ID: "orchard-alpha", Name: "Orchard Alpha"}}}
 	if err := st.Save(); err != nil {
 		t.Fatal(err)
 	}
@@ -526,5 +527,116 @@ func TestExitAuditWireHubCapsAssumptionFlag(t *testing.T) {
 	cmdErr := exitAuditCmd([]string{"-state", dir, "-today", "2026-12-07", "-resident-bytes", fmt.Sprintf("%d", memsrc.ResidentBytes)})
 	if !errors.Is(cmdErr, ErrExitAuditFailed) {
 		t.Fatalf("exitAuditCmd when wire evaluation fails = %v, want ErrExitAuditFailed", cmdErr)
+	}
+}
+
+// TestExitAuditWireAlignmentCategoriesAndGradeSeparation verifies end-to-end
+// offline exit-audit reporting of aligned_exact, aligned_coarsened,
+// aligned_degraded, and aligned_no_send (ID only, never entry text), plus
+// user-grade vs reading-grade unaligned exclusion separation through the shared
+// memsrc.HubPageWith wire boundary.
+func TestExitAuditWireAlignmentCategoriesAndGradeSeparation(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.S.Exits = &entry.Exits{
+		Projects: []entry.KBProject{
+			{ID: "orchard-alpha", Name: "Orchard Alpha", Aliases: []string{"North Orchard"}},
+		},
+	}
+
+	makeScoped := func(id, text, proj string) *entry.Entry {
+		e := synthImportMainEntry(id)
+		e.Text = text
+		e.Scopes = []entry.Scope{{Kind: entry.ScopeProject, Name: proj}}
+		e.Evidence = []entry.Evidence{{
+			Source: entry.SrcAgent, Ref: "agents/mac-north/sess-" + id, Day: "2026-12-05",
+			Workspace: proj, Space: "botanical",
+		}}
+		return e
+	}
+	makeGlobal := func(id, text string) *entry.Entry {
+		e := synthImportMainEntry(id)
+		e.Origin = entry.SelfReport
+		e.Text = text
+		e.Scopes = []entry.Scope{{Kind: entry.ScopeGlobal}}
+		return e
+	}
+
+	// 1. Exact project alignment ("orchard-alpha" -> "orchard-alpha").
+	st.S.Entries["synth-exact"] = makeScoped("synth-exact", "Inspect cedar cold-frame hinges before winter.", "orchard-alpha")
+	// 2. Coarsened project alias alignment ("North Orchard" -> "orchard-alpha").
+	st.S.Entries["synth-coarse"] = makeScoped("synth-coarse", "Clean copper watering roses after each bloom.", "North Orchard")
+	// 3. Unaligned limited project with no user exclusions -> aligned_degraded (unaligned_project).
+	st.S.Entries["synth-unaligned-pos"] = makeScoped("synth-unaligned-pos", "Label heirloom squash seed tins every autumn.", "unmapped-shed")
+	// 4. Unaligned USER-GRADE exclusion -> aligned_no_send (unaligned_user_exclusion, ID only, no text).
+	st.S.Entries["synth-user-excl"] = makeGlobal("synth-user-excl", "Store potted lilac cuttings in damp cedar moss.")
+	// 5. Unaligned READING-GRADE exclusion -> aligned_degraded (unaligned_reading_exclusion_dropped, NOT NoSend).
+	st.S.Entries["synth-read-excl"] = makeGlobal("synth-read-excl", "Stack terracotta pots beside the south trellis.")
+
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	evs := []settle.ApplicabilityLogEvent{
+		settle.FinalizeApplicabilityLogEvent(settle.ApplicabilityLogEvent{
+			At:        "2026-12-06T10:00:00Z",
+			Type:      settle.ApplicabilityNotHere,
+			Group:     "synth-user-excl",
+			Dimension: settle.CorrectionDimensionPlace,
+			Place:     &settle.Place{System: settle.SystemPersona, Project: "unmapped-barn"},
+			By:        settle.ApplicabilityByUser,
+			Basis:     settle.ApplicabilityBasis{Kind: settle.BasisUserSaid, Source: entry.SrcAssistant, Ref: "chats/synth-u-excl", Day: "2026-12-06", N: 1},
+		}),
+		settle.FinalizeApplicabilityLogEvent(settle.ApplicabilityLogEvent{
+			At:        "2026-12-06T10:00:00Z",
+			Type:      settle.ApplicabilityNotHere,
+			Group:     "synth-read-excl",
+			Dimension: settle.CorrectionDimensionPlace,
+			Place:     &settle.Place{System: settle.SystemPersona, Project: "unmapped-barn"},
+			By:        settle.ApplicabilityByReading,
+			Basis:     settle.ApplicabilityBasis{Kind: settle.BasisDraftRuling, Source: entry.SrcAssistant, Ref: "draft/synth-r-excl", Day: "2026-12-06", N: 1},
+		}),
+	}
+	if _, _, err := store.AppendApplicabilityCorrections(dir, evs); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := runExitAudit(exitAuditOpts{State: dir, Today: "2026-12-07", ResidentBytes: memsrc.ResidentBytes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.WireAssumptions == nil || rep.WireAssumptions.Status != exitaudit.WireStatusEvaluated {
+		t.Fatalf("WireAssumptions = %+v, want status=evaluated", rep.WireAssumptions)
+	}
+	wa := rep.WireAudit
+	if wa == nil {
+		t.Fatal("expected WireAudit on report")
+	}
+	if wa.Evaluated != 5 || wa.Attached != 4 || wa.NoSend != 1 || wa.TotalViolations() != 0 {
+		t.Fatalf("WireAudit totals = %+v, want Evaluated=5 Attached=4 NoSend=1 Violations=0", wa)
+	}
+	if wa.AlignedExact != 1 || wa.AlignedCoarsened != 1 || wa.AlignedDegraded != 2 || wa.AlignedNoSend != 1 {
+		t.Fatalf("WireAudit alignment counts = %+v, want exact=1 coarsened=1 degraded=2 no_send=1", wa)
+	}
+	if !slices.Equal(wa.AlignedNoSendIDs, []string{"synth-user-excl"}) ||
+		wa.NoSendReasons[memsrc.WireNoSendUnalignedUserExclusion] != 1 ||
+		wa.DegradedReasons[memsrc.WireDegradeUnalignedProject] != 1 ||
+		wa.DegradedReasons[memsrc.WireDegradeUnalignedReadingExclusionDropped] != 1 {
+		t.Fatalf("WireAudit reasons/IDs = %+v", wa)
+	}
+	rawWire, err := json.Marshal(wa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawWire), "lilac cuttings") {
+		t.Fatalf("WireAudit JSON must never carry entry text: %s", string(rawWire))
+	}
+	for _, f := range rep.Failures {
+		if f.Check == exitaudit.CheckWireFoldViolation || f.Check == exitaudit.CheckWireNotEvaluated {
+			t.Fatalf("alignment omissions must NOT fail wire hard checks: %+v", rep.Failures)
+		}
 	}
 }

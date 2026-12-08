@@ -839,6 +839,42 @@ func TestRunWireFoldViolationHardCheck(t *testing.T) {
 	if repSkip.WireAssumptions == nil || repSkip.WireAssumptions.Status != WireStatusSkipped || repSkip.WireAssumptions.Reason != "hub lacks memory_applicability capability" {
 		t.Fatalf("skipped wire assumptions = %+v, want status=skipped + reason", repSkip.WireAssumptions)
 	}
+
+	// Alignment omission counters (e.g. unaligned_user_exclusion / align_collision_user)
+	// are reported with entry IDs only (never text) and do NOT fail wire_fold_violation.
+	inAligned := base
+	inAligned.WireAssumptions = &WireAssumptions{
+		HubCapabilities: []string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded},
+		HubReincluded:   true,
+		Status:          WireStatusEvaluated,
+	}
+	inAligned.WireAudit = &memsrc.WireApplicabilityAudit{
+		Evaluated:        4,
+		Attached:         3,
+		NoSend:           1,
+		NoSendIDs:        []string{"synth-unaligned"},
+		NoSendReasons:    map[string]int{memsrc.WireNoSendUnalignedUserExclusion: 1},
+		DegradedEntries:  1,
+		DegradedReasons:  map[string]int{memsrc.WireDegradeUnalignedProject: 1},
+		AlignedExact:     1,
+		AlignedCoarsened: 1,
+		AlignedDegraded:  1,
+		AlignedNoSend:    1,
+		AlignedNoSendIDs: []string{"synth-unaligned"},
+	}
+	repAligned := Run(inAligned)
+	if !repAligned.Pass || !hasFailure(repAligned, CheckWireFoldViolation, 0) || !hasFailure(repAligned, CheckWireNotEvaluated, 0) {
+		t.Fatalf("alignment counts must NOT fail hard checks: pass=%v failures=%+v", repAligned.Pass, repAligned.Failures)
+	}
+	rawAligned, err := json.Marshal(repAligned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wantTok := range []string{`"aligned_exact":1`, `"aligned_coarsened":1`, `"aligned_degraded":1`, `"aligned_no_send":1`, `"aligned_no_send_ids":["synth-unaligned"]`} {
+		if !strings.Contains(string(rawAligned), wantTok) {
+			t.Fatalf("report JSON missing %s: %s", wantTok, string(rawAligned))
+		}
+	}
 }
 
 func TestResolveWireEvaluationMatchesRunAcrossAllOutcomes(t *testing.T) {

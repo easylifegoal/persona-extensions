@@ -990,7 +990,10 @@ func TestWireBoundaryPerDimensionDegradation(t *testing.T) {
 				Space:     "botanical",
 			}},
 		)
-		st := &store.State{Entries: map[string]*entry.Entry{e.ID: e, eKeep.ID: eKeep}}
+		st := &store.State{
+			Entries: map[string]*entry.Entry{e.ID: e, eKeep.ID: eKeep},
+			Exits:   &entry.Exits{Projects: []entry.KBProject{{ID: "orchard-alpha", Name: "Orchard Alpha"}}},
+		}
 		var pageAudit WireApplicabilityAudit
 		resPage, _, err := HubPageWith(st, nil, nil, Params{
 			Contribution:      "memory",
@@ -1367,7 +1370,10 @@ func TestHubPageWithWireApplicabilityOffByteIdenticalAndOnBehavior(t *testing.T)
 	eGlobal.Origin = entry.SelfReport
 	entries[eGlobal.ID] = eGlobal
 
-	st := &store.State{Entries: entries}
+	st := &store.State{
+		Entries: entries,
+		Exits:   &entry.Exits{Projects: []entry.KBProject{{ID: "orchard-alpha", Name: "Orchard Alpha"}}},
+	}
 	sum := &profile.Summary{
 		Version:     1,
 		GeneratedAt: "2026-08-14T10:00:00Z",
@@ -1575,7 +1581,10 @@ func TestPageWithW2WireApplicability(t *testing.T) {
 			Space:     "botanical",
 		}},
 	)
-	st := &store.State{Entries: map[string]*entry.Entry{eBacked.ID: eBacked}}
+	st := &store.State{
+		Entries: map[string]*entry.Entry{eBacked.ID: eBacked},
+		Exits:   &entry.Exits{Projects: []entry.KBProject{{ID: "orchard-alpha", Name: "Orchard Alpha"}}},
+	}
 	w2 := &W2Surface{
 		AsOf: now,
 		Entries: []Entry{
@@ -1643,7 +1652,10 @@ func TestPageWithW2WireApplicability(t *testing.T) {
 			Space:     "botanical",
 		}},
 	)
-	stMulti := &store.State{Entries: map[string]*entry.Entry{eBacked.ID: eBacked, eExtra.ID: eExtra}}
+	stMulti := &store.State{
+		Entries: map[string]*entry.Entry{eBacked.ID: eBacked, eExtra.ID: eExtra},
+		Exits:   &entry.Exits{Projects: []entry.KBProject{{ID: "orchard-alpha", Name: "Orchard Alpha"}}},
+	}
 	var readerCalls atomic.Int64
 	countingReader := func(src *exitline.ClaimsSource, id string, entries []*entry.Entry, base settle.ClaimsContext) exitline.ResolvedReading {
 		readerCalls.Add(1)
@@ -1693,7 +1705,10 @@ func TestPageWithW2WireApplicability(t *testing.T) {
 		t.Fatalf("W2 wire state rebuilt across requests: readerCalls = %d, want 2 (1 per unique backed item)", got)
 	}
 	// Switching to a new snapshot rebuilds once for the new snapshot.
-	stNext := &store.State{Entries: map[string]*entry.Entry{eBacked.ID: eBacked}}
+	stNext := &store.State{
+		Entries: map[string]*entry.Entry{eBacked.ID: eBacked},
+		Exits:   &entry.Exits{Projects: []entry.KBProject{{ID: "orchard-alpha", Name: "Orchard Alpha"}}},
+	}
 	if _, countsNext, err := HubPageWith(stNext, nil, nil, Params{
 		Contribution:      "memory",
 		Limit:             50,
@@ -2235,7 +2250,10 @@ func TestWireWhereExclusionSafetyAndViolationOmission(t *testing.T) {
 				DirectUser: true,
 			},
 		}}
-		st := &store.State{Entries: map[string]*entry.Entry{eBadWithExcl.ID: eBadWithExcl}}
+		st := &store.State{
+			Entries: map[string]*entry.Entry{eBadWithExcl.ID: eBadWithExcl},
+			Exits:   &entry.Exits{Projects: []entry.KBProject{{ID: "north-plot", Name: "North Plot"}}},
+		}
 		var audit WireApplicabilityAudit
 		res, _, err := HubPageWith(st, nil, nil, Params{
 			Contribution:      "memory",
@@ -2665,7 +2683,10 @@ func TestWireReaderReadinessAndSnapshotDeduplicatedAudit(t *testing.T) {
 				Source: entry.SrcAgent, Ref: fmt.Sprintf("agent/orchard-alpha-%02d", i), Day: "2026-08-10", Workspace: "orchard-alpha", Space: "botanical",
 			}})
 		}
-		return &store.State{Entries: m}
+		return &store.State{
+			Entries: m,
+			Exits:   &entry.Exits{Projects: []entry.KBProject{{ID: "orchard-alpha", Name: "Orchard Alpha"}}},
+		}
 	}
 
 	// Snapshot 1 (6 entries): read across 3 pages of Limit=2 -> every page reports deduplicated Evaluated=6.
@@ -2776,11 +2797,14 @@ func TestWireApplicabilityHardcodedLiteralBaseline(t *testing.T) {
 			Space:     "botanical",
 		}},
 	}
-	st := &store.State{Entries: map[string]*entry.Entry{
-		ePlain.ID:    ePlain,
-		eDeadline.ID: eDeadline,
-		eProject.ID:  eProject,
-	}}
+	st := &store.State{
+		Entries: map[string]*entry.Entry{
+			ePlain.ID:    ePlain,
+			eDeadline.ID: eDeadline,
+			eProject.ID:  eProject,
+		},
+		Exits: &entry.Exits{Projects: []entry.KBProject{{ID: "orchard-alpha", Name: "Orchard Alpha"}}},
+	}
 
 	const wantBaselineJSON = `{"entries":[` +
 		`{"id":"e-base-03","text":"Check drip valves along south orchard terrace before sunrise","facet":"workflow","status":"active","rank":750,"subjects":["orchard-alpha","scope:project:orchard-alpha"]},` +
@@ -2788,7 +2812,15 @@ func TestWireApplicabilityHardcodedLiteralBaseline(t *testing.T) {
 		`{"id":"e-base-01","text":"Keep cedar watering cans under the north shed bench","facet":"world","status":"active","rank":234}` +
 		`],"tagged":true,"has_more":false}`
 
-	// Both switch-off and switch-on with the default non-correction reader must match the hardcoded literal byte-for-byte.
+	populatedPlaceIdx := BuildWirePlaceIndex(
+		[]entry.KBProject{{ID: "orchard-alpha", Name: "Orchard Alpha"}},
+		map[string][]string{"orchard-alpha": {"/work/orchard-alpha"}},
+		map[string]WireSessionPlace{"mac-north/sess-01": {Found: true, Space: "botanical", Project: "orchard-alpha", TodoID: "todo-01"}},
+		map[string]WireConversationPlace{"conv-01": {Space: "botanical", Project: "orchard-alpha"}},
+	)
+
+	// Switch-off (with or without a populated WirePlaceIndex) and switch-on with
+	// the default non-correction reader must match the hardcoded literal byte-for-byte.
 	for _, tc := range []struct {
 		name   string
 		params Params
@@ -2798,8 +2830,12 @@ func TestWireApplicabilityHardcodedLiteralBaseline(t *testing.T) {
 			params: Params{Contribution: "memory", Limit: 50, AsOfDay: now, WireApplicability: false},
 		},
 		{
+			name:   "switch_off_with_populated_place_index",
+			params: Params{Contribution: "memory", Limit: 50, AsOfDay: now, WireApplicability: false, WirePlaceIndex: populatedPlaceIdx},
+		},
+		{
 			name:   "switch_on_default_reader_without_corrections",
-			params: Params{Contribution: "memory", Limit: 50, AsOfDay: now, WireApplicability: true, WireHubReincluded: true},
+			params: Params{Contribution: "memory", Limit: 50, AsOfDay: now, WireApplicability: true, WireHubReincluded: true, WirePlaceIndex: populatedPlaceIdx},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -731,9 +731,14 @@ func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result
 	active, reincluded := a.wireApplicabilityFlags()
 	p.WireApplicability = active
 	p.WireHubReincluded = reincluded
-	if active && p.WireReader == nil && a.wireReader != nil {
-		p.WireReader = a.wireReader
-		p.WireReaderKey = a.wireReaderKey
+	if active {
+		if p.WirePlaceIndex == nil {
+			p.WirePlaceIndex = a.wirePlaceIndexSnapshot()
+		}
+		if p.WireReader == nil && a.wireReader != nil {
+			p.WireReader = a.wireReader
+			p.WireReaderKey = a.wireReaderKey
+		}
 	}
 	extras, extrasGen := a.memoryExtrasWithGen(eff, asOfDay)
 	p.ExtrasGen = extrasGen
@@ -794,9 +799,12 @@ func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
 		WireApplicability: active,
 		WireHubReincluded: reincluded,
 	}
-	if active && a.wireReader != nil {
-		wp.WireReader = a.wireReader
-		wp.WireReaderKey = a.wireReaderKey
+	if active {
+		wp.WirePlaceIndex = a.wirePlaceIndexSnapshot()
+		if a.wireReader != nil {
+			wp.WireReader = a.wireReader
+			wp.WireReaderKey = a.wireReaderKey
+		}
 	}
 	_, counts, err := memsrc.HubPageWith(eff, snap.Profile, extras, wp)
 	if err == nil && active && !w2Serving && counts.WireAudit != nil {
@@ -932,6 +940,25 @@ func (a *app) hubCapabilities() []string {
 		return nil
 	}
 	return *p
+}
+
+// setWirePlaceIndex publishes an immutable coordinate alignment snapshot via
+// atomic.Pointer so memory.entries reads never lock or issue synchronous RPCs.
+func (a *app) setWirePlaceIndex(idx *memsrc.WirePlaceIndex) {
+	if a == nil {
+		return
+	}
+	a.wirePlaceIndex.Store(idx)
+}
+
+// wirePlaceIndexSnapshot returns the latest immutable coordinate alignment
+// snapshot, or nil when not yet populated (HubPageWith falls back to building
+// a deterministic index from st.Exits.Projects).
+func (a *app) wirePlaceIndexSnapshot() *memsrc.WirePlaceIndex {
+	if a == nil {
+		return nil
+	}
+	return a.wirePlaceIndex.Load()
 }
 
 // wirePoolAuditRecord pairs one pool's deduplicated wire applicability audit
