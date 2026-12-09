@@ -86,6 +86,59 @@ func decodeExpectedRawItems(raw []hubItem) []Item {
 	return out
 }
 
+type wireHubItem struct {
+	ID       string          `json:"id"`
+	Seq      int             `json:"seq"`
+	TS       time.Time       `json:"ts"`
+	Role     string          `json:"role"`
+	Kind     string          `json:"kind"`
+	Text     string          `json:"text,omitempty"`
+	ToolName string          `json:"tool_name,omitempty"`
+	ToolUse  string          `json:"tool_use_id,omitempty"`
+	Input    json.RawMessage `json:"tool_input,omitempty"`
+	IsError  bool            `json:"is_error,omitempty"`
+	FullSize int             `json:"full_size,omitempty"`
+	From     string          `json:"from,omitempty"`
+	Injected *struct {
+		Kind string `json:"kind"`
+	} `json:"injected,omitempty"`
+	Source *struct {
+		Kind string `json:"kind"`
+	} `json:"source,omitempty"`
+	Outcome *struct {
+		Status string `json:"status"`
+	} `json:"outcome,omitempty"`
+	Fold *hubFold `json:"fold,omitempty"`
+}
+
+func toWireHubItems(items []hubItem) []wireHubItem {
+	if items == nil {
+		return nil
+	}
+	out := make([]wireHubItem, len(items))
+	for i, it := range items {
+		out[i] = wireHubItem{
+			ID:       it.ID,
+			Seq:      it.Seq,
+			TS:       it.TS,
+			Role:     it.Role,
+			Kind:     it.Kind,
+			Text:     it.Text,
+			ToolName: it.ToolName,
+			ToolUse:  it.ToolUse,
+			Input:    it.Input,
+			IsError:  it.IsError,
+			FullSize: it.FullSize,
+			From:     it.From,
+			Injected: it.Injected,
+			Source:   it.Source,
+			Outcome:  it.Outcome,
+			Fold:     it.Fold,
+		}
+	}
+	return out
+}
+
 func servePagedHubItems(t *testing.T, all []hubItem, pageSize int, failAtPage int) *httptest.Server {
 	t.Helper()
 	var reqCount atomic.Int32
@@ -115,7 +168,7 @@ func servePagedHubItems(t *testing.T, all []hubItem, pageSize int, failAtPage in
 				matched = matched[:pageSize]
 				more = true
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": matched, "more": more})
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": toWireHubItems(matched), "more": more})
 			return
 		}
 		after, _ := strconv.Atoi(q.Get("after_seq"))
@@ -130,7 +183,7 @@ func servePagedHubItems(t *testing.T, all []hubItem, pageSize int, failAtPage in
 			rem = rem[:pageSize]
 			moreAfter = true
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"items": rem, "more_after": moreAfter})
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": toWireHubItems(rem), "more_after": moreAfter})
 	}))
 	t.Cleanup(srv.Close)
 	return srv
