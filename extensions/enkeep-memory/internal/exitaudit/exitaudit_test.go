@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 // Every value here is synthetic: synth-* ids and garden, library and kitchen
@@ -805,7 +806,7 @@ func TestRunWireFoldViolationHardCheck(t *testing.T) {
 	// silently passing with 0 violations, and must record status="error" + reason.
 	inErr := base
 	inErr.WireAssumptions = &WireAssumptions{
-		HubCapabilities: []string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded},
+		HubCapabilities: []string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded},
 		HubReincluded:   true,
 		Status:          WireStatusError,
 		Reason:          "hub page evaluation failed",
@@ -844,7 +845,7 @@ func TestRunWireFoldViolationHardCheck(t *testing.T) {
 	// are reported with entry IDs only (never text) and do NOT fail wire_fold_violation.
 	inAligned := base
 	inAligned.WireAssumptions = &WireAssumptions{
-		HubCapabilities: []string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded},
+		HubCapabilities: []string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded},
 		HubReincluded:   true,
 		Status:          WireStatusEvaluated,
 	}
@@ -884,7 +885,7 @@ func TestResolveWireEvaluationMatchesRunAcrossAllOutcomes(t *testing.T) {
 		Entries: entriesOf(garden),
 		Exits:   []Exit{perTurn(line("synth-garden", "Water the garden beds before noon.", "synth-garden"))},
 	}
-	bothCaps := []string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded}
+	bothCaps := []string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded}
 
 	cases := []struct {
 		name       string

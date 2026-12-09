@@ -143,7 +143,7 @@ func TestAppWireApplicabilityDefaultProductionReaderStaysInertByteIdentical(t *t
 	memsrc.ClearPagePoolCache()
 
 	a := newWireApplicabilityTestApp(t, 12,
-		[]string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded},
+		[]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded},
 		nil, "")
 
 	readPage := func() []byte {
@@ -195,7 +195,7 @@ func TestAppWireApplicabilityHotReloadNextPageNoCacheBleed(t *testing.T) {
 	// >64 entries so pagePoolView takes the O(1) poolFastKey path on warm reads;
 	// inject per-entry reader with PerEntryCorrections=true so hot-reload activates emission.
 	a := newWireApplicabilityTestApp(t, 72,
-		[]string{memsrc.HubCapMemoryApplicability},
+		[]string{wire.HubCapabilityMemoryApplicability},
 		testAppPerEntryWireReader(nil), "test-empty-corr")
 
 	readPage := func() (memsrc.Result, []byte) {
@@ -443,7 +443,7 @@ func TestAppWireApplicabilityCapabilityGatingPerEntryExclusionsAndStatus(t *test
 	}
 
 	// 1. Switch off + high Hub build + both caps: byte-for-byte legacy.
-	aOff := initWith(t, 202612090000, []string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded}, `{}`)
+	aOff := initWith(t, 202612090000, []string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded}, `{}`)
 	if aOff.wireApplicabilityActive() || aOff.wireHubReincluded() {
 		t.Fatalf("switch off must keep applicability inactive even with caps")
 	}
@@ -472,7 +472,7 @@ func TestAppWireApplicabilityCapabilityGatingPerEntryExclusionsAndStatus(t *test
 	}
 
 	// 3. Switch on + ONLY memory_applicability_reincluded (missing memory_applicability): stays inactive.
-	aReincOnly := initWith(t, 0, []string{memsrc.HubCapMemoryApplicabilityReincluded}, `{"wire_applicability":true}`)
+	aReincOnly := initWith(t, 0, []string{wire.HubCapabilityMemoryApplicabilityReincluded}, `{"wire_applicability":true}`)
 	if aReincOnly.wireApplicabilityActive() || aReincOnly.wireHubReincluded() {
 		t.Fatalf("reincluded cap alone without memory_applicability must stay inactive")
 	}
@@ -485,7 +485,7 @@ func TestAppWireApplicabilityCapabilityGatingPerEntryExclusionsAndStatus(t *test
 	// - e-botanical-clean attaches with its plain exclusion [space:storage];
 	// - e-botanical-cap (excluded + reopened descendant) is omitted whole as exclusion_not_expressible;
 	// - e-botanical-over32 (33 user exclusions) is omitted whole as user_exclusions_over_32.
-	aCapOnly := initWith(t, 0, []string{memsrc.HubCapMemoryApplicability}, `{"wire_applicability":true}`)
+	aCapOnly := initWith(t, 0, []string{wire.HubCapabilityMemoryApplicability}, `{"wire_applicability":true}`)
 	byIDCapOnly, _ := readEntries(t, aCapOnly)
 	if _, leaked := byIDCapOnly["e-botanical-over32"]; leaked {
 		t.Fatalf("entry with 33 user exclusions must be omitted whole from page")
@@ -508,7 +508,7 @@ func TestAppWireApplicabilityCapabilityGatingPerEntryExclusionsAndStatus(t *test
 	// e-botanical-clean and e-botanical-cap (with excluded+reincluded) attach;
 	// e-botanical-over32 omitted whole; latest audit and status line report counts
 	// + omitted ID and ZERO entry text.
-	aBothCaps := initWith(t, 0, []string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded}, `{"wire_applicability":true}`)
+	aBothCaps := initWith(t, 0, []string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded}, `{"wire_applicability":true}`)
 	byIDBoth, _ := readEntries(t, aBothCaps)
 	if _, leaked := byIDBoth["e-botanical-over32"]; leaked {
 		t.Fatalf("entry with 33 user exclusions must be omitted whole from page")
@@ -653,7 +653,7 @@ func TestAppWireApplicabilityHardcodedBaselineAllFiveOffCombinations(t *testing.
 		return a
 	}
 
-	bothCaps := []string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded}
+	bothCaps := []string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded}
 	readyReader := testAppPerEntryWireReader(nil)
 
 	offCases := []struct {
@@ -666,7 +666,7 @@ func TestAppWireApplicabilityHardcodedBaselineAllFiveOffCombinations(t *testing.
 		{"off_no_caps_ready_reader", false, nil, readyReader, "base-ready"},
 		{"off_both_caps_ready_reader", false, bothCaps, readyReader, "base-ready"},
 		{"on_no_caps_ready_reader", true, []string{"inbox_group"}, readyReader, "base-ready"},
-		{"on_reincluded_only_ready_reader", true, []string{memsrc.HubCapMemoryApplicabilityReincluded}, readyReader, "base-ready"},
+		{"on_reincluded_only_ready_reader", true, []string{wire.HubCapabilityMemoryApplicabilityReincluded}, readyReader, "base-ready"},
 		{"on_both_caps_default_non_correction_reader", true, bothCaps, nil, ""},
 	}
 	for _, tc := range offCases {
@@ -731,7 +731,7 @@ func TestAppWireApplicabilityConcurrentHotReloadReadsAndAudit(t *testing.T) {
 	memsrc.ClearPagePoolCache()
 
 	a := newWireApplicabilityTestApp(t, 24,
-		[]string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded},
+		[]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded},
 		testAppPerEntryWireReader(nil), "concurrent-reader")
 
 	const iterations = 120
@@ -834,7 +834,7 @@ func TestAppWireApplicabilityConcurrentHotReloadReadsAndAudit(t *testing.T) {
 func TestWireApplicabilitySingleReadSelfProofAgainstTornFlags(t *testing.T) {
 	t.Setenv(curate.WireApplicabilityEnv, "")
 	a := newWireApplicabilityTestApp(t, 2,
-		[]string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded},
+		[]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded},
 		nil, "")
 
 	// Simulate an unprotected two-read sequence paused between read 1 and read 2:
@@ -871,7 +871,7 @@ func TestAppWireApplicabilityAuditTracksPoolsSeparatelyAndMonotonicSnapshots(t *
 	memsrc.ClearPagePoolCache()
 
 	a := newWireApplicabilityTestApp(t, 4,
-		[]string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded},
+		[]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded},
 		testAppPerEntryWireReader(nil), "multi-pool")
 	if err := a.UpdateConfig(json.RawMessage(`{"wire_applicability":true}`)); err != nil {
 		t.Fatalf("UpdateConfig(true): %v", err)
@@ -1026,7 +1026,7 @@ func TestAppWireApplicabilityStatusExcludesNonServingPoolWhenW2Active(t *testing
 	memsrc.ClearPagePoolCache()
 
 	a := newWireApplicabilityTestApp(t, 4,
-		[]string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded},
+		[]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded},
 		testAppPerEntryWireReader(nil), "w2-status-only")
 	a.asOfDay = "2026-08-15"
 	if err := a.UpdateConfig(json.RawMessage(`{"wire_applicability":true,"selfcard_atlas":true}`)); err != nil {
@@ -1095,7 +1095,7 @@ func TestAppWirePlaceIndexSwapAndOffModeByteIdentical(t *testing.T) {
 	memsrc.ClearPagePoolCache()
 
 	a := newWireApplicabilityTestApp(t, 1,
-		[]string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded},
+		[]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded},
 		testAppPerEntryWireReader(nil), "place-idx-swap")
 	a.asOfDay = "2026-08-15"
 

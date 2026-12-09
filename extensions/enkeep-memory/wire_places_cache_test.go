@@ -198,7 +198,7 @@ func TestDefaultUnavailableSessionPlacesFetcherConservativePath(t *testing.T) {
 		}},
 	}
 	a := newApp()
-	a.setHubCapabilities([]string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded})
+	a.setHubCapabilities([]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded})
 	a.wireReader = testAppPerEntryWireReader(byID)
 	a.wireReaderKey = "test-unavailable-session-places"
 	t.Cleanup(a.Close)
@@ -314,7 +314,7 @@ func TestWirePlacesKBChangedSingleflightRefreshAndRaceSafety(t *testing.T) {
 	}
 	a := newApp()
 	a.pubDebounce = -1
-	a.setHubCapabilities([]string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded})
+	a.setHubCapabilities([]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded})
 	a.wireReader = testAppPerEntryWireReader(nil)
 	a.wireReaderKey = "test-kb-changed-refresh"
 	t.Cleanup(a.Close)
@@ -792,7 +792,7 @@ func TestWirePlacesCorruptSidecarBlocksUserTruncatedConvIDEndToEnd(t *testing.T)
 	}
 	a := newApp()
 	a.pubDebounce = -1
-	a.setHubCapabilities([]string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded})
+	a.setHubCapabilities([]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded})
 	a.wireReader = testAppPerEntryWireReader(byID)
 	a.wireReaderKey = "test-corrupt-trunc-user"
 	t.Cleanup(a.Close)
@@ -856,7 +856,7 @@ func TestWirePlacesRefreshDoesNotRevertNewerPublishProjects(t *testing.T) {
 	}
 	a := newApp()
 	a.pubDebounce = -1
-	a.setHubCapabilities([]string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded})
+	a.setHubCapabilities([]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded})
 	t.Cleanup(a.Close)
 
 	cfg := curate.Defaults()
@@ -950,7 +950,7 @@ func TestWirePlacesRefreshVsConfigHotReload(t *testing.T) {
 		}
 		a := newApp()
 		a.pubDebounce = -1
-		a.setHubCapabilities([]string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded})
+		a.setHubCapabilities([]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded})
 		a.wireReader = testAppPerEntryWireReader(nil)
 		a.wireReaderKey = "test-hot-reload-off-to-on"
 		t.Cleanup(a.Close)
@@ -1045,7 +1045,7 @@ func TestWirePlacesRefreshVsConfigHotReload(t *testing.T) {
 		}
 		a := newApp()
 		a.pubDebounce = -1
-		a.setHubCapabilities([]string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded})
+		a.setHubCapabilities([]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded})
 		a.wireReader = testAppPerEntryWireReader(nil)
 		a.wireReaderKey = "test-hot-reload-on-to-off"
 		t.Cleanup(a.Close)
@@ -1151,7 +1151,7 @@ func TestWirePlacesRefreshVsCloseShutdown(t *testing.T) {
 	}
 	a := newApp()
 	a.pubDebounce = -1
-	a.setHubCapabilities([]string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded})
+	a.setHubCapabilities([]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded})
 
 	cfg := curate.Defaults()
 	cfg.WireApplicability = true
@@ -1231,7 +1231,7 @@ func TestWirePlacesZeroHubCallsWhenInactive(t *testing.T) {
 		{
 			name:    "switch_off_hub_capable",
 			enabled: false,
-			caps:    []string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded},
+			caps:    []string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded},
 		},
 		{
 			name:    "switch_on_hub_unsupported",

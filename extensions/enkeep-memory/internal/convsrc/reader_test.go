@@ -429,7 +429,7 @@ func TestHubConversationPlacesNoOriginSpaceFallbackAndPageLimitError(t *testing.
 				next := p.Offset + 1
 				return map[string]any{
 					"items": []map[string]any{
-						{"id": fmt.Sprintf("conv-page-%03d", p.Offset), "space": "botanical", "origin": "user", "updated": at},
+						{"id": fmt.Sprintf("conv-page-%03d", p.Offset), "title": "Page", "space": "botanical", "origin": "user", "updated": at},
 					},
 					"total":       maxConversationPlacePages + 10,
 					"next_offset": next,

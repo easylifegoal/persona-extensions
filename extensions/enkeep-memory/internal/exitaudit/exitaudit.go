@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 // Line is one line of an exit as the assistant receives it.
@@ -134,7 +135,7 @@ func ResolveWireEvaluation(hubCaps []string, audit *memsrc.WireApplicabilityAudi
 	}
 	if !hubActive {
 		assumptions.Status = WireStatusSkipped
-		assumptions.Reason = "hub lacks " + memsrc.HubCapMemoryApplicability + " capability"
+		assumptions.Reason = "hub lacks " + wire.HubCapabilityMemoryApplicability + " capability"
 		return assumptions, nil, true
 	}
 	if evalErr != nil {

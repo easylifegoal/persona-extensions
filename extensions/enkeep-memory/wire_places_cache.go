@@ -445,11 +445,11 @@ func (a *app) syncWirePlaceIndexProjectsSync(st *store.State) bool {
 		a.wirePlaces.mu.Unlock()
 		return false
 	}
-	cacheExpired := a.wirePlaces.cache == nil || a.wirePlaces.cache.isExpired(now)
-	if cacheExpired {
+	cacheExpired := a.wirePlaces.cache != nil && a.wirePlaces.cache.isExpired(now)
+	if a.wirePlaces.cache == nil || cacheExpired {
 		a.wirePlaces.cache = emptyWirePlacesSidecar()
 	}
-	projChanged := a.wirePlaces.stateProjGen == 0 || stateHash != a.wirePlaces.stateProjHash
+	projChanged := stateHash != a.wirePlaces.stateProjHash
 	if projChanged {
 		a.wirePlaces.stateProjects = cloneKBProjects(stateProjects)
 		a.wirePlaces.stateProjHash = stateHash

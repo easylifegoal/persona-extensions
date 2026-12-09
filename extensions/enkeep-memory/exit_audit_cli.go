@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 // ErrExitAuditFailed is returned when one or more of the audit's hard checks
@@ -44,7 +45,7 @@ var exitAuditGroupOf = applicabilityImportGroupOf
 
 // exitAuditDefaultWireHubCaps is the default comma-separated Hub capability
 // list assumed by offline exit-audit wire evaluation.
-const exitAuditDefaultWireHubCaps = memsrc.HubCapMemoryApplicability + "," + memsrc.HubCapMemoryApplicabilityReincluded
+const exitAuditDefaultWireHubCaps = wire.HubCapabilityMemoryApplicability + "," + wire.HubCapabilityMemoryApplicabilityReincluded
 
 // exitAuditOpts are the command's options.
 type exitAuditOpts struct {
@@ -171,7 +172,7 @@ func exitAuditCandidates(st *store.State, src offlineExitSources, today, lang st
 func parseExitAuditWireHubCaps(raw string) ([]string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return []string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded}, nil
+		return []string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded}, nil
 	}
 	if strings.EqualFold(s, "none") {
 		return []string{}, nil
@@ -182,21 +183,21 @@ func parseExitAuditWireHubCaps(raw string) ([]string, error) {
 		switch tok {
 		case "":
 			return nil, fmt.Errorf("-wire-hub-caps %q: empty capability token", raw)
-		case memsrc.HubCapMemoryApplicability:
+		case wire.HubCapabilityMemoryApplicability:
 			hasApp = true
-		case memsrc.HubCapMemoryApplicabilityReincluded:
+		case wire.HubCapabilityMemoryApplicabilityReincluded:
 			hasReinc = true
 		default:
 			return nil, fmt.Errorf("-wire-hub-caps %q: unknown capability %q (want %s, %s, or none)",
-				raw, tok, memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded)
+				raw, tok, wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded)
 		}
 	}
 	caps := make([]string, 0, 2)
 	if hasApp {
-		caps = append(caps, memsrc.HubCapMemoryApplicability)
+		caps = append(caps, wire.HubCapabilityMemoryApplicability)
 	}
 	if hasReinc {
-		caps = append(caps, memsrc.HubCapMemoryApplicabilityReincluded)
+		caps = append(caps, wire.HubCapabilityMemoryApplicabilityReincluded)
 	}
 	return caps, nil
 }

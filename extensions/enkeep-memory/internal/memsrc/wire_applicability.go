@@ -16,30 +16,19 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
-)
-
-// Hub handshake capability identifiers advertising wire applicability support
-// in wire.HubInfo.Capabilities.
-const (
-	// HubCapMemoryApplicability indicates the Hub accepts optional where/who/when
-	// applicability blocks on memory.entries items using opaque place IDs and
-	// per-dimension validation fallback.
-	HubCapMemoryApplicability = "memory_applicability"
-	// HubCapMemoryApplicabilityReincluded indicates the Hub evaluates
-	// where.reincluded alongside where.excluded.
-	HubCapMemoryApplicabilityReincluded = "memory_applicability_reincluded"
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 // HubSupportsWireApplicability reports whether the Hub advertised the
 // memory_applicability capability during initialize.
 func HubSupportsWireApplicability(caps []string) bool {
-	return slices.Contains(caps, HubCapMemoryApplicability)
+	return slices.Contains(caps, wire.HubCapabilityMemoryApplicability)
 }
 
 // HubSupportsWireReincluded reports whether the Hub advertised the
 // memory_applicability_reincluded capability during initialize.
 func HubSupportsWireReincluded(caps []string) bool {
-	return slices.Contains(caps, HubCapMemoryApplicabilityReincluded)
+	return slices.Contains(caps, wire.HubCapabilityMemoryApplicabilityReincluded)
 }
 
 // Wire applicability audit thresholds and Hub memory.entries validation bounds:
@@ -496,7 +485,7 @@ type WireFoldOptions struct {
 	// Now is the evaluation day (YYYY-MM-DD) passed to settle.FoldForWire.
 	Now string
 	// HubReincluded mirrors settle.FoldForWire's hubReincluded parameter.
-	// Driven by HubCapMemoryApplicabilityReincluded; false by default.
+	// Driven by wire.HubCapabilityMemoryApplicabilityReincluded; false by default.
 	HubReincluded bool
 	// ExpectedHubSystemID, when non-empty, is compared against settle.HubSystemPersona.
 	// A mismatch is counted under SystemMappingMismatch; entries carrying exclusions

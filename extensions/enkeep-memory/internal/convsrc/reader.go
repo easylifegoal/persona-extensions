@@ -125,13 +125,11 @@ func (s *Source) SpaceOf(chatID string) string {
 	return ""
 }
 
-// hubConversation is the single pre-SDK adapter for wire.AssistantConversation
-// capturing the optional space and project coordinates added on newer hubs
-// until sdk/go/wire/wire_gen.go carries them directly.
+// hubConversation embeds wire.AssistantConversation (which carries Space and
+// Project directly from the SDK) and retains optional legacy OriginSpace for
+// baseline Hub.Conversations space inference on older hubs.
 type hubConversation struct {
 	wire.AssistantConversation
-	Space       string `json:"space,omitempty"`
-	Project     string `json:"project,omitempty"`
 	OriginSpace string `json:"origin_space,omitempty"`
 }
 
@@ -245,8 +243,8 @@ func (h Hub) ConversationPlaces(ctx context.Context, since time.Time) ([]Convers
 	seen := make(map[string]bool)
 	var out []ConversationPlace
 	for page := 0; page < maxConversationPlacePages; page++ {
-		var r hubConversationsResult
-		if err := h.H.Call(ctx, "assistant.conversations", p, &r); err != nil {
+		r, err := h.H.AssistantConversations(ctx, p)
+		if err != nil {
 			return out, mapErr(err)
 		}
 		for _, c := range r.Items {

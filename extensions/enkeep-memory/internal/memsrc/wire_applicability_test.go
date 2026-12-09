@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/profile"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 // ValidateWireTripleForHub validates all three wire applicability blocks in
@@ -1821,9 +1822,9 @@ func TestHubCapabilityHelpers(t *testing.T) {
 	}{
 		{"nil_caps", nil, false, false},
 		{"unrelated_caps", []string{"inbox_group", "tool_views"}, false, false},
-		{"applicability_only", []string{"inbox_group", HubCapMemoryApplicability}, true, false},
-		{"reincluded_only", []string{HubCapMemoryApplicabilityReincluded}, false, true},
-		{"both_caps", []string{HubCapMemoryApplicability, HubCapMemoryApplicabilityReincluded}, true, true},
+		{"applicability_only", []string{"inbox_group", wire.HubCapabilityMemoryApplicability}, true, false},
+		{"reincluded_only", []string{wire.HubCapabilityMemoryApplicabilityReincluded}, false, true},
+		{"both_caps", []string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded}, true, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

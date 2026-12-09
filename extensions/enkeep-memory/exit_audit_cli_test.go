@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 // buildExitAuditFixture writes a synthetic state directory with two
@@ -416,7 +417,7 @@ func TestExitAuditWireHubCapsAssumptionFlag(t *testing.T) {
 	}
 	if !repBoth.Pass || repBoth.WireAssumptions == nil || !repBoth.WireAssumptions.HubReincluded ||
 		repBoth.WireAssumptions.Status != exitaudit.WireStatusEvaluated || repBoth.WireAssumptions.Reason != "" ||
-		!slices.Equal(repBoth.WireAssumptions.HubCapabilities, []string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded}) {
+		!slices.Equal(repBoth.WireAssumptions.HubCapabilities, []string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded}) {
 		t.Fatalf("default WireAssumptions = %+v (pass=%v), want status=evaluated + both caps + HubReincluded=true", repBoth.WireAssumptions, repBoth.Pass)
 	}
 	if repBoth.WireAudit == nil || repBoth.WireAudit.NoSend != 0 || repBoth.WireAudit.Attached != 1 {
@@ -426,14 +427,14 @@ func TestExitAuditWireHubCapsAssumptionFlag(t *testing.T) {
 	// 2. memory_applicability ONLY (HubReincluded=false): exclusion_not_expressible omits whole entry.
 	repAppOnly, err := runExitAudit(exitAuditOpts{
 		State: dir, Today: "2026-12-07", ResidentBytes: memsrc.ResidentBytes,
-		WireHubCaps: memsrc.HubCapMemoryApplicability,
+		WireHubCaps: wire.HubCapabilityMemoryApplicability,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !repAppOnly.Pass || repAppOnly.WireAssumptions == nil || repAppOnly.WireAssumptions.HubReincluded ||
 		repAppOnly.WireAssumptions.Status != exitaudit.WireStatusEvaluated || repAppOnly.WireAssumptions.Reason != "" ||
-		!slices.Equal(repAppOnly.WireAssumptions.HubCapabilities, []string{memsrc.HubCapMemoryApplicability}) {
+		!slices.Equal(repAppOnly.WireAssumptions.HubCapabilities, []string{wire.HubCapabilityMemoryApplicability}) {
 		t.Fatalf("app-only WireAssumptions = %+v (pass=%v)", repAppOnly.WireAssumptions, repAppOnly.Pass)
 	}
 	if repAppOnly.WireAudit == nil || repAppOnly.WireAudit.NoSend != 1 ||
@@ -517,7 +518,7 @@ func TestExitAuditWireHubCapsAssumptionFlag(t *testing.T) {
 		t.Fatalf("error Failures = %+v, want single %s=1", repErr.Failures, exitaudit.CheckWireNotEvaluated)
 	}
 	directErrAssump, directErrAudit, directErrNotEv := exitaudit.ResolveWireEvaluation(
-		[]string{memsrc.HubCapMemoryApplicability, memsrc.HubCapMemoryApplicabilityReincluded}, nil, injectedErr,
+		[]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded}, nil, injectedErr,
 	)
 	if !directErrNotEv || directErrAudit != nil ||
 		directErrAssump.Status != repErr.WireAssumptions.Status ||
