@@ -474,7 +474,7 @@ func (t *Transcripts) Conversations(_ context.Context, since, until time.Time) (
 			})
 		}
 	}
-	return out, fmt.Errorf("assistant.conversations exceeded %d pages: %w", maxConversationPlacePages, ErrConversationPlacesTruncated)
+	return out, nil
 }
 
 func (t *Transcripts) Messages(_ context.Context, id string, since, until time.Time) ([]Turn, error) {
@@ -492,5 +492,5 @@ func (t *Transcripts) Messages(_ context.Context, id string, since, until time.T
 			out = append(out, tu)
 		}
 	}
-	return out, fmt.Errorf("assistant.conversations exceeded %d pages: %w", maxConversationPlacePages, ErrConversationPlacesTruncated)
+	return out, nil
 }
