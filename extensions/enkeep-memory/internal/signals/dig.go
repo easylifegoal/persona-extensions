@@ -159,6 +159,8 @@ func dig(ctx context.Context, o *Options, st *store.State, g *gathered, hits []h
 		}
 		rec.Bytes = got.bytes
 		rec.Entries = keepMined(o, st, j.h.sess, rec, got)
+		j.got.shown = nil
+		j.got.entries = nil
 		res.SegmentBytes += got.bytes
 		if got.bytes > 0 {
 			res.Digs++
@@ -184,7 +186,7 @@ func dig(ctx context.Context, o *Options, st *store.State, g *gathered, hits []h
 		for _, j := range jobs {
 			if j.got.bytes > 0 {
 				s.Units++
-				s.Lines += len(j.got.shown)
+				s.Lines += j.got.shownCount
 				s.Bytes += j.got.bytes
 			}
 		}
@@ -452,10 +454,11 @@ type mined struct {
 
 // minedAnswer is what a dig's stretch was and what the model said it teaches.
 type minedAnswer struct {
-	entries []mined
-	shown   map[int]hubapi.Item // the items the model saw, by seq: what a quote must be in
-	bytes   int
-	err     error // reading or mining the stretch failed
+	entries    []mined
+	shown      map[int]hubapi.Item // retained items referenced by entries (quote check in toEntry)
+	shownCount int                 // full count of items shown to the model (for st.Sources.Lines)
+	bytes      int
+	err        error // reading or mining the stretch failed
 }
 
 // ask reads the dig's stretch (the only unfolded read) and asks what it teaches. Safe to run concurrently.
@@ -485,8 +488,26 @@ func ask(ctx context.Context, o *Options, s *session, h hit, rec *entry.Dig) min
 	for _, it := range seg {
 		got.shown[it.Seq] = it
 	}
+	// Record the full shown count before any return path so st.Sources.Lines
+	// matches pre-shrink counts across early return, mine errors, parse errors,
+	// and success; then retain only items referenced by mined entries.
+	got.shownCount = len(got.shown)
+	shrinkShown := func(entries []mined) {
+		if len(entries) == 0 {
+			got.shown = nil
+			return
+		}
+		kept := make(map[int]hubapi.Item, len(entries))
+		for _, m := range entries {
+			if it, ok := got.shown[m.Seq]; ok {
+				kept[m.Seq] = it
+			}
+		}
+		got.shown = kept
+	}
 	cs := calls(seg)
 	if len(cs) == 0 && len(ctxLines) == 0 {
+		shrinkShown(nil)
 		return got
 	}
 	in := struct {
@@ -505,6 +526,7 @@ func ask(ctx context.Context, o *Options, s *session, h hit, rec *entry.Dig) min
 		if !errors.Is(err, model.ErrPaused) {
 			o.logf("signals: mine %s: %v", rec.ID, err)
 		}
+		shrinkShown(nil)
 		got.err = fmt.Errorf("mine failed: %w", err)
 		return got
 	}
@@ -513,10 +535,12 @@ func ask(ctx context.Context, o *Options, s *session, h hit, rec *entry.Dig) min
 	}
 	if err := json.Unmarshal([]byte(resp.Text), &out); err != nil {
 		o.logf("signals: mine %s: answer: %v", rec.ID, err)
+		shrinkShown(nil)
 		got.err = fmt.Errorf("mine answer: %w", err)
 		return got
 	}
 	got.entries = out.Entries
+	shrinkShown(got.entries)
 	return got
 }
 

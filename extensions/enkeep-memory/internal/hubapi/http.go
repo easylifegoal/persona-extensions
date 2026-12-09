@@ -428,7 +428,15 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 			if streamFold {
 				switch it.Kind {
 				case "tool_use":
-					folder.addToolUse(it.ID, it.Seq, it.TS, it.ToolName, it.Input)
+					var input []byte
+					if isEditWriteTool(it.ToolName) {
+						if len(it.Input) > 0 {
+							input = it.Input
+						} else if it.Text != "" {
+							input = []byte(it.Text)
+						}
+					}
+					folder.addToolUse(it.ID, it.Seq, it.TS, it.ToolName, input)
 					if it.Seq > last {
 						last = it.Seq
 					}

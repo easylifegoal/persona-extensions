@@ -3,10 +3,12 @@ package signals_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -513,4 +515,289 @@ func BenchmarkSignalsRunMemory(b *testing.B) {
 	b.ReportMetric(benchSignalsMiB(uint64(lastFoldBytes)), "fold_bytes_MiB")
 	b.ReportMetric(benchSignalsMiB(uint64(lastSegBytes)), "segment_bytes_MiB")
 	b.ReportMetric(float64(lastDigs), "digs")
+}
+
+// TestSignalsRunArtifactsParityDump runs signals.Run end-to-end through real
+// hubapi.HTTP pagination over a deterministic synthetic corpus covering
+// cross-page streaming folding (thinking-first run, empty tool_input Text
+// fallback, >10 tools, server KindFold separation), correction judging, cards,
+// todos, memories, and all four ask() return paths (early empty return, mine
+// error, mine parse error, and mined quote verification).
+//
+// When ENKEEP_SIGNALS_PARITY_OUT is set, writes all canonical JSON artifacts
+// (signals.json, model_requests.json, result.json, state_digs.json,
+// state_corrections.json, state_sources.json, observed_entries.json) for
+// byte-for-byte baseline-vs-head diffing across two worktrees. Uses only
+// exported APIs so this file copies verbatim onto baseline commits.
+func TestSignalsRunArtifactsParityDump(t *testing.T) {
+	const day = "2026-08-15"
+	dayStart := time.Date(2026, 8, 15, 8, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 8, 16, 4, 0, 0, 0, time.UTC)
+	ts := func(sec int) string { return dayStart.Add(time.Duration(sec) * time.Second).Format(time.RFC3339) }
+
+	// Session 1: multi-page raw work items (pageSize=3) with thinking-first run,
+	// Edit empty tool_input Text fallback, >10 tools, errors, and server KindFold.
+	s1Items := []map[string]any{
+		{"id": "p1", "seq": 1, "ts": ts(1), "role": "user", "kind": "text", "text": "Inspect orchard drip valves"},
+		{"id": "p2-think", "seq": 2, "ts": ts(2), "role": "assistant", "kind": "thinking", "text": "planning valve check"},
+		{"id": "p3", "seq": 3, "ts": ts(3), "role": "assistant", "kind": "tool_use", "tool_name": "Read", "tool_use_id": "c1", "tool_input": map[string]any{"path": "/orchard/v.go"}},
+		{"id": "p4", "seq": 4, "ts": ts(4), "role": "assistant", "kind": "tool_use", "tool_name": "Edit", "tool_use_id": "c2", "tool_input": map[string]any{"file_path": "/orchard/shed.go"}},
+		{"id": "p5", "seq": 5, "ts": ts(5), "role": "user", "kind": "tool_result", "tool_use_id": "c2", "text": "failed", "is_error": true},
+		{"id": "p6", "seq": 6, "ts": ts(6), "role": "assistant", "kind": "tool_use", "tool_name": "Edit", "tool_use_id": "c3", "text": `{"file_path":"/orchard/fallback.go"}`},
+		{"id": "p7", "seq": 7, "ts": ts(7), "role": "user", "kind": "tool_result", "tool_use_id": "c3", "text": "failed", "outcome": map[string]any{"status": "failed"}},
+		{"id": "p8", "seq": 8, "ts": ts(8), "role": "assistant", "kind": "tool_use", "tool_name": "Write", "tool_use_id": "c4", "tool_input": map[string]any{"file_path": "/orchard/shed.go"}},
+		{"id": "p9", "seq": 9, "ts": ts(9), "role": "assistant", "kind": "tool_use", "tool_name": "Bash", "tool_use_id": "c5", "tool_input": map[string]any{"cmd": "echo ok"}},
+		{"id": "p10", "seq": 10, "ts": ts(10), "role": "assistant", "kind": "tool_use", "tool_name": "Grep", "tool_use_id": "c6", "tool_input": map[string]any{"q": "v"}},
+		{"id": "p11", "seq": 11, "ts": ts(11), "role": "assistant", "kind": "tool_use", "tool_name": "Glob", "tool_use_id": "c7", "tool_input": map[string]any{"q": "*"}},
+		{"id": "p12", "seq": 12, "ts": ts(12), "role": "assistant", "kind": "tool_use", "tool_name": "ToolA", "tool_use_id": "c8", "tool_input": map[string]any{"k": 1}},
+		{"id": "p13", "seq": 13, "ts": ts(13), "role": "assistant", "kind": "tool_use", "tool_name": "ToolB", "tool_use_id": "c9", "tool_input": map[string]any{"k": 2}},
+		{"id": "p14", "seq": 14, "ts": ts(14), "role": "assistant", "kind": "tool_use", "tool_name": "ToolC", "tool_use_id": "c10", "tool_input": map[string]any{"k": 3}},
+		{"id": "p15", "seq": 15, "ts": ts(15), "role": "assistant", "kind": "tool_use", "tool_name": "ToolD", "tool_use_id": "c11", "tool_input": map[string]any{"k": 4}},
+		{"id": "p16", "seq": 16, "ts": ts(16), "role": "assistant", "kind": "tool_use", "tool_name": "ToolE", "tool_use_id": "c12", "tool_input": map[string]any{"k": 5}},
+		{"id": "p17", "seq": 17, "ts": ts(17), "role": "assistant", "kind": "text", "text": "Valves inspected."},
+		{"id": "p18", "seq": 18, "ts": ts(18), "role": "assistant", "kind": "fold", "fold": map[string]any{"items": 2, "tools": 2, "through_seq": 19, "errors": 1, "tool_names": []string{"Bash", "Edit"}}},
+		{"id": "p20", "seq": 20, "ts": ts(20), "role": "assistant", "kind": "tool_use", "tool_name": "Bash", "tool_use_id": "c13", "tool_input": map[string]any{"cmd": "echo tail"}},
+		{"id": "p21", "seq": 21, "ts": ts(21), "role": "user", "kind": "tool_result", "tool_use_id": "c13", "text": "tail err", "is_error": true},
+	}
+
+	// Session 2: four separated error folds exercising all four ask() return paths.
+	s2Items := []map[string]any{
+		{"id": "d-f0", "seq": 10, "ts": ts(10), "role": "assistant", "kind": "fold", "fold": map[string]any{"items": 2, "tools": 2, "through_seq": 12, "errors": 1, "tool_names": []string{"Bash"}}},
+		{"id": "d-f1", "seq": 100, "ts": ts(100), "role": "assistant", "kind": "fold", "fold": map[string]any{"items": 3, "tools": 2, "through_seq": 103, "errors": 1, "tool_names": []string{"Bash"}}},
+		{"id": "d-f2", "seq": 200, "ts": ts(200), "role": "assistant", "kind": "fold", "fold": map[string]any{"items": 3, "tools": 2, "through_seq": 203, "errors": 1, "tool_names": []string{"Bash"}}},
+		{"id": "d-u3", "seq": 299, "ts": ts(299), "role": "user", "kind": "text", "text": "Check pottery kiln sensor"},
+		{"id": "d-f3", "seq": 300, "ts": ts(300), "role": "assistant", "kind": "fold", "fold": map[string]any{"items": 3, "tools": 2, "through_seq": 303, "errors": 1, "tool_names": []string{"Bash"}}},
+	}
+	s2Segs := map[int][]map[string]any{
+		10: {
+			{"id": "seg0-th1", "seq": 10, "ts": ts(10), "role": "assistant", "kind": "thinking", "text": "quiet thought 1"},
+			{"id": "seg0-th2", "seq": 11, "ts": ts(11), "role": "assistant", "kind": "thinking", "text": "quiet thought 2"},
+		},
+		100: {
+			{"id": "seg1-tu", "seq": 100, "ts": ts(100), "role": "assistant", "kind": "tool_use", "tool_name": "Bash", "tool_use_id": "sc1", "tool_input": map[string]any{"cmd": "fail-mine"}},
+			{"id": "seg1-tr", "seq": 101, "ts": ts(101), "role": "user", "kind": "tool_result", "tool_use_id": "sc1", "text": "timeout err", "is_error": true},
+		},
+		200: {
+			{"id": "seg2-tu", "seq": 200, "ts": ts(200), "role": "assistant", "kind": "tool_use", "tool_name": "Bash", "tool_use_id": "sc2", "tool_input": map[string]any{"cmd": "bad-json"}},
+			{"id": "seg2-tr", "seq": 201, "ts": ts(201), "role": "user", "kind": "tool_result", "tool_use_id": "sc2", "text": "parse err", "is_error": true},
+		},
+		300: {
+			{"id": "seg3-tu", "seq": 300, "ts": ts(300), "role": "assistant", "kind": "tool_use", "tool_name": "Bash", "tool_use_id": "sc3", "tool_input": map[string]any{"cmd": "check-kiln"}},
+			{"id": "seg3-tr", "seq": 301, "ts": ts(301), "role": "user", "kind": "tool_result", "tool_use_id": "sc3", "text": "kiln thermocouple drifted", "is_error": true},
+			{"id": "seg3-th", "seq": 302, "ts": ts(302), "role": "assistant", "kind": "thinking", "text": "drift confirmed"},
+		},
+	}
+
+	// Session 3: correction trigger.
+	s3Items := []map[string]any{
+		{"id": "c-a1", "seq": 1, "ts": ts(1), "role": "assistant", "kind": "text", "text": "Should I open the north shed vent?"},
+		{"id": "c-u2", "seq": 2, "ts": ts(2), "role": "user", "kind": "text", "text": "No, that's wrong, never open the north vent before noon."},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/sessions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sessions": []map[string]any{
+					{"machine_id": "bench-host", "session_id": "s-tool-multi", "title": "Orchard Valves", "agent": "synth", "started_at": ts(0), "updated_at": ts(30), "status": "done"},
+					{"machine_id": "bench-host", "session_id": "s-dig-paths", "title": "Pottery Kiln", "agent": "synth", "started_at": ts(5), "updated_at": ts(310), "status": "done"},
+					{"machine_id": "bench-host", "session_id": "s-corr", "title": "Greenhouse Vents", "agent": "synth", "started_at": ts(10), "updated_at": ts(20), "status": "done"},
+				},
+				"has_more": false,
+			})
+		case "/api/v1/interactions/history":
+			if r.URL.Query().Get("before_id") != "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"interactions": []any{}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"interactions": []map[string]any{{
+					"interaction": map[string]any{
+						"id": "card-p1", "machine_id": "bench-host", "session_id": "s-corr", "kind": "ask_user",
+						"created_at": ts(15), "questions": []map[string]any{{"question": "Which hose for orchard bed?"}},
+					},
+					"status":     "resolved",
+					"resolution": map[string]any{"answered_by": "user", "answers": map[string]string{"Which hose for orchard bed?": "Use the blue hose"}},
+				}},
+			})
+		case "/api/v1/todos":
+			reopened := dayStart.Add(12 * time.Second)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"todos": []map[string]any{{
+					"id": "todo-p1", "title": "Inspect orchard trellis", "updated_at": ts(15), "reopened_at": reopened,
+				}},
+			})
+		case "/api/v1/sessions/bench-host/s-tool-multi/items":
+			q := r.URL.Query()
+			if q.Get("through_seq") != "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "more": false})
+				return
+			}
+			after, _ := strconv.Atoi(q.Get("after_seq"))
+			var rem []map[string]any
+			for _, it := range s1Items {
+				if it["seq"].(int) > after {
+					rem = append(rem, it)
+				}
+			}
+			more := len(rem) > 3
+			if more {
+				rem = rem[:3]
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": rem, "more_after": more})
+		case "/api/v1/sessions/bench-host/s-dig-paths/items":
+			q := r.URL.Query()
+			if q.Get("through_seq") != "" {
+				from, _ := strconv.Atoi(q.Get("from_seq"))
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": s2Segs[from], "more": false})
+				return
+			}
+			if q.Get("after_seq") != "0" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "more_after": false})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": s2Items, "more_after": false})
+		case "/api/v1/sessions/bench-host/s-corr/items":
+			if r.URL.Query().Get("after_seq") != "0" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "more_after": false})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": s3Items, "more_after": false})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	type recordedReq struct {
+		Step string `json:"step"`
+		User string `json:"user"`
+	}
+	var reqs []recordedReq
+	parityModel := &parityScriptModel{
+		complete: func(req model.Request) (model.Response, error) {
+			reqs = append(reqs, recordedReq{Step: req.Step, User: req.User})
+			switch req.Step {
+			case "signals_correct":
+				return model.Response{Text: `{"verdicts":[{"i":0,"correction":true,"issue_key":"north-vent-noon","issue_text":"Never open the north greenhouse vent before noon"}]}`}, nil
+			case "signals_dig":
+				var in struct {
+					Title string `json:"session_title"`
+					Hits  []struct {
+						H int `json:"h"`
+					} `json:"hits"`
+				}
+				_ = json.Unmarshal([]byte(req.User), &in)
+				type dec struct {
+					H      int    `json:"h"`
+					Dig    bool   `json:"dig"`
+					Reason string `json:"reason"`
+				}
+				out := struct {
+					Decisions []dec `json:"decisions"`
+				}{}
+				for _, h := range in.Hits {
+					out.Decisions = append(out.Decisions, dec{H: h.H, Dig: in.Title == "Pottery Kiln", Reason: "parity check"})
+				}
+				raw, _ := json.Marshal(out)
+				return model.Response{Text: string(raw)}, nil
+			case "signals_mine":
+				switch {
+				case strings.Contains(req.User, "fail-mine"):
+					return model.Response{}, errors.New("simulated mine failure")
+				case strings.Contains(req.User, "bad-json"):
+					return model.Response{Text: "{broken-mine-json"}, nil
+				case strings.Contains(req.User, "kiln thermocouple drifted"):
+					return model.Response{Text: `{"entries":[{"facet":"tools","kind":"pitfall","object":"kiln-sensor","text":"Check pottery kiln thermocouple before firing","pitfall":"thermocouple drift","seq":301,"quote":"kiln thermocouple drifted"}]}`}, nil
+				default:
+					return model.Response{Text: `{"entries":[]}`}, nil
+				}
+			default:
+				return model.Response{Text: `{}`}, nil
+			}
+		},
+	}
+
+	dir := t.TempDir()
+	st := &store.State{Entries: map[string]*entry.Entry{}}
+	var observed []*entry.Entry
+	h := &hubapi.HTTP{
+		Base:   srv.URL,
+		Token:  "tok-parity",
+		Client: srv.Client(),
+		Call: func(_ context.Context, method string, _ any, out any) error {
+			if method == "assistant.memory" {
+				raw, _ := json.Marshal(map[string]any{"entries": []hubapi.MemoryFile{
+					{Name: "orchard.md", Description: "Orchard schedule", Created: dayStart.Add(-24 * time.Hour)},
+				}})
+				return json.Unmarshal(raw, out)
+			}
+			return &hubapi.WaitingHub{Change: "H2"}
+		},
+	}
+
+	res, err := signals.Run(context.Background(), st, day, signals.Options{
+		Hub:   h,
+		Model: parityModel,
+		Lang:  "en",
+		Loc:   time.UTC,
+		Now:   func() time.Time { return now },
+		Dir:   dir,
+		Observe: func(e *entry.Entry, _ string) string {
+			observed = append(observed, e)
+			return fmt.Sprintf("e-obs-%d", len(observed))
+		},
+		Run:     "run-parity",
+		Workers: 1,
+	})
+	if err != nil {
+		t.Fatalf("signals.Run: %v", err)
+	}
+	// Verify all four ask() return paths were exercised and Lines totals 2+2+2+4=10.
+	src := st.Sources[entry.SrcTools+"/segments"]
+	if src == nil || src.Units != 4 || src.Lines != 10 {
+		t.Fatalf("st.Sources[tools/segments] = %+v, want Units=4 Lines=10", src)
+	}
+	if len(observed) != 1 || res.Corrections != 1 || res.Digs != 4 {
+		t.Fatalf("unexpected parity summary: observed=%d corrections=%d digs=%d", len(observed), res.Corrections, res.Digs)
+	}
+
+	outDir := os.Getenv("ENKEEP_SIGNALS_PARITY_OUT")
+	if outDir == "" {
+		outDir = t.TempDir()
+	}
+	if err := os.MkdirAll(outDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	signalsJSON, err := os.ReadFile(filepath.Join(dir, "signals.json"))
+	if err != nil {
+		t.Fatalf("read signals.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "signals.json"), signalsJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeJSON := func(name string, v any) {
+		raw, err := json.MarshalIndent(v, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal %s: %v", name, err)
+		}
+		raw = append(raw, '\n')
+		if err := os.WriteFile(filepath.Join(outDir, name), raw, 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	writeJSON("model_requests.json", reqs)
+	writeJSON("result.json", res)
+	writeJSON("state_digs.json", st.Digs)
+	writeJSON("state_corrections.json", st.Corrections)
+	writeJSON("state_sources.json", st.Sources)
+	writeJSON("observed_entries.json", observed)
+}
+
+type parityScriptModel struct {
+	complete func(model.Request) (model.Response, error)
+}
+
+func (m *parityScriptModel) Complete(_ context.Context, req model.Request) (model.Response, error) {
+	return m.complete(req)
 }

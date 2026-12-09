@@ -455,6 +455,9 @@ func TestAskShrinksShownToReferencedEntries(t *testing.T) {
 		if len(got.shown) != 0 {
 			t.Fatalf("len(got.shown) = %d with 0 mined entries, want 0", len(got.shown))
 		}
+		if got.shownCount != 501 {
+			t.Fatalf("got.shownCount = %d, want 501", got.shownCount)
+		}
 	})
 
 	t.Run("one_mined_entry_keeps_only_referenced_seq", func(t *testing.T) {
@@ -467,6 +470,9 @@ func TestAskShrinksShownToReferencedEntries(t *testing.T) {
 		}
 		if len(got.shown) != 1 {
 			t.Fatalf("len(got.shown) = %d with 1 mined entry, want 1", len(got.shown))
+		}
+		if got.shownCount != 501 {
+			t.Fatalf("got.shownCount = %d, want 501", got.shownCount)
 		}
 		if _, ok := got.shown[2]; !ok {
 			t.Fatalf("got.shown missing referenced seq 2: %+v", got.shown)
@@ -483,6 +489,52 @@ func TestAskShrinksShownToReferencedEntries(t *testing.T) {
 		}
 		if len(got.shown) != 0 {
 			t.Fatalf("len(got.shown) = %d on mine error, want 0", len(got.shown))
+		}
+		if got.shownCount != 501 {
+			t.Fatalf("got.shownCount = %d on mine error, want 501", got.shownCount)
+		}
+	})
+
+	t.Run("mine_parse_error_drops_shown_map", func(t *testing.T) {
+		m := scriptedDigModel{mineReply: func(model.Request) (model.Response, error) {
+			return model.Response{Text: "{broken-json"}, nil
+		}}
+		got := ask(context.Background(), &Options{Hub: hub, Model: m, Lang: "en", Loc: time.UTC}, sess, h, rec)
+		if got.err == nil {
+			t.Fatal("expected parse error from ask")
+		}
+		if len(got.shown) != 0 {
+			t.Fatalf("len(got.shown) = %d on parse error, want 0", len(got.shown))
+		}
+		if got.shownCount != 501 {
+			t.Fatalf("got.shownCount = %d on parse error, want 501", got.shownCount)
+		}
+	})
+
+	t.Run("early_return_drops_shown_map", func(t *testing.T) {
+		onlyThink := []hubapi.Item{
+			{ID: "th-1", Seq: 1, At: at(1), Kind: hubapi.KindThinking, Text: "silent 1"},
+			{ID: "th-2", Seq: 2, At: at(2), Kind: hubapi.KindThinking, Text: "silent 2"},
+		}
+		earlyHub := &preBuiltItemsHub{segments: map[string][]hubapi.Item{"s-early": onlyThink}}
+		earlySess := &session{
+			Session: hubapi.Session{Machine: "m1", ID: "s-early", Title: "Pottery Kiln", Started: at(0), Updated: at(10)},
+			Ref:     "agents/m1/s-early",
+			Source:  entry.SrcAgent,
+			start:   dayStart,
+			end:     dayStart.AddDate(0, 0, 1),
+		}
+		earlyRec := &entry.Dig{ID: "d-early", Signal: entry.SigRetry, Ref: earlySess.Ref, Day: day, HitSeq: 1, FromSeq: 1, ThruSeq: 2}
+		earlyHit := hit{Signal: entry.SigRetry, Ref: earlySess.Ref, sess: earlySess, Seq: 1, What: "1 error"}
+		got := ask(context.Background(), &Options{Hub: earlyHub, Model: noopMineModel{}, Lang: "en", Loc: time.UTC}, earlySess, earlyHit, earlyRec)
+		if got.err != nil {
+			t.Fatalf("early ask: %v", got.err)
+		}
+		if len(got.shown) != 0 {
+			t.Fatalf("len(got.shown) = %d on early return, want 0", len(got.shown))
+		}
+		if got.shownCount != 2 {
+			t.Fatalf("got.shownCount = %d on early return, want 2", got.shownCount)
 		}
 	})
 }
