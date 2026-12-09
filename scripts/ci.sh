@@ -115,6 +115,9 @@ step limits
 if [ -z "$PKG_ID" ] || [ "$PKG_ID" = enkeep-memory ]; then
   go -C extensions/enkeep-memory test -count=1 -run '^TestFoldNearDuplicatesAndSupersedeLargePoolParityAndSpeed$' ./internal/recall/
   go -C extensions/enkeep-memory test -count=1 -run '^TestEncodeStateStreamingNoValueSliceBoxing$' ./internal/store/
+  go -C extensions/enkeep-memory test -count=1 -run '^TestFoldWorkSkipsInputAllocForNonEditTools$' ./internal/hubapi/
+  go -C extensions/enkeep-memory test -count=1 -run '^TestGatherFoldBytesBoundedAllocation$' ./internal/signals/
+  go -C extensions/enkeep-memory test -count=1 -run '^TestDigSegmentBytesBoundedAllocation$' ./internal/signals/
 else
   echo "limits: enkeep-memory-only tests not selected for $PKG_ID"
 fi

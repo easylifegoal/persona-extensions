@@ -485,10 +485,14 @@ func FoldWork(items []Item, known bool) []Item {
 	return w.finish()
 }
 
+// editWriteKeywords must contain ONLY lowercase ASCII letters ('a'..'z'); the
+// ASCII fast path in containsFoldASCII relies on `(b | 0x20) == lowerSub[j]`
+// matching solely lowercase ASCII letters and their uppercase counterparts.
 var editWriteKeywords = [...]string{"edit", "write"}
 
 // containsFoldASCII reports whether pure-ASCII s contains the lowercase ASCII
-// substring lowerSub without allocating a lowercased copy.
+// letter substring lowerSub without allocating a lowercased copy. All bytes of
+// lowerSub must be lowercase ASCII letters ('a'..'z').
 func containsFoldASCII(s, lowerSub string) bool {
 	n := len(lowerSub)
 	if len(s) < n {

@@ -86,12 +86,7 @@ func benchSignalsMiB(n uint64) float64 {
 	return float64(n) / (1024 * 1024)
 }
 
-type recordedModelReq struct {
-	Step string `json:"step"`
-	User string `json:"user"`
-}
-
-func writeParityArtifacts(tb testing.TB, outDir, runDir string, reqs []recordedModelReq, res *signals.Result, st *store.State, observed []*entry.Entry) {
+func writeParityArtifacts(tb testing.TB, outDir, runDir string, reqs []model.Request, res *signals.Result, st *store.State, observed []*entry.Entry) {
 	tb.Helper()
 	if err := os.MkdirAll(outDir, 0o700); err != nil {
 		tb.Fatal(err)
@@ -145,7 +140,7 @@ type benchSignalsModel struct {
 	lastMineOnce sync.Once
 	recordReqs   bool
 	reqMu        sync.Mutex
-	reqs         []recordedModelReq
+	reqs         []model.Request
 	correctCall  atomic.Int64
 	digCall      atomic.Int64
 	digPlanned   atomic.Int64
@@ -158,7 +153,7 @@ func (m *benchSignalsModel) Complete(_ context.Context, req model.Request) (mode
 	}
 	if m.recordReqs {
 		m.reqMu.Lock()
-		m.reqs = append(m.reqs, recordedModelReq{Step: req.Step, User: req.User})
+		m.reqs = append(m.reqs, req)
 		m.reqMu.Unlock()
 	}
 	switch req.Step {
@@ -784,16 +779,28 @@ func BenchmarkSignalsRunMemory(b *testing.B) {
 		}
 		if parityOut != "" && i == b.N-1 {
 			stubM.reqMu.Lock()
-			reqs := append([]recordedModelReq(nil), stubM.reqs...)
+			reqs := append([]model.Request(nil), stubM.reqs...)
 			stubM.reqMu.Unlock()
-			// Canonical sort so concurrent Workers=4 requests diff deterministically.
-			sort.Slice(reqs, func(a, c int) bool {
-				if reqs[a].Step != reqs[c].Step {
-					return reqs[a].Step < reqs[c].Step
+			// Canonical sort by full serialized model.Request so concurrent
+			// Workers=4 requests diff byte-for-byte deterministically across all fields.
+			type canonicalReq struct {
+				key string
+				req model.Request
+			}
+			canon := make([]canonicalReq, len(reqs))
+			for idx, r := range reqs {
+				raw, err := json.Marshal(r)
+				if err != nil {
+					b.Fatalf("marshal model.Request[%d]: %v", idx, err)
 				}
-				return reqs[a].User < reqs[c].User
-			})
-			writeParityArtifacts(b, parityOut, dir, reqs, res, st, observed)
+				canon[idx] = canonicalReq{key: string(raw), req: r}
+			}
+			sort.Slice(canon, func(a, c int) bool { return canon[a].key < canon[c].key })
+			sortedReqs := make([]model.Request, len(canon))
+			for idx, c := range canon {
+				sortedReqs[idx] = c.req
+			}
+			writeParityArtifacts(b, parityOut, dir, sortedReqs, res, st, observed)
 		}
 
 		lastGather, lastPostGather, lastTotal = gatherPeak, postPeak, totalPeak
@@ -970,10 +977,10 @@ func TestSignalsRunArtifactsParityDump(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	var reqs []recordedModelReq
+	var reqs []model.Request
 	parityModel := &parityScriptModel{
 		complete: func(req model.Request) (model.Response, error) {
-			reqs = append(reqs, recordedModelReq{Step: req.Step, User: req.User})
+			reqs = append(reqs, req)
 			switch req.Step {
 			case "signals_correct":
 				return model.Response{Text: `{"verdicts":[{"i":0,"correction":true,"issue_key":"north-vent-noon","issue_text":"Never open the north greenhouse vent before noon"}]}`}, nil

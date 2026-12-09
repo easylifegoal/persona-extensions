@@ -1,5 +1,15 @@
 # enkeep-memory changelog
 
+## 0.7.22
+
+- **Streaming cross-page work folding, incremental JSON byte counting, bounded dig shown retention, and post-digest reference cleanup (`internal/hubapi`, `internal/signals`, `internal/curate`).**
+  - Extract a single `workFolder` state machine in `internal/hubapi` shared by `FoldWork` and `HTTP.items` so paginated folded reads (`q.Fold && q.Through == 0`) fold contiguous `tool_use`, `tool_result`, and `thinking` items across page boundaries without buffering raw work payloads in memory, flushing cleanly at every return point (mid-pagination errors, page-cap truncation, empty sentinel pages, stalled cursors, and loop completion) while preserving raw-item pagination cursors, `thinking`-first fold headers (`ID`/`Seq`/`At`), and unfolded `From..Through` reads unchanged.
+  - Share `isEditWriteTool` across `editedFileBytes`, `workFolder.addItem`, and streaming HTTP folding with a zero-allocation ASCII fast path and `strings.ToLower` + `strings.Contains` Unicode fallback for non-ASCII bytes (`>= 0x80`) over the same keyword list, skipping `[]byte`/`string` input copies for unrelated tool calls while preserving the empty-`tool_input` fallback to `it.Text` and removing the unused `editedFile` helper.
+  - Replace whole-slice `json.Marshal` byte-length calculations in `signals.gather` (`FoldBytes`) and `signals.ask` (`SegmentBytes`) with `jsonItemsBytes`, reusing a single `bytes.Buffer` and `json.NewEncoder` for exact byte-length parity (including `nil`, empty slice, HTML escaping, and encode-error `0`).
+  - Record `minedAnswer.shownCount` before all four `signals.ask` return paths (empty early return, model error, reply parse error, and success) so `st.Sources["tools/segments"].Lines` stays unchanged while shrinking `got.shown` to only items referenced by mined entries and clearing `j.got.shown`/`j.got.entries` after `keepMined`.
+  - Release Stage 1 slice references (`units`, `byRef`, `admitted`, `decisions`) after Stage 2 digestion in `Curator.RunDaily` while retaining `nUnits` for active-day and `collectEnd` accounting.
+  - Register the three non-race allocation probes under `scripts/ci.sh` `limits`. Prompt versions, ruleset versions, manifest settings schema, and the root marketplace catalog are unchanged.
+
 ## 0.7.21
 
 - **Never mark truncated or unparseable model replies as done; unify binary splitting, reporting, and forced-rerun recovery.**
