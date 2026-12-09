@@ -597,3 +597,54 @@ func TestHTTPItemsPagedStreamingFoldBoundedLiveHeap(t *testing.T) {
 			float64(page40HeapDelta)/(1024*1024), float64(maxLiveDelta)/(1024*1024))
 	}
 }
+
+// Verifies isEditWriteTool matches strings.ToLower + strings.Contains across
+// pure-ASCII mixed case, Unicode U+0130 case folding into "edit"/"write",
+// non-matching non-ASCII names, and empty string.
+func TestIsEditWriteToolUnicodeAndASCIIParity(t *testing.T) {
+	cases := []struct {
+		name string
+		tool string
+		want bool
+	}{
+		{name: "ascii_edit_title", tool: "Edit", want: true},
+		{name: "ascii_write_upper", tool: "WRITE", want: true},
+		{name: "ascii_notebook_edit", tool: "NotebookEdit", want: true},
+		{name: "ascii_mixed_write", tool: "mcp__orchard__WrItE_file", want: true},
+		{name: "ascii_mixed_edit", tool: "MultiEdIt", want: true},
+		{name: "ascii_bash_false", tool: "Bash", want: false},
+		{name: "ascii_read_false", tool: "Read", want: false},
+		{name: "ascii_grep_false", tool: "Grep", want: false},
+		{name: "unicode_u0130_edit", tool: "ED\u0130T", want: true},
+		{name: "unicode_u0130_write", tool: "WR\u0130TE", want: true},
+		{name: "unicode_u0130_notebook_edit", tool: "NotebookEd\u0130t", want: true},
+		{name: "unicode_u0130_prefixed_write", tool: "mcp__wr\u0130te_note", want: true},
+		{name: "unicode_cjk_non_match", tool: "果园工具", want: false},
+		{name: "unicode_latin_non_match", tool: "B\u00e4sh", want: false},
+		{name: "unicode_u0130_non_match", tool: "R\u0130AD", want: false},
+		{name: "empty_string", tool: "", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isEditWriteTool(tc.tool); got != tc.want {
+				t.Fatalf("isEditWriteTool(%q) = %v, want %v", tc.tool, got, tc.want)
+			}
+		})
+	}
+
+	// End-to-end check through FoldWork: U+0130 edit/write tool names still extract file paths.
+	at := time.Date(2026, 8, 15, 12, 0, 0, 0, time.UTC)
+	folded := FoldWork([]Item{
+		{ID: "u1", Seq: 1, At: at, Kind: KindToolUse, Tool: "ED\u0130T", Text: `{"file_path":"/orchard/unicode-edit.go"}`},
+		{ID: "u2", Seq: 2, At: at.Add(time.Second), Kind: KindToolUse, Tool: "WR\u0130TE", Text: `{"file_path":"/orchard/unicode-write.go"}`},
+		{ID: "u3", Seq: 3, At: at.Add(2 * time.Second), Kind: KindToolUse, Tool: "果园工具", Text: `{"file_path":"/orchard/ignored.go"}`},
+	}, true)
+	want := []Item{
+		{ID: "fold:u1", Seq: 1, At: at, Kind: KindFold, Fold: &Fold{
+			From: 1, To: 3, Calls: 3, Errors: 0, Known: true,
+			Files: []string{"/orchard/unicode-edit.go", "/orchard/unicode-write.go"},
+			Tools: []string{"ED\u0130T", "WR\u0130TE", "果园工具"},
+		}},
+	}
+	assertItemsExact(t, "unicode_u0130_foldwork", folded, want)
+}
