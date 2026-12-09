@@ -189,21 +189,88 @@ func servePagedHubItems(t *testing.T, all []hubItem, pageSize int, failAtPage in
 	return srv
 }
 
+func assertItemsExact(t *testing.T, label string, got, want []Item) {
+	t.Helper()
+	gotJSON, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("%s: marshal got: %v", label, err)
+	}
+	wantJSON, err := json.Marshal(want)
+	if err != nil {
+		t.Fatalf("%s: marshal want: %v", label, err)
+	}
+	if !bytes.Equal(gotJSON, wantJSON) {
+		t.Fatalf("%s JSON mismatch:\ngot:  %s\nwant: %s", label, gotJSON, wantJSON)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%s item count = %d, want %d", label, len(got), len(want))
+	}
+	for i := range want {
+		if (got[i].Fold == nil) != (want[i].Fold == nil) {
+			t.Fatalf("%s item[%d] Fold presence mismatch: got=%+v want=%+v", label, i, got[i].Fold, want[i].Fold)
+		}
+		if want[i].Fold != nil && got[i].Fold.Known != want[i].Fold.Known {
+			t.Fatalf("%s item[%d] Fold.Known = %v, want %v", label, i, got[i].Fold.Known, want[i].Fold.Known)
+		}
+	}
+}
+
 // Page-boundary invariance test: compares HTTP.ItemsPaged across page sizes
-// 1, 2, 3, 7, 500 against single-shot FoldWork over the full decoded stream and
-// hand-written expectations for thinking-first runs, empty tool_input Text
-// fallback, mid-pagination errors, page-cap truncation, empty sessions,
-// nil-fold sentinels, and unfolded segments.
+// 1, 2, 3, 7, 500 and edge cases against hand-written literal expectations
+// derived directly from buildParityHubItems() (independent of FoldWork).
 func TestHTTPItemsPagedStreamingFoldEquivalence(t *testing.T) {
 	all := buildParityHubItems()
-	wantAll := FoldWork(decodeExpectedRawItems(all), true)
-	wantAllJSON, err := json.Marshal(wantAll)
-	if err != nil {
-		t.Fatal(err)
+	base := time.Date(2026, 8, 15, 9, 0, 0, 0, time.UTC)
+	ts := func(sec int) time.Time { return base.Add(time.Duration(sec) * time.Second) }
+
+	// Hand-written full folded expectation derived directly from buildParityHubItems:
+	// [0] i1 user text
+	// [1] fold:i2-think (seq 2..19): 14 tool calls, 2 errors, 4 unique files
+	//     (incl. Edit empty tool_input Text fallback /orchard/fallback.go), 10 capped tools
+	// [2] i20 agent text
+	// [3] i21 notice (source:supervision)
+	// [4] i22 server KindFold (seq 22..24, stays separate from trailing raw work)
+	// [5] fold:i25 trailing raw work (seq 25..27): 1 call, 1 error, ["Bash"]
+	wantAll := []Item{
+		{ID: "i1", Seq: 1, At: ts(1), Kind: KindUser, Text: "Check orchard irrigation valves"},
+		{ID: "fold:i2-think", Seq: 2, At: ts(2), Kind: KindFold, Fold: &Fold{
+			From: 2, To: 19, Calls: 14, Errors: 2, Known: true,
+			Files: []string{"/orchard/shed.go", "/orchard/log.ipynb", "/orchard/fallback.go", "/orchard/pump.go"},
+			Tools: []string{"Read", "Edit", "Write", "NotebookEdit", "Bash", "Grep", "Glob", "MultiEdit", "ToolAlpha", "ToolBeta"},
+		}},
+		{ID: "i20", Seq: 20, At: ts(20), Kind: KindAgent, Text: "Valves checked and shed.go updated."},
+		{ID: "i21", Seq: 21, At: ts(21), Kind: KindNotice, Text: "Relayed reminder", Notice: "source:supervision"},
+		{ID: "i22", Seq: 22, At: ts(22), Kind: KindFold, Fold: &Fold{
+			From: 22, To: 24, Calls: 2, Errors: 1, Known: true,
+			Files: []string{"/bakery/oven.go"},
+			Tools: []string{"Bash", "Edit"},
+		}},
+		{ID: "fold:i25", Seq: 25, At: ts(25), Kind: KindFold, Fold: &Fold{
+			From: 25, To: 27, Calls: 1, Errors: 1, Known: true,
+			Tools: []string{"Bash"},
+		}},
 	}
-	wantFiles := []string{"/orchard/shed.go", "/orchard/log.ipynb", "/orchard/fallback.go", "/orchard/pump.go"}
-	wantTools := []string{"Read", "Edit", "Write", "NotebookEdit", "Bash", "Grep", "Glob", "MultiEdit", "ToolAlpha", "ToolBeta"}
-	wantThinkAt := time.Date(2026, 8, 15, 9, 0, 2, 0, time.UTC)
+	// Hand-written partial expectation for all[:8] (seq 1..8, error on page 3 at pageSize=4).
+	wantPartial := []Item{
+		{ID: "i1", Seq: 1, At: ts(1), Kind: KindUser, Text: "Check orchard irrigation valves"},
+		{ID: "fold:i2-think", Seq: 2, At: ts(2), Kind: KindFold, Fold: &Fold{
+			From: 2, To: 8, Calls: 4, Errors: 1, Known: true,
+			Files: []string{"/orchard/shed.go", "/orchard/log.ipynb"},
+			Tools: []string{"Read", "Edit", "Write", "NotebookEdit"},
+		}},
+	}
+	// Hand-written truncated expectation for all[:12] (seq 1..12, 3 pages x 4 items).
+	wantTrunc := []Item{
+		{ID: "i1", Seq: 1, At: ts(1), Kind: KindUser, Text: "Check orchard irrigation valves"},
+		{ID: "fold:i2-think", Seq: 2, At: ts(2), Kind: KindFold, Fold: &Fold{
+			From: 2, To: 12, Calls: 7, Errors: 2, Known: true,
+			Files: []string{"/orchard/shed.go", "/orchard/log.ipynb", "/orchard/fallback.go"},
+			Tools: []string{"Read", "Edit", "Write", "NotebookEdit", "Bash", "Grep"},
+		}},
+	}
+
+	// Verify FoldWork itself against the hand-written literal expectation.
+	assertItemsExact(t, "FoldWork(all)", FoldWork(decodeExpectedRawItems(all), true), wantAll)
 
 	// 1. Page-size matrix across cross-page work runs, thinking-first ID/At,
 	// empty tool_input fallback, >10 tools, duplicate files, and server KindFold.
@@ -218,40 +285,7 @@ func TestHTTPItemsPagedStreamingFoldEquivalence(t *testing.T) {
 			if got.Truncated {
 				t.Fatalf("ItemsPaged(pageSize=%d): unexpected Truncated=true", pageSize)
 			}
-			gotJSON, err := json.Marshal(got.Items)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(gotJSON, wantAllJSON) {
-				t.Fatalf("pageSize=%d JSON mismatch:\ngot:  %s\nwant: %s", pageSize, gotJSON, wantAllJSON)
-			}
-			// Hand-written checks: thinking-first run preserves leading ID/Seq/At,
-			// 14 tool calls, 2 errors, 4 unique files (including Text fallback),
-			// 10 capped tools in first-seen order, and server KindFold stays separate.
-			if len(got.Items) != 6 {
-				t.Fatalf("folded item count = %d, want 6: %s", len(got.Items), gotJSON)
-			}
-			f1 := got.Items[1]
-			if f1.ID != "fold:i2-think" || f1.Seq != 2 || !f1.At.Equal(wantThinkAt) {
-				t.Fatalf("thinking-first fold header = {ID:%q Seq:%d At:%v}, want {fold:i2-think 2 %v}", f1.ID, f1.Seq, f1.At, wantThinkAt)
-			}
-			if f1.Kind != KindFold || f1.Fold == nil ||
-				f1.Fold.From != 2 || f1.Fold.To != 19 ||
-				f1.Fold.Calls != 14 || f1.Fold.Errors != 2 || !f1.Fold.Known {
-				t.Fatalf("first fold summary = %+v, want From=2 To=19 Calls=14 Errors=2 Known=true", f1.Fold)
-			}
-			if strings.Join(f1.Fold.Files, ",") != strings.Join(wantFiles, ",") {
-				t.Fatalf("first fold files = %v, want %v", f1.Fold.Files, wantFiles)
-			}
-			if strings.Join(f1.Fold.Tools, ",") != strings.Join(wantTools, ",") {
-				t.Fatalf("first fold tools = %v, want %v", f1.Fold.Tools, wantTools)
-			}
-			if got.Items[4].Kind != KindFold || got.Items[4].Fold == nil ||
-				got.Items[4].Fold.From != 22 || got.Items[4].Fold.To != 24 ||
-				got.Items[5].Kind != KindFold || got.Items[5].Fold == nil ||
-				got.Items[5].Fold.From != 25 || got.Items[5].Fold.To != 27 {
-				t.Fatalf("server KindFold must remain separate from trailing raw fold: [4]=%+v [5]=%+v", got.Items[4].Fold, got.Items[5].Fold)
-			}
+			assertItemsExact(t, fmt.Sprintf("pageSize=%d", pageSize), got.Items, wantAll)
 		})
 	}
 
@@ -267,12 +301,7 @@ func TestHTTPItemsPagedStreamingFoldEquivalence(t *testing.T) {
 		if got.Pages != 2 {
 			t.Fatalf("Pages = %d, want 2", got.Pages)
 		}
-		wantPartial := FoldWork(decodeExpectedRawItems(all[:8]), true)
-		wantPartialJSON, _ := json.Marshal(wantPartial)
-		gotJSON, _ := json.Marshal(got.Items)
-		if !bytes.Equal(gotJSON, wantPartialJSON) {
-			t.Fatalf("partial folded JSON mismatch on error:\ngot:  %s\nwant: %s", gotJSON, wantPartialJSON)
-		}
+		assertItemsExact(t, "mid_pagination_error", got.Items, wantPartial)
 	})
 
 	// 3. Page-cap truncation returns Truncated=true and exact folded items up to cap.
@@ -291,12 +320,7 @@ func TestHTTPItemsPagedStreamingFoldEquivalence(t *testing.T) {
 		if !got.Truncated || got.Pages != 3 {
 			t.Fatalf("got Truncated=%v Pages=%d, want true / 3", got.Truncated, got.Pages)
 		}
-		wantTrunc := FoldWork(decodeExpectedRawItems(all[:12]), true)
-		wantTruncJSON, _ := json.Marshal(wantTrunc)
-		gotJSON, _ := json.Marshal(got.Items)
-		if !bytes.Equal(gotJSON, wantTruncJSON) {
-			t.Fatalf("truncated folded JSON mismatch:\ngot:  %s\nwant: %s", gotJSON, wantTruncJSON)
-		}
+		assertItemsExact(t, "page_cap_truncation", got.Items, wantTrunc)
 	})
 
 	// 4. Empty session preserves nil Items slice (marshals to "null", 4 bytes).
@@ -325,11 +349,7 @@ func TestHTTPItemsPagedStreamingFoldEquivalence(t *testing.T) {
 			t.Fatalf("unfolded ItemsPaged: %v", err)
 		}
 		wantSeg := decodeExpectedRawItems(all[1:6])
-		wantSegJSON, _ := json.Marshal(wantSeg)
-		gotJSON, _ := json.Marshal(got.Items)
-		if !bytes.Equal(gotJSON, wantSegJSON) {
-			t.Fatalf("unfolded segment mismatch:\ngot:  %s\nwant: %s", gotJSON, wantSegJSON)
-		}
+		assertItemsExact(t, "unfolded_segment", got.Items, wantSeg)
 	})
 
 	// 6. Malformed nil-fold sentinel accompanied by valid items on the same page
@@ -345,10 +365,142 @@ func TestHTTPItemsPagedStreamingFoldEquivalence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("nil-fold ItemsPaged: %v", err)
 		}
-		gotJSON, _ := json.Marshal(got.Items)
-		if !bytes.Equal(gotJSON, wantAllJSON) {
-			t.Fatalf("nil-fold parity mismatch:\ngot:  %s\nwant: %s", gotJSON, wantAllJSON)
+		assertItemsExact(t, "nil_fold_sentinel", got.Items, wantAll)
+	})
+
+	// 7. Wire JSON carrying explicit `"tool_input": null` on Edit does not fall
+	// back to Text (matches hubItem.item() where len(RawMessage("null")) == 4).
+	t.Run("null_tool_input_matches_unfolded_item_decode", func(t *testing.T) {
+		const rawPayload = `{"items":[` +
+			`{"id":"n1","seq":1,"ts":"2026-08-15T09:00:01Z","role":"user","kind":"text","text":"Check null tool_input"},` +
+			`{"id":"n2","seq":2,"ts":"2026-08-15T09:00:02Z","role":"assistant","kind":"tool_use","tool_name":"Edit","tool_use_id":"c1","tool_input":null,"text":"{\"file_path\":\"/orchard/should-not-fallback.go\"}"},` +
+			`{"id":"n3","seq":3,"ts":"2026-08-15T09:00:03Z","role":"assistant","kind":"tool_use","tool_name":"Edit","tool_use_id":"c2","tool_input":{"file_path":"/orchard/kept.go"}},` +
+			`{"id":"n4","seq":4,"ts":"2026-08-15T09:00:04Z","role":"assistant","kind":"text","text":"Done."}` +
+			`],"more_after":false,"more":false}`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/sessions/m1/s-null/items" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write([]byte(rawPayload))
+		}))
+		defer srv.Close()
+
+		h := &HTTP{Base: srv.URL, Token: "tok-parity", Client: srv.Client()}
+		folded, err := h.ItemsPaged(context.Background(), "m1", "s-null", ItemsQuery{Fold: true})
+		if err != nil {
+			t.Fatalf("folded ItemsPaged: %v", err)
 		}
+		wantFolded := []Item{
+			{ID: "n1", Seq: 1, At: ts(1), Kind: KindUser, Text: "Check null tool_input"},
+			{ID: "fold:n2", Seq: 2, At: ts(2), Kind: KindFold, Fold: &Fold{
+				From: 2, To: 3, Calls: 2, Errors: 0, Known: true,
+				Files: []string{"/orchard/kept.go"},
+				Tools: []string{"Edit"},
+			}},
+			{ID: "n4", Seq: 4, At: ts(4), Kind: KindAgent, Text: "Done."},
+		}
+		assertItemsExact(t, "null_tool_input_folded", folded.Items, wantFolded)
+
+		unfolded, err := h.ItemsPaged(context.Background(), "m1", "s-null", ItemsQuery{From: 1, Through: 4})
+		if err != nil {
+			t.Fatalf("unfolded ItemsPaged: %v", err)
+		}
+		if len(unfolded.Items) != 4 || unfolded.Items[1].Text != "null" {
+			t.Fatalf("unfolded null tool_input item = %+v, want Text=\"null\"", unfolded.Items)
+		}
+	})
+
+	// 8. Open work run at tail of page 1 followed by an empty page 2 flushes cleanly.
+	t.Run("open_work_run_followed_by_empty_page", func(t *testing.T) {
+		var reqs atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/sessions/m1/s-empty-tail/items" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			switch reqs.Add(1) {
+			case 1:
+				page1 := []hubItem{
+					{ID: "e1", Seq: 1, TS: ts(1), Role: "user", Kind: "text", Text: "Inspect shed hinge"},
+					{ID: "e2-think", Seq: 2, TS: ts(2), Role: "assistant", Kind: "thinking", Text: "check hinge"},
+					{ID: "e3", Seq: 3, TS: ts(3), Role: "assistant", Kind: "tool_use", ToolName: "Edit", ToolUse: "ce1", Input: json.RawMessage(`{"file_path":"/orchard/shed.go"}`)},
+					{ID: "e4", Seq: 4, TS: ts(4), Role: "user", Kind: "tool_result", ToolUse: "ce1", Text: "err", IsError: true},
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": toWireHubItems(page1), "more_after": true})
+			case 2:
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "more_after": false})
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}))
+		defer srv.Close()
+
+		h := &HTTP{Base: srv.URL, Token: "tok-parity", Client: srv.Client()}
+		got, err := h.ItemsPaged(context.Background(), "m1", "s-empty-tail", ItemsQuery{Fold: true})
+		if err != nil {
+			t.Fatalf("ItemsPaged: %v", err)
+		}
+		if got.Truncated || got.Pages != 2 || reqs.Load() != 2 {
+			t.Fatalf("got Truncated=%v Pages=%d reqs=%d, want false / 2 / 2", got.Truncated, got.Pages, reqs.Load())
+		}
+		want := []Item{
+			{ID: "e1", Seq: 1, At: ts(1), Kind: KindUser, Text: "Inspect shed hinge"},
+			{ID: "fold:e2-think", Seq: 2, At: ts(2), Kind: KindFold, Fold: &Fold{
+				From: 2, To: 4, Calls: 1, Errors: 1, Known: true,
+				Files: []string{"/orchard/shed.go"},
+				Tools: []string{"Edit"},
+			}},
+		}
+		assertItemsExact(t, "open_work_run_followed_by_empty_page", got.Items, want)
+	})
+
+	// 9. Stalled pagination cursor (last <= prevLast) flushes open work run and stops with Truncated=true.
+	t.Run("stalled_cursor_last_le_prevLast_flushes_and_truncates", func(t *testing.T) {
+		var reqs atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/sessions/m1/s-stalled/items" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			switch reqs.Add(1) {
+			case 1:
+				page1 := []hubItem{
+					{ID: "s1", Seq: 1, TS: ts(1), Role: "user", Kind: "text", Text: "Check stalled pagination"},
+					{ID: "s2", Seq: 2, TS: ts(2), Role: "assistant", Kind: "tool_use", ToolName: "Edit", ToolUse: "cs1", Input: json.RawMessage(`{"file_path":"/orchard/a.go"}`)},
+					{ID: "s3", Seq: 3, TS: ts(3), Role: "user", Kind: "tool_result", ToolUse: "cs1", Text: "ok"},
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": toWireHubItems(page1), "more_after": true})
+			case 2:
+				// Server fails to advance cursor and returns seq <= prevLast (3).
+				page2 := []hubItem{
+					{ID: "s2b", Seq: 2, TS: ts(2), Role: "assistant", Kind: "tool_use", ToolName: "Write", ToolUse: "cs2", Input: json.RawMessage(`{"file_path":"/orchard/b.go"}`)},
+					{ID: "s3b", Seq: 3, TS: ts(3), Role: "user", Kind: "tool_result", ToolUse: "cs2", Text: "failed", IsError: true},
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": toWireHubItems(page2), "more_after": true})
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}))
+		defer srv.Close()
+
+		h := &HTTP{Base: srv.URL, Token: "tok-parity", Client: srv.Client()}
+		got, err := h.ItemsPaged(context.Background(), "m1", "s-stalled", ItemsQuery{Fold: true})
+		if err != nil {
+			t.Fatalf("ItemsPaged: %v", err)
+		}
+		if !got.Truncated || got.Pages != 2 || reqs.Load() != 2 {
+			t.Fatalf("got Truncated=%v Pages=%d reqs=%d, want true / 2 / 2", got.Truncated, got.Pages, reqs.Load())
+		}
+		want := []Item{
+			{ID: "s1", Seq: 1, At: ts(1), Kind: KindUser, Text: "Check stalled pagination"},
+			{ID: "fold:s2", Seq: 2, At: ts(2), Kind: KindFold, Fold: &Fold{
+				From: 2, To: 3, Calls: 2, Errors: 1, Known: true,
+				Files: []string{"/orchard/a.go", "/orchard/b.go"},
+				Tools: []string{"Edit", "Write"},
+			}},
+		}
+		assertItemsExact(t, "stalled_cursor_last_le_prevLast", got.Items, want)
 	})
 }
 

@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"runtime/pprof"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,25 +27,28 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
-// Equal-scale synthetic corpus matching daily signals-stage workload shape:
-//   - 220 sessions total served via local httptest.Server HTTP pagination:
-//       * 30 long tool sessions (6 pages x 500 raw tool_use/tool_result items)
-//       * 170 ordinary folded sessions (~90 KiB folded each)
-//       * 20 hit+fold sessions (8 error folds each -> up to 160 dig segments)
-//   - 16 synthetic ask_user cards, 10 todos, 140 memory summaries, ~160 unfolded
-//     dig segments (~60 KiB each, ~9.5 MiB segment bytes), ~17-18 MiB fold bytes.
+// Synthetic multi-session benchmark corpus for signals.Run:
+//   - 200 synthetic sessions served via local httptest.Server HTTP pagination:
+//       * 150 ordinary folded sessions (placed first so g.Sessions accumulates early)
+//       * 25 hit+fold sessions (6 error folds each -> 150 dig segments)
+//       * 20 medium multi-page tool sessions (6 pages x 500 raw work items)
+//       * 5 heavy multi-page tool sessions (25 pages x 500 raw work items,
+//         placed late so raw unfolded buffering overlaps retained g.Sessions)
+//   - 20 synthetic ask_user cards and 100 synthetic memory summaries.
 //
 // Uses only exported package APIs (package signals_test) so this file copies
-// verbatim onto baseline commits for apples-to-apples before/after comparison.
+// verbatim onto baseline commits for before/after comparison.
 const (
-	benchToolSessions  = 30
-	benchToolPages     = 6
-	benchPageSize      = 500
-	benchPlainSessions = 170
-	benchHitSessions   = 20
-	benchTotalSessions = benchToolSessions + benchPlainSessions + benchHitSessions // 220
-	benchCardCount     = 16
-	benchMemoryCount   = 140
+	benchPlainSessions     = 150
+	benchHitSessions       = 25
+	benchToolSessions      = 20
+	benchHeavyToolSessions = 5
+	benchToolPages         = 6
+	benchHeavyToolPages    = 25
+	benchPageSize          = 500
+	benchTotalSessions     = benchPlainSessions + benchHitSessions + benchToolSessions + benchHeavyToolSessions // 200
+	benchCardCount         = 20
+	benchMemoryCount       = 100
 )
 
 type benchSignalsStagePeak struct {
@@ -81,22 +86,112 @@ func benchSignalsMiB(n uint64) float64 {
 	return float64(n) / (1024 * 1024)
 }
 
+type recordedModelReq struct {
+	Step string `json:"step"`
+	User string `json:"user"`
+}
+
+func writeParityArtifacts(tb testing.TB, outDir, runDir string, reqs []recordedModelReq, res *signals.Result, st *store.State, observed []*entry.Entry) {
+	tb.Helper()
+	if err := os.MkdirAll(outDir, 0o700); err != nil {
+		tb.Fatal(err)
+	}
+	signalsJSON, err := os.ReadFile(filepath.Join(runDir, "signals.json"))
+	if err != nil {
+		tb.Fatalf("read signals.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "signals.json"), signalsJSON, 0o600); err != nil {
+		tb.Fatal(err)
+	}
+	writeJSON := func(name string, v any) {
+		raw, err := json.MarshalIndent(v, "", "  ")
+		if err != nil {
+			tb.Fatalf("marshal %s: %v", name, err)
+		}
+		raw = append(raw, '\n')
+		if err := os.WriteFile(filepath.Join(outDir, name), raw, 0o600); err != nil {
+			tb.Fatalf("write %s: %v", name, err)
+		}
+	}
+	writeJSON("model_requests.json", reqs)
+	writeJSON("result.json", res)
+	writeJSON("state_digs.json", st.Digs)
+	writeJSON("state_corrections.json", st.Corrections)
+	writeJSON("state_sources.json", st.Sources)
+	writeJSON("observed_entries.json", observed)
+}
+
+func writeHeapProfileFile(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	runtime.GC()
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	werr := pprof.WriteHeapProfile(f)
+	cerr := f.Close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
+}
+
 type benchSignalsModel struct {
-	onFirstCall func()
-	firstOnce   sync.Once
-	correctCall atomic.Int64
-	digCall     atomic.Int64
-	mineCall    atomic.Int64
+	onFirstCall  func()
+	onLastMine   func()
+	firstOnce    sync.Once
+	lastMineOnce sync.Once
+	recordReqs   bool
+	reqMu        sync.Mutex
+	reqs         []recordedModelReq
+	correctCall  atomic.Int64
+	digCall      atomic.Int64
+	digPlanned   atomic.Int64
+	mineCall     atomic.Int64
 }
 
 func (m *benchSignalsModel) Complete(_ context.Context, req model.Request) (model.Response, error) {
 	if m.onFirstCall != nil {
 		m.firstOnce.Do(m.onFirstCall)
 	}
+	if m.recordReqs {
+		m.reqMu.Lock()
+		m.reqs = append(m.reqs, recordedModelReq{Step: req.Step, User: req.User})
+		m.reqMu.Unlock()
+	}
 	switch req.Step {
 	case "signals_correct":
 		m.correctCall.Add(1)
-		return model.Response{Text: `{"verdicts":[]}`, InTokens: 200, OutTokens: 10}, nil
+		var in struct {
+			Messages []struct {
+				I    int    `json:"i"`
+				Text string `json:"text"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal([]byte(req.User), &in)
+		type verdict struct {
+			I          int    `json:"i"`
+			Correction bool   `json:"correction"`
+			IssueKey   string `json:"issue_key"`
+			IssueText  string `json:"issue_text"`
+		}
+		out := struct {
+			Verdicts []verdict `json:"verdicts"`
+		}{Verdicts: []verdict{}}
+		for _, msg := range in.Messages {
+			if strings.Contains(msg.Text, "never clamp the lathe guard") {
+				out.Verdicts = append(out.Verdicts, verdict{
+					I:          msg.I,
+					Correction: true,
+					IssueKey:   "lathe-guard-check",
+					IssueText:  "Check lathe guard alignment before clamping",
+				})
+			}
+		}
+		raw, _ := json.Marshal(out)
+		return model.Response{Text: string(raw), InTokens: 200, OutTokens: 20}, nil
 	case "signals_dig":
 		m.digCall.Add(1)
 		var in struct {
@@ -105,6 +200,7 @@ func (m *benchSignalsModel) Complete(_ context.Context, req model.Request) (mode
 			} `json:"hits"`
 		}
 		_ = json.Unmarshal([]byte(req.User), &in)
+		m.digPlanned.Add(int64(len(in.Hits)))
 		type dec struct {
 			H       int    `json:"h"`
 			Dig     bool   `json:"dig"`
@@ -121,23 +217,83 @@ func (m *benchSignalsModel) Complete(_ context.Context, req model.Request) (mode
 		raw, _ := json.Marshal(out)
 		return model.Response{Text: string(raw), InTokens: 200, OutTokens: 40}, nil
 	case "signals_mine":
-		m.mineCall.Add(1)
+		n := m.mineCall.Add(1)
+		if m.onLastMine != nil && m.digPlanned.Load() > 0 && n == m.digPlanned.Load() {
+			m.lastMineOnce.Do(m.onLastMine)
+		}
+		var in struct {
+			Title string `json:"session_title"`
+			Calls []struct {
+				ResultSeq int `json:"result_seq"`
+			} `json:"calls"`
+		}
+		_ = json.Unmarshal([]byte(req.User), &in)
+		if in.Title >= "Carpentry Hit Bench 001" && in.Title <= "Carpentry Hit Bench 005" && len(in.Calls) > 0 && in.Calls[0].ResultSeq > 0 {
+			out := map[string]any{
+				"entries": []map[string]any{{
+					"facet":   "tools",
+					"kind":    "pitfall",
+					"object":  "bench-clamp",
+					"text":    "Recalibrate greenhouse bench clamp before testing",
+					"pitfall": "bench clamp drift",
+					"seq":     in.Calls[0].ResultSeq,
+					"quote":   "greenhouse-bench-segment-output--",
+				}},
+			}
+			raw, _ := json.Marshal(out)
+			return model.Response{Text: string(raw), InTokens: 200, OutTokens: 40}, nil
+		}
 		return model.Response{Text: `{"entries":[]}`, InTokens: 200, OutTokens: 10}, nil
 	default:
 		return model.Response{Text: `{}`, InTokens: 20, OutTokens: 10}, nil
 	}
 }
 
-func newBenchSignalsServer(b *testing.B, dayStart time.Time) *httptest.Server {
-	b.Helper()
-	// Shared synthetic payload templates (~2.0 to 4.5 KiB each) so the local
-	// test server generates pages lazily without inflating benchmark RSS.
-	toolPad := strings.Repeat("orchard-bench-tool-payload-data-", 64)
-	plainPad := strings.Repeat("bakery-bench-folded-summary-line-", 135)
-	hitPad := strings.Repeat("carpentry-bench-session-notes-log-", 125)
-	segPad := strings.Repeat("greenhouse-bench-segment-output--", 62)
+type benchSignalsServer struct {
+	*httptest.Server
+	rawMu    sync.Mutex
+	rawTotal int64
+	rawSess  map[string]int64
+}
 
-	// Precompute session metadata list once (~30 KiB total).
+func (s *benchSignalsServer) resetRawStats() {
+	s.rawMu.Lock()
+	s.rawTotal = 0
+	s.rawSess = map[string]int64{}
+	s.rawMu.Unlock()
+}
+
+func (s *benchSignalsServer) addRawBytes(id string, n int) {
+	s.rawMu.Lock()
+	s.rawTotal += int64(n)
+	s.rawSess[id] += int64(n)
+	s.rawMu.Unlock()
+}
+
+func (s *benchSignalsServer) rawStats() (totalBytes, maxSessionBytes int64) {
+	s.rawMu.Lock()
+	defer s.rawMu.Unlock()
+	totalBytes = s.rawTotal
+	for _, n := range s.rawSess {
+		if n > maxSessionBytes {
+			maxSessionBytes = n
+		}
+	}
+	return totalBytes, maxSessionBytes
+}
+
+func newBenchSignalsServer(tb testing.TB, dayStart time.Time) *benchSignalsServer {
+	tb.Helper()
+	// Shared synthetic payload templates so the local test server generates
+	// pages lazily without inflating benchmark RSS.
+	toolPad := strings.Repeat("orchard-bench-tool-payload-data-", 64)
+	heavyPad := strings.Repeat("orchard-heavy-tool-stream-payload-", 92)
+	plainPad := strings.Repeat("bakery-bench-folded-summary-line-", 150)
+	hitPad := strings.Repeat("carpentry-bench-session-notes-log-", 120)
+	segPad := strings.Repeat("greenhouse-bench-segment-output--", 50)
+
+	// Session order: plain -> hit -> medium tool -> heavy tool, so heavy
+	// multi-page unfolded tool sessions run after g.Sessions is populated.
 	sessionsList := make([]map[string]any, 0, benchTotalSessions)
 	addSess := func(id, title string, idx int) {
 		st := dayStart.Add(time.Duration(idx) * time.Minute)
@@ -151,14 +307,22 @@ func newBenchSignalsServer(b *testing.B, dayStart time.Time) *httptest.Server {
 			"status":     "done",
 		})
 	}
-	for i := 1; i <= benchToolSessions; i++ {
-		addSess(fmt.Sprintf("s-tool-%03d", i), fmt.Sprintf("Orchard Tool Bench %03d", i), i)
-	}
+	idx := 0
 	for i := 1; i <= benchPlainSessions; i++ {
-		addSess(fmt.Sprintf("s-plain-%03d", i), fmt.Sprintf("Bakery Fold Bench %03d", i), benchToolSessions+i)
+		idx++
+		addSess(fmt.Sprintf("s-plain-%03d", i), fmt.Sprintf("Bakery Fold Bench %03d", i), idx)
 	}
 	for i := 1; i <= benchHitSessions; i++ {
-		addSess(fmt.Sprintf("s-hit-%03d", i), fmt.Sprintf("Carpentry Hit Bench %03d", i), benchToolSessions+benchPlainSessions+i)
+		idx++
+		addSess(fmt.Sprintf("s-hit-%03d", i), fmt.Sprintf("Carpentry Hit Bench %03d", i), idx)
+	}
+	for i := 1; i <= benchToolSessions; i++ {
+		idx++
+		addSess(fmt.Sprintf("s-tool-%03d", i), fmt.Sprintf("Orchard Tool Bench %03d", i), idx)
+	}
+	for i := 1; i <= benchHeavyToolSessions; i++ {
+		idx++
+		addSess(fmt.Sprintf("s-heavy-%03d", i), fmt.Sprintf("Orchard Heavy Tool Bench %03d", i), idx)
 	}
 
 	cardsList := make([]map[string]any, 0, benchCardCount)
@@ -183,7 +347,14 @@ func newBenchSignalsServer(b *testing.B, dayStart time.Time) *httptest.Server {
 		})
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	bs := &benchSignalsServer{rawSess: map[string]int64{}}
+	writeGatherPage := func(w http.ResponseWriter, id string, body map[string]any) {
+		raw, _ := json.Marshal(body)
+		bs.addRawBytes(id, len(raw))
+		_, _ = w.Write(raw)
+	}
+
+	bs.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/api/v1/sessions":
 			offset := 0
@@ -221,7 +392,7 @@ func newBenchSignalsServer(b *testing.B, dayStart time.Time) *httptest.Server {
 			if throughStr := q.Get("through_seq"); throughStr != "" {
 				from, _ := strconv.Atoi(q.Get("from_seq"))
 				through, _ := strconv.Atoi(throughStr)
-				// Unfolded dig segment (~30 items x ~2 KiB ~= 60 KiB per dig).
+				// Unfolded synthetic dig segment (up to 30 items).
 				count := min(through-from+1, 30)
 				items := make([]map[string]any, 0, count)
 				for k := 0; k < count; k++ {
@@ -253,7 +424,7 @@ func newBenchSignalsServer(b *testing.B, dayStart time.Time) *httptest.Server {
 				startSeq := after + 1
 				endSeq := min(after+benchPageSize, total)
 				if startSeq > total {
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "more_after": false})
+					writeGatherPage(w, id, map[string]any{"items": []any{}, "more_after": false})
 					return
 				}
 				items := make([]map[string]any, 0, endSeq-startSeq+1)
@@ -285,37 +456,99 @@ func newBenchSignalsServer(b *testing.B, dayStart time.Time) *httptest.Server {
 						})
 					}
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "more_after": endSeq < total})
+				writeGatherPage(w, id, map[string]any{"items": items, "more_after": endSeq < total})
+				return
+
+			case strings.HasPrefix(id, "s-heavy-"):
+				total := benchHeavyToolPages * benchPageSize
+				startSeq := after + 1
+				endSeq := min(after+benchPageSize, total)
+				if startSeq > total {
+					writeGatherPage(w, id, map[string]any{"items": []any{}, "more_after": false})
+					return
+				}
+				items := make([]map[string]any, 0, endSeq-startSeq+1)
+				for seq := startSeq; seq <= endSeq; seq++ {
+					ts := dayStart.Add(time.Duration(seq) * time.Millisecond).Format(time.RFC3339Nano)
+					switch {
+					case seq == 1:
+						items = append(items, map[string]any{
+							"id": "hu1", "seq": seq, "ts": ts, "role": "user", "kind": "text",
+							"text": "Review heavy orchard harvest pipeline.",
+						})
+					case seq == 2:
+						items = append(items, map[string]any{
+							"id": "hth2", "seq": seq, "ts": ts, "role": "assistant", "kind": "thinking",
+							"text": "Planning heavy harvest check: " + heavyPad,
+						})
+					case seq == 3:
+						items = append(items, map[string]any{
+							"id": "he3", "seq": seq, "ts": ts, "role": "assistant", "kind": "tool_use",
+							"tool_name": "Edit", "tool_use_id": "hc-3",
+							"tool_input": map[string]any{"file_path": "/orchard/heavy.go", "pad": heavyPad},
+						})
+					case seq == 4:
+						items = append(items, map[string]any{
+							"id": "he4", "seq": seq, "ts": ts, "role": "assistant", "kind": "tool_use",
+							"tool_name": "Edit", "tool_use_id": "hc-4",
+							"text": `{"file_path":"/orchard/heavy-fallback.go"}`,
+						})
+					case seq == total:
+						items = append(items, map[string]any{
+							"id": "ha-end", "seq": seq, "ts": ts, "role": "assistant", "kind": "text",
+							"text": "Heavy harvest pipeline reviewed.",
+						})
+					case seq%2 == 1:
+						items = append(items, map[string]any{
+							"id": fmt.Sprintf("htu-%d", seq), "seq": seq, "ts": ts,
+							"role": "assistant", "kind": "tool_use", "tool_name": "Bash",
+							"tool_use_id": fmt.Sprintf("hc-%d", seq),
+							"tool_input":  map[string]any{"cmd": "inspect-heavy", "pad": heavyPad},
+						})
+					default:
+						items = append(items, map[string]any{
+							"id": fmt.Sprintf("htr-%d", seq), "seq": seq, "ts": ts,
+							"role": "user", "kind": "tool_result",
+							"tool_use_id": fmt.Sprintf("hc-%d", seq-1), "text": heavyPad,
+						})
+					}
+				}
+				writeGatherPage(w, id, map[string]any{"items": items, "more_after": endSeq < total})
 				return
 
 			case strings.HasPrefix(id, "s-plain-"):
 				if after > 0 {
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "more_after": false})
+					writeGatherPage(w, id, map[string]any{"items": []any{}, "more_after": false})
 					return
 				}
+				corrSess := id >= "s-plain-001" && id <= "s-plain-005"
 				items := make([]map[string]any, 0, 20)
 				for seq := 1; seq <= 20; seq++ {
 					ts := dayStart.Add(time.Duration(seq) * time.Second).Format(time.RFC3339)
 					role := "assistant"
+					txt := plainPad
 					if seq%2 == 1 {
 						role = "user"
+						if corrSess && seq == 3 {
+							txt = "No, that's wrong, never clamp the lathe guard without checking alignment. " + plainPad
+						}
 					}
 					items = append(items, map[string]any{
 						"id": fmt.Sprintf("%s-%d", id, seq), "seq": seq, "ts": ts,
-						"role": role, "kind": "text", "text": plainPad,
+						"role": role, "kind": "text", "text": txt,
 					})
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "more_after": false})
+				writeGatherPage(w, id, map[string]any{"items": items, "more_after": false})
 				return
 
 			case strings.HasPrefix(id, "s-hit-"):
 				if after > 0 {
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "more_after": false})
+					writeGatherPage(w, id, map[string]any{"items": []any{}, "more_after": false})
 					return
 				}
-				// 8 folds with errors (hitsPerSession = 8) plus folded context lines (~100 KiB/session).
-				items := make([]map[string]any, 0, 32)
-				for f := 0; f < 8; f++ {
+				// 6 folds with errors plus folded context lines.
+				items := make([]map[string]any, 0, 18)
+				for f := 0; f < 6; f++ {
 					base := f*50 + 1
 					ts0 := dayStart.Add(time.Duration(base) * time.Second).Format(time.RFC3339)
 					ts1 := dayStart.Add(time.Duration(base+5) * time.Second).Format(time.RFC3339)
@@ -344,24 +577,32 @@ func newBenchSignalsServer(b *testing.B, dayStart time.Time) *httptest.Server {
 						},
 					)
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "more_after": false})
+				writeGatherPage(w, id, map[string]any{"items": items, "more_after": false})
 				return
 			}
 		}
 		w.WriteHeader(http.StatusNotFound)
 	}))
-	b.Cleanup(srv.Close)
-	return srv
+	tb.Cleanup(bs.Close)
+	return bs
 }
 
-// BenchmarkSignalsRunMemory runs one equal-scale synthetic signals.Run pass
-// (220 sessions via real hubapi.HTTP pagination against httptest.Server,
-// ~17-18 MiB folded bytes, ~9.5 MiB dig segment bytes, Workers=4).
+// BenchmarkSignalsRunMemory runs one synthetic multi-session signals.Run pass
+// (200 sessions via real hubapi.HTTP pagination against httptest.Server,
+// Workers=4).
 // Splits memory sampling at the first Model.Complete call (shared identically
 // by baseline and optimized implementations with zero production hooks):
 //   - gather_{vmrss,heapinuse}_MiB (signals.gather + HTTP pagination)
 //   - post_gather_{vmrss,heapinuse}_MiB (ledger + screen + dig)
 //   - total_vmhwm_MiB, total_{vmrss,heapinuse,alloc}_MiB
+//   - raw_unfolded_{total,max_session}_MiB (wire JSON bytes before client folding)
+//
+// Optional env vars (no-ops when unset):
+//   - ENKEEP_SIGNALS_PARITY_OUT: writes the 7 canonical JSON artifacts for
+//     byte-for-byte baseline-vs-head diffing on the full benchmark corpus.
+//   - ENKEEP_SIGNALS_HEAPPROF_DIR: writes gather_end.pprof and
+//     post_gather_peak.pprof heap profiles (intended for a dedicated profiling
+//     pass rather than timed memory rounds).
 //
 // Intended for explicit manual invocation with -benchtime=1x; default go test skips benchmarks.
 func BenchmarkSignalsRunMemory(b *testing.B) {
@@ -371,6 +612,8 @@ func BenchmarkSignalsRunMemory(b *testing.B) {
 	)
 	dayStart := time.Date(2026, 8, 15, 8, 0, 0, 0, time.UTC)
 	now := time.Date(2026, 8, 16, 4, 0, 0, 0, time.UTC)
+	parityOut := os.Getenv("ENKEEP_SIGNALS_PARITY_OUT")
+	heapProfDir := os.Getenv("ENKEEP_SIGNALS_HEAPPROF_DIR")
 
 	srv := newBenchSignalsServer(b, dayStart)
 	memories := make([]hubapi.MemoryFile, benchMemoryCount)
@@ -391,6 +634,8 @@ func BenchmarkSignalsRunMemory(b *testing.B) {
 		lastFoldBytes  int
 		lastSegBytes   int
 		lastDigs       int
+		lastRawTotal   int64
+		lastRawMaxSess int64
 	)
 
 	runtime.GC()
@@ -398,10 +643,12 @@ func BenchmarkSignalsRunMemory(b *testing.B) {
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
+		srv.resetRawStats()
 		dir := b.TempDir()
 		st := &store.State{
 			Entries: map[string]*entry.Entry{},
 		}
+		var observed []*entry.Entry
 		h := &hubapi.HTTP{
 			Base:   srv.URL,
 			Token:  "tok-bench",
@@ -423,6 +670,7 @@ func BenchmarkSignalsRunMemory(b *testing.B) {
 			postPeak    benchSignalsStagePeak
 			totalPeak   benchSignalsStagePeak
 			totalHWM    uint64
+			profErr     error
 		)
 		sample := func(ph int32) {
 			var ms runtime.MemStats
@@ -441,13 +689,34 @@ func BenchmarkSignalsRunMemory(b *testing.B) {
 			mu.Unlock()
 		}
 
+		wantProf := heapProfDir != "" && i == b.N-1
+		recordProfErr := func(err error) {
+			if err == nil {
+				return
+			}
+			mu.Lock()
+			if profErr == nil {
+				profErr = err
+			}
+			mu.Unlock()
+		}
+
 		stubM := &benchSignalsModel{
+			recordReqs: parityOut != "" && i == b.N-1,
 			onFirstCall: func() {
 				sample(0)
+				if wantProf {
+					recordProfErr(writeHeapProfileFile(filepath.Join(heapProfDir, "gather_end.pprof")))
+				}
 				sawBoundary.Store(true)
 				atomic.StoreInt32(&phase, 1)
 				sample(1)
 			},
+		}
+		if wantProf {
+			stubM.onLastMine = func() {
+				recordProfErr(writeHeapProfileFile(filepath.Join(heapProfDir, "post_gather_peak.pprof")))
+			}
 		}
 
 		stopSample := make(chan struct{})
@@ -471,12 +740,17 @@ func BenchmarkSignalsRunMemory(b *testing.B) {
 		sample(0)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		res, err := signals.Run(ctx, st, day, signals.Options{
-			Hub:     h,
-			Model:   stubM,
-			Lang:    "en",
-			Loc:     time.UTC,
-			Now:     func() time.Time { return now },
-			Dir:     dir,
+			Hub:   h,
+			Model: stubM,
+			Lang:  "en",
+			Loc:   time.UTC,
+			Now:   func() time.Time { return now },
+			Dir:   dir,
+			Observe: func(e *entry.Entry, _ string) string {
+				observed = append(observed, e)
+				return fmt.Sprintf("e-bench-%d", len(observed))
+			},
+			Run:     "run-bench",
 			Workers: workers,
 		})
 		cancel()
@@ -488,20 +762,45 @@ func BenchmarkSignalsRunMemory(b *testing.B) {
 		if err != nil {
 			b.Fatalf("signals.Run: %v", err)
 		}
+		if profErr != nil {
+			b.Fatalf("write heap profile: %v", profErr)
+		}
 		if !sawBoundary.Load() {
 			b.Fatal("did not observe first Model.Complete boundary between gather and post_gather")
 		}
-		if res.FoldBytes < 14<<20 {
-			b.Fatalf("synthetic FoldBytes = %d (< 14 MiB), corpus scale too small", res.FoldBytes)
+		rawTotal, rawMaxSess := srv.rawStats()
+		if rawTotal < 250<<20 || rawMaxSess < 30<<20 {
+			b.Fatalf("synthetic raw unfolded bytes too small: total=%d max_session=%d", rawTotal, rawMaxSess)
 		}
-		if res.Digs < 100 || res.SegmentBytes < 6<<20 {
-			b.Fatalf("synthetic digs=%d SegmentBytes=%d, want >=100 digs and >=6 MiB", res.Digs, res.SegmentBytes)
+		if res.FoldBytes < 12<<20 {
+			b.Fatalf("synthetic FoldBytes = %d (< 12 MiB), corpus scale too small", res.FoldBytes)
+		}
+		if res.Digs != 150 || res.SegmentBytes < 5<<20 {
+			b.Fatalf("synthetic digs=%d SegmentBytes=%d, want 150 digs and >=5 MiB", res.Digs, res.SegmentBytes)
+		}
+		if res.Corrections != 5 || len(res.NewEntries) != 1 || len(res.Mined) != 30 || len(observed) != 31 {
+			b.Fatalf("synthetic summary corrections=%d new_entries=%d mined=%d observed=%d, want 5 / 1 / 30 / 31",
+				res.Corrections, len(res.NewEntries), len(res.Mined), len(observed))
+		}
+		if parityOut != "" && i == b.N-1 {
+			stubM.reqMu.Lock()
+			reqs := append([]recordedModelReq(nil), stubM.reqs...)
+			stubM.reqMu.Unlock()
+			// Canonical sort so concurrent Workers=4 requests diff deterministically.
+			sort.Slice(reqs, func(a, c int) bool {
+				if reqs[a].Step != reqs[c].Step {
+					return reqs[a].Step < reqs[c].Step
+				}
+				return reqs[a].User < reqs[c].User
+			})
+			writeParityArtifacts(b, parityOut, dir, reqs, res, st, observed)
 		}
 
 		lastGather, lastPostGather, lastTotal = gatherPeak, postPeak, totalPeak
 		lastTotalHWM = totalHWM
 		lastTotalAlloc = msAfter.TotalAlloc - msBefore.TotalAlloc
 		lastFoldBytes, lastSegBytes, lastDigs = res.FoldBytes, res.SegmentBytes, res.Digs
+		lastRawTotal, lastRawMaxSess = rawTotal, rawMaxSess
 	}
 
 	b.ReportMetric(benchSignalsMiB(lastGather.vmRSS), "gather_vmrss_MiB")
@@ -514,6 +813,8 @@ func BenchmarkSignalsRunMemory(b *testing.B) {
 	b.ReportMetric(benchSignalsMiB(lastTotalAlloc), "total_alloc_MiB")
 	b.ReportMetric(benchSignalsMiB(uint64(lastFoldBytes)), "fold_bytes_MiB")
 	b.ReportMetric(benchSignalsMiB(uint64(lastSegBytes)), "segment_bytes_MiB")
+	b.ReportMetric(benchSignalsMiB(uint64(lastRawTotal)), "raw_unfolded_total_MiB")
+	b.ReportMetric(benchSignalsMiB(uint64(lastRawMaxSess)), "raw_unfolded_max_session_MiB")
 	b.ReportMetric(float64(lastDigs), "digs")
 }
 
@@ -669,14 +970,10 @@ func TestSignalsRunArtifactsParityDump(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	type recordedReq struct {
-		Step string `json:"step"`
-		User string `json:"user"`
-	}
-	var reqs []recordedReq
+	var reqs []recordedModelReq
 	parityModel := &parityScriptModel{
 		complete: func(req model.Request) (model.Response, error) {
-			reqs = append(reqs, recordedReq{Step: req.Step, User: req.User})
+			reqs = append(reqs, recordedModelReq{Step: req.Step, User: req.User})
 			switch req.Step {
 			case "signals_correct":
 				return model.Response{Text: `{"verdicts":[{"i":0,"correction":true,"issue_key":"north-vent-noon","issue_text":"Never open the north greenhouse vent before noon"}]}`}, nil
@@ -766,32 +1063,7 @@ func TestSignalsRunArtifactsParityDump(t *testing.T) {
 	if outDir == "" {
 		outDir = t.TempDir()
 	}
-	if err := os.MkdirAll(outDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	signalsJSON, err := os.ReadFile(filepath.Join(dir, "signals.json"))
-	if err != nil {
-		t.Fatalf("read signals.json: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(outDir, "signals.json"), signalsJSON, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	writeJSON := func(name string, v any) {
-		raw, err := json.MarshalIndent(v, "", "  ")
-		if err != nil {
-			t.Fatalf("marshal %s: %v", name, err)
-		}
-		raw = append(raw, '\n')
-		if err := os.WriteFile(filepath.Join(outDir, name), raw, 0o600); err != nil {
-			t.Fatalf("write %s: %v", name, err)
-		}
-	}
-	writeJSON("model_requests.json", reqs)
-	writeJSON("result.json", res)
-	writeJSON("state_digs.json", st.Digs)
-	writeJSON("state_corrections.json", st.Corrections)
-	writeJSON("state_sources.json", st.Sources)
-	writeJSON("observed_entries.json", observed)
+	writeParityArtifacts(t, outDir, dir, reqs, res, st, observed)
 }
 
 type parityScriptModel struct {

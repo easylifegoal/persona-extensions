@@ -454,7 +454,11 @@ func (w *workFolder) addThinking(id string, seq int, at time.Time) {
 func (w *workFolder) addItem(it Item) {
 	switch it.Kind {
 	case KindToolUse:
-		w.addToolUse(it.ID, it.Seq, it.At, it.Tool, []byte(it.Text))
+		var input []byte
+		if isEditWriteTool(it.Tool) && it.Text != "" {
+			input = []byte(it.Text)
+		}
+		w.addToolUse(it.ID, it.Seq, it.At, it.Tool, input)
 	case KindToolResult:
 		w.addToolResult(it.ID, it.Seq, it.At, it.Err)
 	case KindThinking:
@@ -506,11 +510,6 @@ func editedFileBytes(tool string, input []byte) string {
 		return in.Path
 	}
 	return in.Notebook
-}
-
-// editedFile is the file a tool call writes (Edit, Write, MultiEdit, NotebookEdit and the like), or "".
-func editedFile(tool, input string) string {
-	return editedFileBytes(tool, []byte(input))
 }
 
 // The transcript records read here.

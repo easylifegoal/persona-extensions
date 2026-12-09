@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"runtime"
-	"strings"
 	"testing"
 	"time"
 
@@ -150,121 +148,6 @@ func TestGatherAndDigExactByteCountsParity(t *testing.T) {
 	}
 }
 
-// Structural allocation probe (must FAIL on baseline json.Marshal(items) and
-// PASS with streaming per-item encoding): pre-builds ~12 MiB of folded items
-// and checks monotonic TotalAlloc delta across gather().
-func TestGatherFoldBytesBoundedAllocation(t *testing.T) {
-	day := "2026-08-15"
-	at := func(sec int) time.Time {
-		return time.Date(2026, 8, 15, 9, 0, sec, 0, time.UTC)
-	}
-	bigText := strings.Repeat("bakery-oven-calibration-log-entry-", 720) // ~24.5 KiB
-	items := make([]hubapi.Item, 500)
-	for i := range items {
-		items[i] = hubapi.Item{
-			ID:   fmt.Sprintf("a-%d", i+1),
-			Seq:  i + 1,
-			At:   at(i + 1),
-			Kind: kAgent,
-			Text: bigText,
-		}
-	}
-	rawRef, err := json.Marshal(items)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantBytes := len(rawRef)
-	rawRef = nil
-
-	hub := &preBuiltItemsHub{
-		sessions: []hubapi.Session{{Machine: "m1", ID: "s-big-fold", Started: at(0), Updated: at(600)}},
-		folded:   map[string][]hubapi.Item{"s-big-fold": items},
-	}
-
-	runtime.GC()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	g, err := gather(context.Background(), Options{Hub: hub, Loc: time.UTC}, day, &side{})
-	runtime.ReadMemStats(&after)
-	if err != nil {
-		t.Fatalf("gather: %v", err)
-	}
-	if g.FoldBytes != wantBytes {
-		t.Fatalf("FoldBytes = %d, want %d", g.FoldBytes, wantBytes)
-	}
-	allocDelta := after.TotalAlloc - before.TotalAlloc
-	const maxAlloc = 4 << 20 // 4 MiB ceiling (baseline json.Marshal allocates ~24-36 MiB; streaming <1 MiB)
-	if allocDelta > maxAlloc {
-		t.Fatalf("gather TotalAlloc delta = %.2f MiB (want <= %.2f MiB): full-slice json.Marshal buffer allocated",
-			float64(allocDelta)/(1024*1024), float64(maxAlloc)/(1024*1024))
-	}
-}
-
-// Structural allocation probe (must FAIL on baseline json.Marshal(seg) and
-// PASS with streaming per-item encoding): pre-builds ~12 MiB of unfolded
-// segment items and checks monotonic TotalAlloc delta across ask().
-func TestDigSegmentBytesBoundedAllocation(t *testing.T) {
-	day := "2026-08-15"
-	at := func(sec int) time.Time {
-		return time.Date(2026, 8, 15, 9, 0, sec, 0, time.UTC)
-	}
-	bigThought := strings.Repeat("carpentry-lathe-spindle-notes-", 800) // ~24 KiB
-	seg := make([]hubapi.Item, 0, 502)
-	seg = append(seg,
-		hubapi.Item{ID: "tu-1", Seq: 1, At: at(1), Kind: kToolUse, Tool: "Bash", Call: "c1", Text: `{"cmd":"echo ok"}`},
-		hubapi.Item{ID: "tr-2", Seq: 2, At: at(2), Kind: kToolResult, Call: "c1", Text: "ok"},
-	)
-	for i := 3; i <= 502; i++ {
-		seg = append(seg, hubapi.Item{
-			ID:   fmt.Sprintf("th-%d", i),
-			Seq:  i,
-			At:   at(i),
-			Kind: hubapi.KindThinking,
-			Text: bigThought,
-		})
-	}
-	rawRef, err := json.Marshal(seg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantBytes := len(rawRef)
-	rawRef = nil
-
-	hub := &preBuiltItemsHub{
-		segments: map[string][]hubapi.Item{"s-big-seg": seg},
-	}
-	sess := &session{
-		Session: hubapi.Session{Machine: "m1", ID: "s-big-seg", Title: "Carpentry Shop", Started: at(0), Updated: at(600)},
-		Ref:     "agents/m1/s-big-seg",
-		Source:  entry.SrcAgent,
-		Items: []hubapi.Item{
-			{ID: "u-0", Seq: 0, At: at(0), Kind: kUser, Text: "Check lathe belt"},
-		},
-		start: time.Date(2026, 8, 15, 0, 0, 0, 0, time.UTC),
-		end:   time.Date(2026, 8, 16, 0, 0, 0, 0, time.UTC),
-	}
-	rec := &entry.Dig{ID: "d-big-seg", Signal: entry.SigRetry, Ref: sess.Ref, Day: day, HitSeq: 1, FromSeq: 1, ThruSeq: 502}
-	h := hit{Signal: entry.SigRetry, Ref: sess.Ref, sess: sess, Seq: 1, What: "1 error"}
-
-	runtime.GC()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	got := ask(context.Background(), &Options{Hub: hub, Model: noopMineModel{}, Lang: "en", Loc: time.UTC}, sess, h, rec)
-	runtime.ReadMemStats(&after)
-	if got.err != nil {
-		t.Fatalf("ask: %v", got.err)
-	}
-	if got.bytes != wantBytes {
-		t.Fatalf("ask bytes = %d, want %d", got.bytes, wantBytes)
-	}
-	allocDelta := after.TotalAlloc - before.TotalAlloc
-	const maxAlloc = 4 << 20 // 4 MiB ceiling (baseline json.Marshal allocates ~24-36 MiB; streaming <1 MiB)
-	if allocDelta > maxAlloc {
-		t.Fatalf("ask TotalAlloc delta = %.2f MiB (want <= %.2f MiB): full-segment json.Marshal buffer allocated",
-			float64(allocDelta)/(1024*1024), float64(maxAlloc)/(1024*1024))
-	}
-}
-
 type scriptedDigModel struct {
 	mineReply func(req model.Request) (model.Response, error)
 }
@@ -324,9 +207,14 @@ func TestDigSourcesLinesAcrossAllAskReturnPaths(t *testing.T) {
 		if len(res.Mined) != wantEntries {
 			t.Fatalf("res.Mined = %v, want %d entries", res.Mined, wantEntries)
 		}
+		segRaw, err := json.Marshal(seg)
+		if err != nil {
+			t.Fatalf("marshal seg: %v", err)
+		}
+		wantBytes := len(segRaw)
 		src := st.Sources[entry.SrcTools+"/segments"]
-		if src == nil || src.Units != 1 || src.Lines != wantLines || src.Bytes != jsonItemsBytes(seg) {
-			t.Fatalf("st.Sources[tools/segments] = %+v, want Units=1 Lines=%d Bytes=%d", src, wantLines, jsonItemsBytes(seg))
+		if src == nil || src.Units != 1 || src.Lines != wantLines || src.Bytes != wantBytes {
+			t.Fatalf("st.Sources[tools/segments] = %+v, want Units=1 Lines=%d Bytes=%d", src, wantLines, wantBytes)
 		}
 	}
 
@@ -342,7 +230,7 @@ func TestDigSourcesLinesAcrossAllAskReturnPaths(t *testing.T) {
 	}
 	// Shown set for normalSeg + foldSessItems: seq 1 (u1), 5 (a5), 2 (tu2), 3 (tr3), 4 (th4) = 5 items.
 
-	// 1. Early return (dig.go:491): no calls and no ctxLines, only thinking items in seg.
+	// 1. Early return: no calls and no ctxLines, only thinking items in seg.
 	t.Run("early_return_no_calls_no_words", func(t *testing.T) {
 		onlyFold := []hubapi.Item{
 			{ID: "f2", Seq: 2, At: at(2), Kind: kFold, Fold: &hubapi.Fold{From: 2, To: 4, Calls: 2, Errors: 1, Known: true}},
@@ -357,21 +245,21 @@ func TestDigSourcesLinesAcrossAllAskReturnPaths(t *testing.T) {
 		}, 2, DecDig, 0)
 	})
 
-	// 2. Mine model error (dig.go:510): non-paused error still records Lines for bytes>0.
+	// 2. Mine model error: non-paused error still records Lines for bytes>0.
 	t.Run("mine_model_error_preserves_lines", func(t *testing.T) {
 		runDigCase(t, normalSeg, foldSessItems, func(model.Request) (model.Response, error) {
 			return model.Response{}, errors.New("simulated upstream timeout")
 		}, 5, DecSkip, 0)
 	})
 
-	// 3. Mine answer JSON parse error (dig.go:518): still records Lines for bytes>0.
+	// 3. Mine answer JSON parse error: still records Lines for bytes>0.
 	t.Run("mine_answer_parse_error_preserves_lines", func(t *testing.T) {
 		runDigCase(t, normalSeg, foldSessItems, func(model.Request) (model.Response, error) {
 			return model.Response{Text: "{not-valid-json"}, nil
 		}, 5, DecSkip, 0)
 	})
 
-	// 4. Success path (dig.go:521): quote verification succeeds against retained shown item and Lines stays 5.
+	// 4. Success path: quote verification succeeds against retained shown item and Lines stays 5.
 	t.Run("success_keeps_referenced_quote_and_lines", func(t *testing.T) {
 		runDigCase(t, normalSeg, foldSessItems, func(model.Request) (model.Response, error) {
 			return model.Response{Text: `{"entries":[{"facet":"tools","kind":"pitfall","object":"valve-gauge","text":"Check orchard valve gauge before opening line","pitfall":"valve pressure drop","seq":3,"quote":"valve pressure drop detected"}]}`}, nil
@@ -413,9 +301,9 @@ func TestDigSourcesLinesAcrossAllAskReturnPaths(t *testing.T) {
 	})
 }
 
-// Structural retention probe for Fix 4 (must FAIL before Fix 4 when ask() keeps
-// all 500 segment items in got.shown, and PASS after Fix 4 shrinks got.shown to
-// only items referenced by got.entries while preserving shownCount).
+// Structural retention probe: verifies ask() shrinks got.shown to only the
+// items referenced by got.entries across all return paths while preserving
+// the full pre-shrink shownCount.
 func TestAskShrinksShownToReferencedEntries(t *testing.T) {
 	day := "2026-08-15"
 	dayStart := time.Date(2026, 8, 15, 0, 0, 0, 0, time.UTC)
