@@ -4,7 +4,7 @@
 
 This extension (id `larkx`) reaches Feishu as the user, next to the hub's own `lark-cli` integration (nwverse/persona#1487). It runs [LarkAgentX](https://github.com/cv-cat/LarkAgentX), a Python library for the Feishu web client, as a connector program: the user signs in with a QR code, every message arrives over the web client's long connection, the assistant can send as the user after a confirmation on the phone, and a trigger prefix (`/agent` by default, configurable via `agent_prefix`) or a self-mention in any chat hands a request to the assistant. It is an ordinary connector and channel program (Persona's `docs/connector-protocol.md` and `docs/extensions/channels.md`), so the hub needs no change.
 
-This page describes version 0.4.21. When the manifest shown in the install preview disagrees with this page, the manifest wins.
+This page describes version 0.4.22. When the manifest shown in the install preview disagrees with this page, the manifest wins.
 
 | Extension point | Contribution | Behavior |
 | --- | --- | --- |
@@ -54,7 +54,7 @@ The machine the hub runs on needs Python 3.9 or newer with pip. Install the exte
 | --- | --- |
 | Sign-in | `login.step` with `kind: "qr"`; the code comes from LarkAgentX's `QrLogin` and is replaced when it expires. |
 | Receiving | LarkAgentX's long connection, reconnecting with a 1–60 s backoff. After a reconnect it catches up on the 30 chats that moved last, up to 50 messages each. |
-| Inbox | One item per known group topic. Direct chats and group messages without a known topic keep their chat-level thread. A reply from the user settles only that thread. Direct messages and @-mentions go to model triage. For other group messages, the reminder state determines whether to triage, omit, or fold the item. |
+| Inbox | One item per known group topic. Direct chats and group messages without a known topic keep their chat-level thread. A reply from the user settles only that thread. Direct messages and @-mentions go to model triage. For other group messages, the reminder state determines whether to triage, omit, or fold the item. Each item the user has not answered yet also carries `last_text`, the newest message's full text up to 4,000 characters (left out when that message has no text), which the hub matches watch-rule keywords against; `preview` stays the first 200 characters, for display. Older hubs ignore `last_text`. |
 | Thread page | `thread.page` serves what the program has kept and reads older messages from the server by position. Topic pages show locally retained messages from that topic. Pictures come through `thread.media`; files show their names only. |
 | Knowledge base | `archive.changes`; the cursor is a local row number, so nothing is delivered twice. The identity hint is `lark`. |
 | Assistant tools | `larkx_status`, `larkx_chats`, `larkx_messages`, `larkx_members`, `larkx_search`. |

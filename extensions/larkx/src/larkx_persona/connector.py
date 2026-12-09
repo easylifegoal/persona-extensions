@@ -33,6 +33,8 @@ REACTION_OLD_REFRESH_SECONDS = 1800
 REACTION_KINDS = ("dm", "mention")  # conversations that can ask the user something; plain group topics never do
 # The user's own reply handed to the hub as evidence, cut to this many characters.
 OWNER_REPLY_MOST = 1000
+# The newest message's text as last_text, cut to this length: the hub matches watch keywords in it; preview stays short.
+LAST_TEXT_MOST = 4000
 # An archive call reads this many messages at most, whatever the number of chats it asks for.
 ARCHIVE_ROWS = 500
 THREAD_MOST = 50
@@ -1363,6 +1365,10 @@ class Connector:
             "can_reply": True, "reply_to": reply_to,
             "tags": [{"key": "chat", "value": chat["id"], "name": title}],
         }
+        # last_text holds only the newest message: matching watch keywords against context (the last few messages)
+        # would make a keyword posted once match every later reply. It is left out when that message has no text.
+        if last["text"]:
+            thing["last_text"] = last["text"][:LAST_TEXT_MOST]
         if last["sender"]:
             thing["tags"].append({"key": "sender", "value": last["sender"], "name": last["sender_name"]})
         if kind == "group" and not opted_in and chat.get("mute") != "normal":

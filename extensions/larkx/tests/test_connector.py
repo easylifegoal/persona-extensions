@@ -542,6 +542,80 @@ class ConnectorTest(unittest.TestCase):
         # The hub requires the preview at the end of the context to rule out a clipped preview.
         self.assertTrue(thing["context"].strip().endswith(thing["preview"].strip()))
 
+    def test_last_text_keeps_a_keyword_that_the_preview_cuts_off(self):
+        self.sign_in()
+        text = "Please review the change below.\n" + "x" * 200 + "\nhttps://git.example.com/group/repo/-/merge_requests/1"
+        self.assertGreater(text.index("merge_requests"), 200)
+        self.c.on_message(message("m1", "c1", 1, text=text))
+        thing = self.thing("c1")
+        self.assertEqual(thing["preview"], text[:200])
+        self.assertNotIn("merge_requests", thing["preview"])
+        self.assertEqual(thing["last_text"], text)
+        self.assertIn("merge_requests", thing["last_text"])
+
+    def test_last_text_is_cut_to_4000_characters(self):
+        self.sign_in()
+        text = "a" * 4000 + "b" * 1000
+        self.c.on_message(message("m1", "c1", 1, text=text))
+        thing = self.thing("c1")
+        self.assertEqual(thing["last_text"], text[:4000])
+        self.assertEqual(len(thing["last_text"]), 4000)
+        self.assertEqual(thing["preview"], text[:200])
+
+    def test_last_text_is_only_the_newest_message(self):
+        self.sign_in()
+        older = "Ready for review: https://git.example.com/group/repo/-/merge_requests/1"
+        self.c.on_message(message("m1", "c1", 1, text=older))
+        self.c.on_message(message("m2", "c1", 2, text="Thanks, I will look at it after lunch."))
+        thing = self.thing("c1")
+        self.assertIn(older, thing["context"])
+        self.assertEqual(thing["last_text"], "Thanks, I will look at it after lunch.")
+        self.assertNotIn("merge_requests", thing["last_text"])
+
+    def test_a_newest_message_without_text_sends_no_last_text(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1, text="", msg_type="IMAGE", media=[{"kind": "image", "key": "k"}]))
+        thing = self.thing("c1")
+        self.assertEqual(thing["preview"], "")
+        self.assertNotIn("last_text", thing)
+
+    def test_a_settled_thread_sends_no_last_text(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1, text="Ready for review: https://git.example.com/group/repo/-/merge_requests/1"))
+        self.c.on_message(message("m2", "c1", 2, sender=ME, text="Merged https://git.example.com/group/repo/-/merge_requests/1"))
+        thing = self.thing("c1")
+        self.assertEqual(thing["done"], "replied")
+        self.assertEqual(thing["owner_response"]["kind"], "reply")
+        self.assertNotIn("last_text", thing)
+
+    def test_a_folded_group_message_still_carries_last_text(self):
+        self.sign_in()
+        # No mute state from the server: the group stays "unknown", so its plain messages are folded as noise.
+        self.backend.chats["g1"] = {"name": "Project group", "last_position": 0}
+        text = "Nightly build notes.\n" + "x" * 200 + "\nhttps://git.example.com/group/repo/-/merge_requests/1"
+        self.assertGreater(text.index("merge_requests"), 200)
+        self.c.on_message(message("m1", "g1", 1, kind="group", text=text))
+        thing = self.thing("g1")
+        self.assertEqual((thing["kind"], thing["tier"]), ("group", "noise"))
+        self.assertEqual(thing["preview"], text[:200])
+        self.assertNotIn("merge_requests", thing["preview"])
+        self.assertEqual(thing["last_text"], text)
+
+    def test_a_topic_mention_carries_only_the_newest_message_as_last_text(self):
+        self.sign_in()
+        older = "First draft: https://git.example.com/group/repo/-/merge_requests/1"
+        newest = "Updated after review.\n" + "y" * 200 + "\nhttps://git.example.com/group/repo/-/merge_requests/2"
+        self.assertGreater(newest.index("merge_requests"), 200)
+        self.c.on_message(message("q1", "g1", 1, kind="group", root="q1", text=older))
+        self.c.on_message(message("q2", "g1", 2, kind="group", root="q1", at_me=True, text=newest))
+        thing = self.thing("g1:q1")
+        self.assertEqual(thing["kind"], "mention")
+        self.assertEqual(thing["preview"], newest[:200])
+        self.assertNotIn("merge_requests", thing["preview"])
+        self.assertEqual(thing["last_text"], newest)
+        self.assertIn(older, thing["context"])
+        self.assertNotIn("merge_requests/1", thing["last_text"])
+
     def test_only_same_topic_reply_settles_even_after_interleaved_activity(self):
         self.sign_in()
         self.c.on_message(message("q1", "g1", 1, kind="group", at_me=True, root="q1"))
