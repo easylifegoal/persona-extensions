@@ -15,51 +15,6 @@ import (
 	"time"
 )
 
-// legacyFoldWorkForParity is a frozen copy of the pre-change FoldWork
-// implementation kept strictly in tests as an independent parity reference.
-func legacyFoldWorkForParity(items []Item, known bool) []Item {
-	var out []Item
-	var run []Item
-	flush := func() {
-		if len(run) == 0 {
-			return
-		}
-		f := &Fold{From: run[0].Seq, To: run[len(run)-1].Seq, Known: known}
-		seenFile, seenTool := map[string]bool{}, map[string]bool{}
-		for _, it := range run {
-			switch it.Kind {
-			case KindToolUse:
-				f.Calls++
-				if p := editedFile(it.Tool, it.Text); p != "" && !seenFile[p] {
-					seenFile[p] = true
-					f.Files = append(f.Files, p)
-				}
-				if known && it.Tool != "" && !seenTool[it.Tool] && len(f.Tools) < 10 {
-					seenTool[it.Tool] = true
-					f.Tools = append(f.Tools, it.Tool)
-				}
-			case KindToolResult:
-				if known && it.Err {
-					f.Errors++
-				}
-			}
-		}
-		out = append(out, Item{ID: "fold:" + run[0].ID, Seq: run[0].Seq, At: run[0].At, Kind: KindFold, Fold: f})
-		run = nil
-	}
-	for _, it := range items {
-		switch it.Kind {
-		case KindToolUse, KindToolResult, KindThinking:
-			run = append(run, it)
-		default:
-			flush()
-			out = append(out, it)
-		}
-	}
-	flush()
-	return out
-}
-
 func buildParityHubItems() []hubItem {
 	base := time.Date(2026, 8, 15, 9, 0, 0, 0, time.UTC)
 	ts := func(sec int) time.Time { return base.Add(time.Duration(sec) * time.Second) }
@@ -71,13 +26,15 @@ func buildParityHubItems() []hubItem {
 
 	largePayload := strings.Repeat("orchard crate inspection note; ", 80)
 
-	// Covers: user/agent/notice text, multi-tool runs crossing page boundaries,
-	// duplicate edited file paths and notebook paths, >10 distinct tool names,
-	// is_error and outcome.status=="failed", thinking, and a server-folded
-	// KindFold adjacent to raw tool work.
+	// Covers: user/agent/notice text, thinking-first work run (verifying fold
+	// ID/Seq/At come from the leading thinking item), multi-tool runs crossing
+	// page boundaries, duplicate edited file paths and notebook paths, Edit with
+	// empty tool_input falling back to hub Text, >10 distinct tool names,
+	// is_error and outcome.status=="failed", and a server-folded KindFold
+	// adjacent to raw tool work.
 	items := []hubItem{
 		{ID: "i1", Seq: 1, TS: ts(1), Role: "user", Kind: "text", Text: "Check orchard irrigation valves"},
-		{ID: "i2", Seq: 2, TS: ts(2), Role: "assistant", Kind: "thinking", Text: "Plan valve check sequence " + largePayload},
+		{ID: "i2-think", Seq: 2, TS: ts(2), Role: "assistant", Kind: "thinking", Text: "Plan valve check sequence " + largePayload},
 		{ID: "i3", Seq: 3, TS: ts(3), Role: "assistant", Kind: "tool_use", ToolName: "Read", ToolUse: "call-1", Input: rawJSON(map[string]any{"path": "/orchard/valves.txt", "pad": largePayload})},
 		{ID: "i4", Seq: 4, TS: ts(4), Role: "user", Kind: "tool_result", ToolUse: "call-1", Text: "valve pressure ok " + largePayload},
 		{ID: "i5", Seq: 5, TS: ts(5), Role: "assistant", Kind: "tool_use", ToolName: "Edit", ToolUse: "call-2", Input: rawJSON(map[string]any{"file_path": "/orchard/shed.go", "old": "a", "new": "b"})},
@@ -87,17 +44,18 @@ func buildParityHubItems() []hubItem {
 		{ID: "i9", Seq: 9, TS: ts(9), Role: "user", Kind: "tool_result", ToolUse: "call-4", Text: "outcome failure", Outcome: &struct {
 			Status string `json:"status"`
 		}{Status: "failed"}},
-		{ID: "i10", Seq: 10, TS: ts(10), Role: "assistant", Kind: "tool_use", ToolName: "Bash", ToolUse: "call-5", Input: rawJSON(map[string]any{"cmd": "echo harvest", "pad": largePayload})},
-		{ID: "i11", Seq: 11, TS: ts(11), Role: "assistant", Kind: "tool_use", ToolName: "Grep", ToolUse: "call-6", Input: rawJSON(map[string]any{"pattern": "valve"})},
-		{ID: "i12", Seq: 12, TS: ts(12), Role: "assistant", Kind: "tool_use", ToolName: "Glob", ToolUse: "call-7", Input: rawJSON(map[string]any{"glob": "*.go"})},
-		{ID: "i13", Seq: 13, TS: ts(13), Role: "assistant", Kind: "tool_use", ToolName: "MultiEdit", ToolUse: "call-8", Input: rawJSON(map[string]any{"file_path": "/orchard/pump.go"})},
-		{ID: "i14", Seq: 14, TS: ts(14), Role: "assistant", Kind: "tool_use", ToolName: "ToolAlpha", ToolUse: "call-9", Input: rawJSON(map[string]any{"k": 1})},
-		{ID: "i15", Seq: 15, TS: ts(15), Role: "assistant", Kind: "tool_use", ToolName: "ToolBeta", ToolUse: "call-10", Input: rawJSON(map[string]any{"k": 2})},
-		{ID: "i16", Seq: 16, TS: ts(16), Role: "assistant", Kind: "tool_use", ToolName: "ToolGamma", ToolUse: "call-11", Input: rawJSON(map[string]any{"k": 3})},
-		{ID: "i17", Seq: 17, TS: ts(17), Role: "assistant", Kind: "tool_use", ToolName: "ToolDelta", ToolUse: "call-12", Input: rawJSON(map[string]any{"k": 4})},
-		{ID: "i18", Seq: 18, TS: ts(18), Role: "assistant", Kind: "tool_use", ToolName: "ToolEpsilon", ToolUse: "call-13", Input: rawJSON(map[string]any{"k": 5})},
-		{ID: "i19", Seq: 19, TS: ts(19), Role: "assistant", Kind: "text", Text: "Valves checked and shed.go updated."},
-		{ID: "i20", Seq: 20, TS: ts(20), Role: "user", Kind: "text", Text: "Relayed reminder", Source: &struct {
+		{ID: "i10", Seq: 10, TS: ts(10), Role: "assistant", Kind: "tool_use", ToolName: "Edit", ToolUse: "call-4b", Text: `{"file_path":"/orchard/fallback.go"}`},
+		{ID: "i11", Seq: 11, TS: ts(11), Role: "assistant", Kind: "tool_use", ToolName: "Bash", ToolUse: "call-5", Input: rawJSON(map[string]any{"cmd": "echo harvest", "pad": largePayload})},
+		{ID: "i12", Seq: 12, TS: ts(12), Role: "assistant", Kind: "tool_use", ToolName: "Grep", ToolUse: "call-6", Input: rawJSON(map[string]any{"pattern": "valve"})},
+		{ID: "i13", Seq: 13, TS: ts(13), Role: "assistant", Kind: "tool_use", ToolName: "Glob", ToolUse: "call-7", Input: rawJSON(map[string]any{"glob": "*.go"})},
+		{ID: "i14", Seq: 14, TS: ts(14), Role: "assistant", Kind: "tool_use", ToolName: "MultiEdit", ToolUse: "call-8", Input: rawJSON(map[string]any{"file_path": "/orchard/pump.go"})},
+		{ID: "i15", Seq: 15, TS: ts(15), Role: "assistant", Kind: "tool_use", ToolName: "ToolAlpha", ToolUse: "call-9", Input: rawJSON(map[string]any{"k": 1})},
+		{ID: "i16", Seq: 16, TS: ts(16), Role: "assistant", Kind: "tool_use", ToolName: "ToolBeta", ToolUse: "call-10", Input: rawJSON(map[string]any{"k": 2})},
+		{ID: "i17", Seq: 17, TS: ts(17), Role: "assistant", Kind: "tool_use", ToolName: "ToolGamma", ToolUse: "call-11", Input: rawJSON(map[string]any{"k": 3})},
+		{ID: "i18", Seq: 18, TS: ts(18), Role: "assistant", Kind: "tool_use", ToolName: "ToolDelta", ToolUse: "call-12", Input: rawJSON(map[string]any{"k": 4})},
+		{ID: "i19", Seq: 19, TS: ts(19), Role: "assistant", Kind: "tool_use", ToolName: "ToolEpsilon", ToolUse: "call-13", Input: rawJSON(map[string]any{"k": 5})},
+		{ID: "i20", Seq: 20, TS: ts(20), Role: "assistant", Kind: "text", Text: "Valves checked and shed.go updated."},
+		{ID: "i21", Seq: 21, TS: ts(21), Role: "user", Kind: "text", Text: "Relayed reminder", Source: &struct {
 			Kind string `json:"kind"`
 		}{Kind: "supervision"}},
 		{ID: "i22", Seq: 22, TS: ts(22), Role: "assistant", Kind: "fold", Fold: &hubFold{
@@ -178,19 +136,24 @@ func servePagedHubItems(t *testing.T, all []hubItem, pageSize int, failAtPage in
 	return srv
 }
 
-// Equivalence test (must pass on both baseline and streaming implementations):
-// verifies byte-for-byte JSON parity across page-size boundaries, mid-pagination
-// errors, page-cap truncation, empty sessions, and unfolded segment reads.
+// Page-boundary invariance test: compares HTTP.ItemsPaged across page sizes
+// 1, 2, 3, 7, 500 against single-shot FoldWork over the full decoded stream and
+// hand-written expectations for thinking-first runs, empty tool_input Text
+// fallback, mid-pagination errors, page-cap truncation, empty sessions,
+// nil-fold sentinels, and unfolded segments.
 func TestHTTPItemsPagedStreamingFoldEquivalence(t *testing.T) {
 	all := buildParityHubItems()
-	wantAll := legacyFoldWorkForParity(decodeExpectedRawItems(all), true)
+	wantAll := FoldWork(decodeExpectedRawItems(all), true)
 	wantAllJSON, err := json.Marshal(wantAll)
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantFiles := []string{"/orchard/shed.go", "/orchard/log.ipynb", "/orchard/fallback.go", "/orchard/pump.go"}
+	wantTools := []string{"Read", "Edit", "Write", "NotebookEdit", "Bash", "Grep", "Glob", "MultiEdit", "ToolAlpha", "ToolBeta"}
+	wantThinkAt := time.Date(2026, 8, 15, 9, 0, 2, 0, time.UTC)
 
-	// 1. Page-size matrix across cross-page work runs, >10 tools, duplicate files,
-	// and server KindFold boundaries.
+	// 1. Page-size matrix across cross-page work runs, thinking-first ID/At,
+	// empty tool_input fallback, >10 tools, duplicate files, and server KindFold.
 	for _, pageSize := range []int{1, 2, 3, 7, 500} {
 		t.Run(fmt.Sprintf("page_size_%d", pageSize), func(t *testing.T) {
 			srv := servePagedHubItems(t, all, pageSize, 0)
@@ -209,17 +172,26 @@ func TestHTTPItemsPagedStreamingFoldEquivalence(t *testing.T) {
 			if !bytes.Equal(gotJSON, wantAllJSON) {
 				t.Fatalf("pageSize=%d JSON mismatch:\ngot:  %s\nwant: %s", pageSize, gotJSON, wantAllJSON)
 			}
-			// Spot-check hand-verified invariants on the folded output:
-			// seq 2..18 fold has 13 tool calls, 2 errors, 3 unique files, 10 capped tools;
-			// server KindFold at seq 22..24 stays separate from raw fold at seq 25..27.
+			// Hand-written checks: thinking-first run preserves leading ID/Seq/At,
+			// 14 tool calls, 2 errors, 4 unique files (including Text fallback),
+			// 10 capped tools in first-seen order, and server KindFold stays separate.
 			if len(got.Items) != 6 {
 				t.Fatalf("folded item count = %d, want 6: %s", len(got.Items), gotJSON)
 			}
-			if got.Items[1].Kind != KindFold || got.Items[1].Fold == nil ||
-				got.Items[1].Fold.From != 2 || got.Items[1].Fold.To != 18 ||
-				got.Items[1].Fold.Calls != 13 || got.Items[1].Fold.Errors != 2 ||
-				len(got.Items[1].Fold.Files) != 3 || len(got.Items[1].Fold.Tools) != 10 {
-				t.Fatalf("first fold mismatch: %+v (%+v)", got.Items[1], got.Items[1].Fold)
+			f1 := got.Items[1]
+			if f1.ID != "fold:i2-think" || f1.Seq != 2 || !f1.At.Equal(wantThinkAt) {
+				t.Fatalf("thinking-first fold header = {ID:%q Seq:%d At:%v}, want {fold:i2-think 2 %v}", f1.ID, f1.Seq, f1.At, wantThinkAt)
+			}
+			if f1.Kind != KindFold || f1.Fold == nil ||
+				f1.Fold.From != 2 || f1.Fold.To != 19 ||
+				f1.Fold.Calls != 14 || f1.Fold.Errors != 2 || !f1.Fold.Known {
+				t.Fatalf("first fold summary = %+v, want From=2 To=19 Calls=14 Errors=2 Known=true", f1.Fold)
+			}
+			if strings.Join(f1.Fold.Files, ",") != strings.Join(wantFiles, ",") {
+				t.Fatalf("first fold files = %v, want %v", f1.Fold.Files, wantFiles)
+			}
+			if strings.Join(f1.Fold.Tools, ",") != strings.Join(wantTools, ",") {
+				t.Fatalf("first fold tools = %v, want %v", f1.Fold.Tools, wantTools)
 			}
 			if got.Items[4].Kind != KindFold || got.Items[4].Fold == nil ||
 				got.Items[4].Fold.From != 22 || got.Items[4].Fold.To != 24 ||
@@ -230,10 +202,10 @@ func TestHTTPItemsPagedStreamingFoldEquivalence(t *testing.T) {
 		})
 	}
 
-	// 2. Mid-pagination HTTP error returns the exact partial folded items and page count.
+	// 2. Mid-pagination HTTP error returns exact partial folded items and page count.
 	t.Run("mid_pagination_error_partial_folded_parity", func(t *testing.T) {
 		const pageSize = 4
-		srv := servePagedHubItems(t, all, pageSize, 3) // fails on page 3 after delivering 8 items (with open work run at tail of page 2)
+		srv := servePagedHubItems(t, all, pageSize, 3) // fails on page 3 after delivering 8 items (open work run at tail of page 2)
 		h := &HTTP{Base: srv.URL, Token: "tok-parity", Client: srv.Client()}
 		got, err := h.ItemsPaged(context.Background(), "m1", "s-parity", ItemsQuery{Fold: true})
 		if err == nil {
@@ -242,7 +214,7 @@ func TestHTTPItemsPagedStreamingFoldEquivalence(t *testing.T) {
 		if got.Pages != 2 {
 			t.Fatalf("Pages = %d, want 2", got.Pages)
 		}
-		wantPartial := legacyFoldWorkForParity(decodeExpectedRawItems(all[:8]), true)
+		wantPartial := FoldWork(decodeExpectedRawItems(all[:8]), true)
 		wantPartialJSON, _ := json.Marshal(wantPartial)
 		gotJSON, _ := json.Marshal(got.Items)
 		if !bytes.Equal(gotJSON, wantPartialJSON) {
@@ -266,7 +238,7 @@ func TestHTTPItemsPagedStreamingFoldEquivalence(t *testing.T) {
 		if !got.Truncated || got.Pages != 3 {
 			t.Fatalf("got Truncated=%v Pages=%d, want true / 3", got.Truncated, got.Pages)
 		}
-		wantTrunc := legacyFoldWorkForParity(decodeExpectedRawItems(all[:12]), true)
+		wantTrunc := FoldWork(decodeExpectedRawItems(all[:12]), true)
 		wantTruncJSON, _ := json.Marshal(wantTrunc)
 		gotJSON, _ := json.Marshal(got.Items)
 		if !bytes.Equal(gotJSON, wantTruncJSON) {
@@ -311,9 +283,9 @@ func TestHTTPItemsPagedStreamingFoldEquivalence(t *testing.T) {
 	// is skipped cleanly without corrupting surrounding folds.
 	t.Run("nil_fold_sentinel_skipped", func(t *testing.T) {
 		withNilFold := make([]hubItem, 0, len(all)+1)
-		withNilFold = append(withNilFold, all[:20]...)
-		withNilFold = append(withNilFold, hubItem{ID: "i21", Seq: 21, TS: all[19].TS.Add(time.Second), Role: "assistant", Kind: "fold", Fold: nil})
-		withNilFold = append(withNilFold, all[20:]...)
+		withNilFold = append(withNilFold, all[:21]...)
+		withNilFold = append(withNilFold, hubItem{ID: "i21-nil", Seq: 21, TS: all[20].TS, Role: "assistant", Kind: "fold", Fold: nil})
+		withNilFold = append(withNilFold, all[21:]...)
 		srv := servePagedHubItems(t, withNilFold, 5, 0)
 		h := &HTTP{Base: srv.URL, Token: "tok-parity", Client: srv.Client()}
 		got, err := h.ItemsPaged(context.Background(), "m1", "s-parity", ItemsQuery{Fold: true})
@@ -327,8 +299,8 @@ func TestHTTPItemsPagedStreamingFoldEquivalence(t *testing.T) {
 	})
 }
 
-// Structural retention probe (must FAIL on baseline upfront accumulation and
-// PASS with streaming cross-page folding): serves 40 pages x 500 raw work items
+// Structural retention probe (fails on baseline upfront accumulation and passes
+// with streaming cross-page folding): serves 40 pages x 500 raw work items
 // (~40 MiB of raw tool inputs/outputs) and inspects live reachable HeapAlloc
 // after runtime.GC() when page 40 is requested.
 func TestHTTPItemsPagedStreamingFoldBoundedLiveHeap(t *testing.T) {
@@ -357,9 +329,6 @@ func TestHTTPItemsPagedStreamingFoldBoundedLiveHeap(t *testing.T) {
 			return
 		}
 		if endSeq == totalItems {
-			// Pages 1..39 (19,500 raw work items, ~40 MiB raw strings) have already been
-			// decoded by HTTP.items. With upfront accumulation they are still live in out;
-			// with streaming folding they have already been collapsed into one open fold.
 			runtime.GC()
 			var ms runtime.MemStats
 			runtime.ReadMemStats(&ms)

@@ -3,6 +3,7 @@ package signals
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/hubapi"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
 // preBuiltItemsHub embeds hubapi.None and returns caller-supplied item slices
@@ -133,6 +135,19 @@ func TestGatherAndDigExactByteCountsParity(t *testing.T) {
 	if n := jsonItemsBytes(segItems); n != len(segRaw) {
 		t.Fatalf("jsonItemsBytes(segItems) = %d, want %d", n, len(segRaw))
 	}
+
+	// Year 10000 causes time.Time.MarshalJSON to fail; legacy `raw, _ := json.Marshal(items)`
+	// yields len(raw) == 0 for the whole slice, so jsonItemsBytes must return 0 too.
+	badYearItems := []hubapi.Item{
+		{ID: "ok-1", Seq: 1, At: at(1), Kind: kUser, Text: "valid timestamp"},
+		{ID: "bad-2", Seq: 2, At: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC), Kind: kAgent, Text: "year 10000"},
+	}
+	if _, err := json.Marshal(badYearItems); err == nil {
+		t.Fatal("expected json.Marshal to fail on year 10000 timestamp")
+	}
+	if n := jsonItemsBytes(badYearItems); n != 0 {
+		t.Fatalf("jsonItemsBytes(year 10000) = %d, want 0 (whole slice returns 0 on encode error)", n)
+	}
 }
 
 // Structural allocation probe (must FAIL on baseline json.Marshal(items) and
@@ -248,4 +263,226 @@ func TestDigSegmentBytesBoundedAllocation(t *testing.T) {
 		t.Fatalf("ask TotalAlloc delta = %.2f MiB (want <= %.2f MiB): full-segment json.Marshal buffer allocated",
 			float64(allocDelta)/(1024*1024), float64(maxAlloc)/(1024*1024))
 	}
+}
+
+type scriptedDigModel struct {
+	mineReply func(req model.Request) (model.Response, error)
+}
+
+func (m scriptedDigModel) Complete(_ context.Context, req model.Request) (model.Response, error) {
+	if req.Step == "signals_dig" {
+		return model.Response{Text: `{"decisions":[{"h":0,"dig":true,"reason":"inspect bench error","from_seq":2,"through_seq":4}]}`}, nil
+	}
+	if req.Step == "signals_mine" && m.mineReply != nil {
+		return m.mineReply(req)
+	}
+	return model.Response{Text: `{}`}, nil
+}
+
+// Verifies st.Sources["tools/segments"].Lines stays exact across all four ask()
+// return paths (early empty calls+words, mine error, mine answer parse error,
+// and success with quote verification) as well as ErrPaused atomic rollback.
+func TestDigSourcesLinesAcrossAllAskReturnPaths(t *testing.T) {
+	day := "2026-08-15"
+	dayStart := time.Date(2026, 8, 15, 0, 0, 0, 0, time.UTC)
+	at := func(sec int) time.Time { return dayStart.Add(9*time.Hour + time.Duration(sec)*time.Second) }
+
+	runDigCase := func(t *testing.T, seg []hubapi.Item, sessItems []hubapi.Item, mineFn func(model.Request) (model.Response, error), wantLines int, wantDecision string, wantEntries int) {
+		t.Helper()
+		sess := &session{
+			Session: hubapi.Session{Machine: "m1", ID: "s-lines", Title: "Greenhouse Bench", Started: at(0), Updated: at(30)},
+			Ref:     "agents/m1/s-lines",
+			Source:  entry.SrcAgent,
+			Items:   sessItems,
+			start:   dayStart,
+			end:     dayStart.AddDate(0, 0, 1),
+		}
+		hub := &preBuiltItemsHub{segments: map[string][]hubapi.Item{"s-lines": seg}}
+		g := &gathered{Day: day, Start: dayStart, End: dayStart.AddDate(0, 0, 1), Sessions: []*session{sess}}
+		st := &store.State{Entries: map[string]*entry.Entry{}}
+		res := &Result{Hits: map[string]int{}}
+		var observed int
+		o := Options{
+			Hub:   hub,
+			Model: scriptedDigModel{mineReply: mineFn},
+			Lang:  "en",
+			Loc:   time.UTC,
+			Now:   func() time.Time { return at(60) },
+			Observe: func(e *entry.Entry, _ string) string {
+				observed++
+				return fmt.Sprintf("e-mined-%d", observed)
+			},
+			Workers: 1,
+		}
+		hits := []hit{{Signal: entry.SigRetry, Ref: sess.Ref, sess: sess, Seq: 2, What: "1 error in 2 calls"}}
+		if err := dig(context.Background(), &o, st, g, hits, res); err != nil {
+			t.Fatalf("dig: %v", err)
+		}
+		if len(st.Digs) != 1 || st.Digs[0].Decision != wantDecision {
+			t.Fatalf("st.Digs = %+v, want single Decision=%q", st.Digs, wantDecision)
+		}
+		if len(res.Mined) != wantEntries {
+			t.Fatalf("res.Mined = %v, want %d entries", res.Mined, wantEntries)
+		}
+		src := st.Sources[entry.SrcTools+"/segments"]
+		if src == nil || src.Units != 1 || src.Lines != wantLines || src.Bytes != jsonItemsBytes(seg) {
+			t.Fatalf("st.Sources[tools/segments] = %+v, want Units=1 Lines=%d Bytes=%d", src, wantLines, jsonItemsBytes(seg))
+		}
+	}
+
+	foldSessItems := []hubapi.Item{
+		{ID: "u1", Seq: 1, At: at(1), Kind: kUser, Text: "Please check orchard valve gauge"},
+		{ID: "f2", Seq: 2, At: at(2), Kind: kFold, Fold: &hubapi.Fold{From: 2, To: 4, Calls: 2, Errors: 1, Known: true}},
+		{ID: "a5", Seq: 5, At: at(5), Kind: kAgent, Text: "Valve gauge inspected"},
+	}
+	normalSeg := []hubapi.Item{
+		{ID: "tu2", Seq: 2, At: at(2), Kind: kToolUse, Tool: "Bash", Call: "c1", Text: `{"cmd":"check-valve"}`},
+		{ID: "tr3", Seq: 3, At: at(3), Kind: kToolResult, Call: "c1", Text: "valve pressure drop detected", Err: true},
+		{ID: "th4", Seq: 4, At: at(4), Kind: hubapi.KindThinking, Text: "checking pressure reading"},
+	}
+	// Shown set for normalSeg + foldSessItems: seq 1 (u1), 5 (a5), 2 (tu2), 3 (tr3), 4 (th4) = 5 items.
+
+	// 1. Early return (dig.go:491): no calls and no ctxLines, only thinking items in seg.
+	t.Run("early_return_no_calls_no_words", func(t *testing.T) {
+		onlyFold := []hubapi.Item{
+			{ID: "f2", Seq: 2, At: at(2), Kind: kFold, Fold: &hubapi.Fold{From: 2, To: 4, Calls: 2, Errors: 1, Known: true}},
+		}
+		onlyThinkSeg := []hubapi.Item{
+			{ID: "th2", Seq: 2, At: at(2), Kind: hubapi.KindThinking, Text: "silent thinking 1"},
+			{ID: "th3", Seq: 3, At: at(3), Kind: hubapi.KindThinking, Text: "silent thinking 2"},
+		}
+		runDigCase(t, onlyThinkSeg, onlyFold, func(model.Request) (model.Response, error) {
+			t.Fatal("signals_mine must not be called on early return")
+			return model.Response{}, nil
+		}, 2, DecDig, 0)
+	})
+
+	// 2. Mine model error (dig.go:510): non-paused error still records Lines for bytes>0.
+	t.Run("mine_model_error_preserves_lines", func(t *testing.T) {
+		runDigCase(t, normalSeg, foldSessItems, func(model.Request) (model.Response, error) {
+			return model.Response{}, errors.New("simulated upstream timeout")
+		}, 5, DecSkip, 0)
+	})
+
+	// 3. Mine answer JSON parse error (dig.go:518): still records Lines for bytes>0.
+	t.Run("mine_answer_parse_error_preserves_lines", func(t *testing.T) {
+		runDigCase(t, normalSeg, foldSessItems, func(model.Request) (model.Response, error) {
+			return model.Response{Text: "{not-valid-json"}, nil
+		}, 5, DecSkip, 0)
+	})
+
+	// 4. Success path (dig.go:521): quote verification succeeds against retained shown item and Lines stays 5.
+	t.Run("success_keeps_referenced_quote_and_lines", func(t *testing.T) {
+		runDigCase(t, normalSeg, foldSessItems, func(model.Request) (model.Response, error) {
+			return model.Response{Text: `{"entries":[{"facet":"tools","kind":"pitfall","object":"valve-gauge","text":"Check orchard valve gauge before opening line","pitfall":"valve pressure drop","seq":3,"quote":"valve pressure drop detected"}]}`}, nil
+		}, 5, DecDig, 1)
+	})
+
+	// 5. ErrPaused atomic rollback: dig returns model.ErrPaused without mutating st.Digs or st.Sources.
+	t.Run("err_paused_rolls_back_atomically", func(t *testing.T) {
+		sess := &session{
+			Session: hubapi.Session{Machine: "m1", ID: "s-paused", Title: "Greenhouse Bench", Started: at(0), Updated: at(30)},
+			Ref:     "agents/m1/s-paused",
+			Source:  entry.SrcAgent,
+			Items:   foldSessItems,
+			start:   dayStart,
+			end:     dayStart.AddDate(0, 0, 1),
+		}
+		hub := &preBuiltItemsHub{segments: map[string][]hubapi.Item{"s-paused": normalSeg}}
+		g := &gathered{Day: day, Start: dayStart, End: dayStart.AddDate(0, 0, 1), Sessions: []*session{sess}}
+		st := &store.State{Entries: map[string]*entry.Entry{}}
+		res := &Result{Hits: map[string]int{}}
+		o := Options{
+			Hub: hub,
+			Model: scriptedDigModel{mineReply: func(model.Request) (model.Response, error) {
+				return model.Response{}, &model.PausedError{Reason: "model_paused"}
+			}},
+			Lang:    "en",
+			Loc:     time.UTC,
+			Now:     func() time.Time { return at(60) },
+			Workers: 1,
+		}
+		hits := []hit{{Signal: entry.SigRetry, Ref: sess.Ref, sess: sess, Seq: 2, What: "1 error"}}
+		err := dig(context.Background(), &o, st, g, hits, res)
+		if !errors.Is(err, model.ErrPaused) {
+			t.Fatalf("dig err = %v, want model.ErrPaused", err)
+		}
+		if len(st.Digs) != 0 || len(st.Sources) != 0 {
+			t.Fatalf("ErrPaused must keep st.Digs and st.Sources empty, got digs=%d sources=%v", len(st.Digs), st.Sources)
+		}
+	})
+}
+
+// Structural retention probe for Fix 4 (must FAIL before Fix 4 when ask() keeps
+// all 500 segment items in got.shown, and PASS after Fix 4 shrinks got.shown to
+// only items referenced by got.entries while preserving shownCount).
+func TestAskShrinksShownToReferencedEntries(t *testing.T) {
+	day := "2026-08-15"
+	dayStart := time.Date(2026, 8, 15, 0, 0, 0, 0, time.UTC)
+	at := func(sec int) time.Time { return dayStart.Add(9*time.Hour + time.Duration(sec)*time.Second) }
+
+	seg := make([]hubapi.Item, 0, 500)
+	seg = append(seg,
+		hubapi.Item{ID: "tu-1", Seq: 1, At: at(1), Kind: kToolUse, Tool: "Bash", Call: "c1", Text: `{"cmd":"check-kiln"}`},
+		hubapi.Item{ID: "tr-2", Seq: 2, At: at(2), Kind: kToolResult, Call: "c1", Text: "kiln thermocouple drifted", Err: true},
+	)
+	for i := 3; i <= 500; i++ {
+		seg = append(seg, hubapi.Item{
+			ID:   fmt.Sprintf("th-%d", i),
+			Seq:  i,
+			At:   at(i),
+			Kind: hubapi.KindThinking,
+			Text: "pottery kiln log entry",
+		})
+	}
+	hub := &preBuiltItemsHub{segments: map[string][]hubapi.Item{"s-shrink": seg}}
+	sess := &session{
+		Session: hubapi.Session{Machine: "m1", ID: "s-shrink", Title: "Pottery Kiln", Started: at(0), Updated: at(600)},
+		Ref:     "agents/m1/s-shrink",
+		Source:  entry.SrcAgent,
+		Items:   []hubapi.Item{{ID: "u-0", Seq: 0, At: at(0), Kind: kUser, Text: "Inspect pottery kiln"}},
+		start:   dayStart,
+		end:     dayStart.AddDate(0, 0, 1),
+	}
+	rec := &entry.Dig{ID: "d-shrink", Signal: entry.SigRetry, Ref: sess.Ref, Day: day, HitSeq: 1, FromSeq: 1, ThruSeq: 500}
+	h := hit{Signal: entry.SigRetry, Ref: sess.Ref, sess: sess, Seq: 1, What: "1 error"}
+
+	t.Run("zero_mined_entries_drops_shown_map", func(t *testing.T) {
+		got := ask(context.Background(), &Options{Hub: hub, Model: noopMineModel{}, Lang: "en", Loc: time.UTC}, sess, h, rec)
+		if got.err != nil {
+			t.Fatalf("ask: %v", got.err)
+		}
+		if len(got.shown) != 0 {
+			t.Fatalf("len(got.shown) = %d with 0 mined entries, want 0", len(got.shown))
+		}
+	})
+
+	t.Run("one_mined_entry_keeps_only_referenced_seq", func(t *testing.T) {
+		m := scriptedDigModel{mineReply: func(model.Request) (model.Response, error) {
+			return model.Response{Text: `{"entries":[{"facet":"tools","kind":"pitfall","object":"kiln","text":"Recalibrate kiln sensor","pitfall":"thermocouple drift","seq":2,"quote":"kiln thermocouple drifted"}]}`}, nil
+		}}
+		got := ask(context.Background(), &Options{Hub: hub, Model: m, Lang: "en", Loc: time.UTC}, sess, h, rec)
+		if got.err != nil {
+			t.Fatalf("ask: %v", got.err)
+		}
+		if len(got.shown) != 1 {
+			t.Fatalf("len(got.shown) = %d with 1 mined entry, want 1", len(got.shown))
+		}
+		if _, ok := got.shown[2]; !ok {
+			t.Fatalf("got.shown missing referenced seq 2: %+v", got.shown)
+		}
+	})
+
+	t.Run("mine_error_drops_shown_map", func(t *testing.T) {
+		m := scriptedDigModel{mineReply: func(model.Request) (model.Response, error) {
+			return model.Response{}, errors.New("simulated failure")
+		}}
+		got := ask(context.Background(), &Options{Hub: hub, Model: m, Lang: "en", Loc: time.UTC}, sess, h, rec)
+		if got.err == nil {
+			t.Fatal("expected error from ask")
+		}
+		if len(got.shown) != 0 {
+			t.Fatalf("len(got.shown) = %d on mine error, want 0", len(got.shown))
+		}
+	})
 }
