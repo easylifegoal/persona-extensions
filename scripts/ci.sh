@@ -1,9 +1,38 @@
 #!/bin/bash
 # Portable checks only. Publication is a separate gated workflow (docs/releases.md).
+#
+# Usage: scripts/ci.sh                 every module and extension
+#        scripts/ci.sh pkg <ext_id>    repository-wide checks plus only this extension's fan-out
+#
+# scripts/ci-pkg.sh chooses pkg mode or, when shared/ambiguous changes are present, execs this file without arguments.
+# PERSONA_CI_PKG_SUPPORT=1 is the explicit fallback contract recognized by the CI runner.
 set -euo pipefail
-[ "$#" -eq 0 ] || { printf '%s\n' 'ci: failed; publication arguments are not supported' >&2; exit 1; }
+PERSONA_CI_PKG_SUPPORT=1
 cd "$(dirname "$0")/.."
 step() { printf '\n== %s\n' "$*"; }
+
+PKG_ID=
+if [ "$#" -eq 0 ]; then
+  :
+elif [ "$1" = pkg ]; then
+  if [ "$#" -ne 2 ]; then
+    printf '%s\n' "ci: usage: scripts/ci.sh pkg <ext_id>" >&2
+    exit 64
+  fi
+  PKG_ID=$2
+  if [[ ! "$PKG_ID" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ || "$PKG_ID" == *..* ]]; then
+    printf '%s\n' "ci: invalid extension id: $PKG_ID" >&2
+    exit 64
+  fi
+  if [ ! -d "extensions/$PKG_ID" ]; then
+    printf '%s\n' "ci: extensions/$PKG_ID does not exist" >&2
+    exit 64
+  fi
+else
+  # Preserve the existing rejection of publication/unknown arguments and its exit status.
+  printf '%s\n' 'ci: failed; publication arguments are not supported' >&2
+  exit 1
+fi
 
 # The source profiles' bundle checks refuse every Node but 22 and 24 (hosted CI uses 24.11.1): stop here rather than
 # at the build step, where the checks after it would be left unrun.
@@ -25,6 +54,7 @@ python3 -I scripts/test-docs.py
 step layout
 python3 -I scripts/check-layout.py
 python3 -I scripts/test-layout.py
+python3 -I scripts/test-ci-pkg.py
 
 # Each source profile's committed reference bundle embeds its current manifest (the hosted rebuild compares it byte
 # for byte; this catches a manifest changed without regenerating it).
@@ -43,12 +73,29 @@ bad=$(gofmt -l . | grep -v '^dist/' || true)
 [ -z "$bad" ] || { echo "not gofmt'ed:"; echo "$bad"; printf '%s\n' "$bad" | xargs -r gofmt -d; exit 1; }
 
 # The copied SDK is checked as it comes from upstream; its go.mod is upstream's too, so no tidiness check.
+# In pkg mode shared modules are not re-tested: ci-pkg.sh falls back to the full gate whenever sdk/, pluginkit/,
+# tools/ or another shared path changes, so skipping their independent tests cannot hide a selected-change regression.
 step sdk
-go -C sdk/go vet ./...
-go -C sdk/go test -count=1 -timeout=90s ./...
+if [ -n "$PKG_ID" ]; then
+  echo "sdk: independent SDK tests not selected (shared sdk/ changes require the full gate)"
+else
+  go -C sdk/go vet ./...
+  go -C sdk/go test -count=1 -timeout=90s ./...
+fi
 
 # Every other module on its own: pluginkit, tools (the repository's own Go tests) and each extensions/<id>.
-modules=$(python3 -I scripts/check-layout.py modules)
+# pkg mode always keeps tools because its manifest tests validate the repository against the SDK schema, then adds
+# only the requested extension. An extension without go.mod has no Go fan-out.
+if [ -n "$PKG_ID" ]; then
+  modules="tools"
+  if [ -f "extensions/$PKG_ID/go.mod" ]; then
+    modules="$modules extensions/$PKG_ID"
+  else
+    echo "$PKG_ID: no Go module; extension Go tidy/vet/test not selected"
+  fi
+else
+  modules=$(python3 -I scripts/check-layout.py modules)
+fi
 
 step tidy
 for m in $modules; do
@@ -64,14 +111,19 @@ for m in $modules; do go -C "$m" test -race ./...; done
 
 step limits
 # Time and allocation limits the race detector's instrumentation would break: those tests skip them under -race
-# (raceEnabled) and are run here without it, limits unchanged.
-go -C extensions/enkeep-memory test -count=1 -run '^TestFoldNearDuplicatesAndSupersedeLargePoolParityAndSpeed$' ./internal/recall/
-go -C extensions/enkeep-memory test -count=1 -run '^TestEncodeStateStreamingNoValueSliceBoxing$' ./internal/store/
+# (raceEnabled) and are run here without it, limits unchanged. They belong to enkeep-memory only.
+if [ -z "$PKG_ID" ] || [ "$PKG_ID" = enkeep-memory ]; then
+  go -C extensions/enkeep-memory test -count=1 -run '^TestFoldNearDuplicatesAndSupersedeLargePoolParityAndSpeed$' ./internal/recall/
+  go -C extensions/enkeep-memory test -count=1 -run '^TestEncodeStateStreamingNoValueSliceBoxing$' ./internal/store/
+else
+  echo "limits: enkeep-memory-only tests not selected for $PKG_ID"
+fi
 
 step python
 # Each Python extension (a requirements.txt next to its manifest) runs its own tests with unittest and the standard
 # library only: what the program installs on first start is not needed by its tests.
 for id in $(scripts/manifest.py ids); do
+  if [ -n "$PKG_ID" ] && [ "$id" != "$PKG_ID" ]; then continue; fi
   [ -f "extensions/$id/requirements.txt" ] || continue
   (cd "extensions/$id" && python3 -I -B -m unittest discover -s tests)
   echo "$id: python tests ok"
@@ -79,6 +131,7 @@ done
 
 step build
 for id in $(scripts/manifest.py ids); do
+  if [ -n "$PKG_ID" ] && [ "$id" != "$PKG_ID" ]; then continue; fi
   scripts/package.sh "$id" >/dev/null
   echo "$id $(scripts/manifest.py version "$id"): ok"
 done
@@ -100,4 +153,8 @@ python3 -I scripts/test-publication-regressions.py
 python3 -I scripts/test-rename.py
 
 echo
-echo "ci: ok"
+if [ -n "$PKG_ID" ]; then
+  echo "ci pkg $PKG_ID: ok"
+else
+  echo "ci: ok"
+fi

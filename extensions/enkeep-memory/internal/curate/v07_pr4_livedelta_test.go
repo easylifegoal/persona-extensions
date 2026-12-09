@@ -250,7 +250,7 @@ func TestV07PR4_ConcurrentMarkWrongWhileDailyHoldsRunMu(t *testing.T) {
 		close(mock.releaseDaily)
 		t.Fatalf("EffectiveState did not suppress %s immediately", targetID)
 	}
-	cands, _ := memsrc.CompileResident(eff, memsrc.LineageTombstoneExtras(addedTS), memsrc.ResidentBytes)
+	cands, _ := memsrc.CompileResidentWithOptions(eff, memsrc.LineageTombstoneExtras(addedTS), memsrc.ResidentBytes, memsrc.CompileOptions{AsOfDay: day})
 	for _, cand := range cands {
 		if cand.ID == targetID || strings.Contains(cand.Text, ruleText) {
 			close(mock.releaseDaily)
@@ -437,7 +437,7 @@ func TestV07PR4_ConcurrentFastWithDailyAndWeekly(t *testing.T) {
 			close(releaseDaily)
 			t.Fatalf("Fast direct self-correction did not receive active fast_hot tag: flags=%v", eOverlay.Flags)
 		}
-		cands, _ := memsrc.CompileResident(eff, nil, memsrc.ResidentBytes)
+		cands, _ := memsrc.CompileResidentWithOptions(eff, nil, memsrc.ResidentBytes, memsrc.CompileOptions{AsOfDay: day})
 		foundBand0 := false
 		for _, cand := range cands {
 			if cand.ID == wantID && cand.Bucket == memsrc.BucketHot {
@@ -838,7 +838,7 @@ func TestV07PR4_Band0SecondaryGateAndFastCuePrecisionBreaker(t *testing.T) {
 			},
 		}
 
-		cands, _ := memsrc.CompileResident(st, nil, memsrc.BudgetTierMax)
+		cands, _ := memsrc.CompileResidentWithOptions(st, nil, memsrc.BudgetTierMax, memsrc.CompileOptions{AsOfDay: day})
 		var hotIDs []string
 		for _, c := range cands {
 			if c.Bucket == memsrc.BucketHot {

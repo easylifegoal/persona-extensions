@@ -83,7 +83,15 @@ go -C sdk/go test -count=1 -timeout=90s ./...
 
 The `wire` tests read synthetic examples vendored under `schema/extension/examples/`, so the full suite runs in a public checkout. If it fails with "no examples" / "only 0 cases", those files are missing or moved; restore them rather than skipping the tests or importing private fixtures.
 
-For a single extension, in its own module:
+For a single extension, use the package lane to keep every repository-wide check (including the `tools` manifest/schema tests, layout, index and signature checks) while limiting extension-specific Go/Python tests and packaging to that id:
+
+```sh
+scripts/ci-pkg.sh <ext_id>
+```
+
+`ci-pkg.sh` validates the id and compares the base tree with `HEAD` plus uncommitted changes. By default it uses `refs/remotes/origin/main`; pass `--base <commit>` or set `CI_PKG_BASE` when reviewing another range. If the base cannot be resolved, the diff cannot be read, or any changed path lies outside `extensions/<ext_id>` (shared code, scripts, schema, root configuration or another extension), it prints the reason and runs the complete `scripts/ci.sh` instead. The lower-level form `scripts/ci.sh pkg <ext_id>` performs the same selected checks without change-range detection; use it only after establishing that the change is extension-private. Invalid ids and missing extension directories exit `64`.
+
+For a single extension's own module without the repository-wide checks:
 
 ```sh
 go -C extensions/linuxdo test ./...
