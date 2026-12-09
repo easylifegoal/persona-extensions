@@ -122,6 +122,13 @@ func (h *Hub) PutPosts(ctx context.Context, p wire.ConnectorPostsPutParams) (wir
 	return callHub[wire.ConnectorPostsPut](ctx, h, ConnectorNamespace+".posts.put", p)
 }
 
+// PutItems keeps a connector's documents, meetings and calendar events in the knowledge base's unified item store
+// (a connector that declares items and has the archive feed switched on). The hub binds the source to this
+// connector; the answer carries the written/updated/skipped counts of the single ingestion core.
+func (h *Hub) PutItems(ctx context.Context, p wire.ConnectorItemsPutParams) (wire.ConnectorItemsPut, error) {
+	return callHub[wire.ConnectorItemsPut](ctx, h, ConnectorNamespace+".items.put", p)
+}
+
 // PutComments replaces the comments of one of the connector's archived posts.
 func (h *Hub) PutComments(ctx context.Context, p wire.ConnectorPostsCommentsParams) error {
 	return h.Call(ctx, ConnectorNamespace+".posts.comments", p, nil)
@@ -299,6 +306,24 @@ func (h *Hub) BrowserRun(ctx context.Context, p wire.BrowserRunParams) (wire.Bro
 // queue_full and invalid_params; assistant_offline and machine_offline are worth trying again.
 func (h *Hub) AssistantEvent(ctx context.Context, p wire.AssistantEventParams) (wire.AssistantEventResult, error) {
 	return callHub[wire.AssistantEventResult](ctx, h, "assistant.event", p)
+}
+
+// DeviceRelayDevices lists online paired full-access devices advertising a named relay channel over /api/v1/ws
+// (permission device.relay:<channel>, named grant only).
+func (h *Hub) DeviceRelayDevices(ctx context.Context, p wire.DeviceRelayDevicesParams) (wire.DeviceRelayDevicesResult, error) {
+	return callHub[wire.DeviceRelayDevicesResult](ctx, h, "device.relay.devices", p)
+}
+
+// DeviceRelayCall relays one opaque JSON payload to a specific paired device on a named channel without cross-device
+// fallback (permission device.relay:<channel>, named grant only).
+func (h *Hub) DeviceRelayCall(ctx context.Context, p wire.DeviceRelayCallParams) (wire.DeviceRelayCallResult, error) {
+	return callHub[wire.DeviceRelayCallResult](ctx, h, "device.relay.call", p)
+}
+
+// DeviceRelayCancel cancels an in-flight relay call started by this extension on a named channel
+// (permission device.relay:<channel>, named grant only).
+func (h *Hub) DeviceRelayCancel(ctx context.Context, p wire.DeviceRelayCancelParams) (wire.DeviceRelayCancelResult, error) {
+	return callHub[wire.DeviceRelayCancelResult](ctx, h, "device.relay.cancel", p)
 }
 
 // APIBroadcast sends an api.broadcast event notification to online apps (docs/extensions/extensions.md

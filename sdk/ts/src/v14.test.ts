@@ -17,7 +17,7 @@ import type {
   SurfaceStreamFrame,
   View,
 } from "./wire.ts";
-import { EXPR_OPS } from "./wire.ts";
+import { EXPR_OPS, surfaceID } from "./wire.ts";
 
 function v14TypeChecks(): void {
   const op: ExprOp = "clamp";
@@ -61,7 +61,7 @@ function v14TypeChecks(): void {
   const begin: SurfaceStreamFrame = {
     op: "surface_begin",
     protocol: 2,
-    surface_id: "surf_1",
+    surface_id: surfaceID("surf_1"),
     seq: 1,
     ui_version: 14,
     fallback: "fallback",
@@ -70,12 +70,12 @@ function v14TypeChecks(): void {
   const env: SurfaceStreamEnvelope = {
     type: "assistant_surface_stream",
     conversation: "conv_1",
-    surface_id: "surf_1",
+    surface_id: begin.surface_id,
     readonly: true,
     frame: begin,
   };
   // @ts-expect-error Stream protocol 2 frames require protocol 2.
-  const wrongProtocol: SurfaceStreamFrame = { op: "surface_abort", protocol: 1, surface_id: "s", seq: 2 };
+  const wrongProtocol: SurfaceStreamFrame = { op: "surface_abort", protocol: 1, surface_id: begin.surface_id, seq: 2 };
   void [op, setAction, view, env, wrongProtocol];
 }
 void v14TypeChecks;

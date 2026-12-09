@@ -115,7 +115,7 @@
       "required": ["ok"]
     },
     "HubRole": {"type": "string", "enum": ["center", "member"]},
-    "HubCapability": {"type": "string", "enum": ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities"]},
+    "HubCapability": {"type": "string", "enum": ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded"]},
     "InitializeParams": {
       "description": "What the hub sends first. The extension is under extension; hubs before the rename (#1844) send it as plugin, newer hubs send both.",
       "type": "object",
@@ -179,6 +179,11 @@
       },
       "required": ["protocol", "id", "version"]
     },
+    "ViewerDeviceID": {
+      "type": "string",
+      "x-id": "ViewerDeviceID",
+      "description": "The authenticated viewing device's credential id (dev_<12hex>) when known; omitted for non-device or unidentified callers."
+    },
     "UIParams": {
       "description": "ui.render's and ui.action's parameters: what to draw, where, for whom.",
       "type": "object",
@@ -194,6 +199,7 @@
         "tz": {"type": "string"},
         "locale": {"type": "string"},
         "platform": {"$ref": "view.schema.json#/$defs/Platform"},
+        "viewer_device_id": {"$ref": "#/$defs/ViewerDeviceID"},
         "machine": {"$ref": "#/$defs/UIMachine"},
         "launcher": {"$ref": "#/$defs/UILauncher"},
         "item": {"$ref": "#/$defs/UIInboxItem"}

@@ -153,6 +153,9 @@ func checkViewSemantics(v *View, hubNames bool) error {
 		}
 	}
 	for i, s := range v.Sections {
+		if err := checkVisibleV15(s.Visible, v.Model); err != nil {
+			return fmt.Errorf("section %d visible: %w", i, err)
+		}
 		for j, e := range s.Items {
 			// a grid's or a carousel's tiles, a graph's nodes, a scene's pins and a map's markers are components of the page each
 			if n += max(1, len(e.Tiles)+len(e.Nodes)+len(e.Pins)+len(e.Markers)); n > ItemsMost {
@@ -233,6 +236,9 @@ func checkViewSemantics(v *View, hubNames bool) error {
 			}
 			if err == nil {
 				err = pc.checkV14(&e)
+			}
+			if err == nil {
+				err = checkComponentV15(&e, v.Model)
 			}
 			if err == nil && code > CodeMost {
 				err = fmt.Errorf("a view carries at most %d bytes of code: page the rest (load)", CodeMost)

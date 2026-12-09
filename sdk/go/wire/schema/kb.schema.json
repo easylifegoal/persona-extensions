@@ -605,7 +605,8 @@
       "properties": {
         "text": {"type": "string"},
         "at": {"type": "number", "description": "Seconds from the recording's start."},
-        "photo": {"type": "integer"}
+        "photo": {"type": "integer"},
+        "artifact": {"type": "integer", "description": "The shared meeting material it cites: that material's n in the recording's artifacts."}
       },
       "required": ["text", "at"]
     },
@@ -616,6 +617,7 @@
         "text": {"type": "string"},
         "at": {"type": "number", "description": "Seconds from the recording's start."},
         "photo": {"type": "integer"},
+        "artifact": {"type": "integer", "description": "The shared meeting material it cites: that material's n in the recording's artifacts."},
         "who": {"type": "string"}
       },
       "required": ["text", "at"]
@@ -631,6 +633,7 @@
         "due_date": {"type": "string", "description": "YYYY-MM-DD, when by is one date."},
         "at": {"type": "number", "description": "Seconds from the recording's start."},
         "photo": {"type": "integer"},
+        "artifact": {"type": "integer", "description": "The shared meeting material it cites: that material's n in the recording's artifacts."},
         "todo_id": {"type": "string", "x-id": "KBTodoID", "description": "The hub's: the to-do made of it."}
       },
       "required": ["id", "what", "at"]

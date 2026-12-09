@@ -157,29 +157,37 @@ func checkDataModelValue(v any, parentDepth int, totalKeys *int) error {
 
 // CheckExprCall validates a raw JSON {"$expr": [op, ...args]} binding object.
 func CheckExprCall(raw json.RawMessage) error {
+	arr, err := parseExprCall(raw)
+	if err != nil {
+		return err
+	}
+	nodes := 0
+	return checkExprArray(arr, 1, &nodes, false)
+}
+
+func parseExprCall(raw json.RawMessage) ([]any, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return errors.New("expr: empty expression")
+		return nil, errors.New("expr: empty expression")
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
 	var doc any
 	if err := dec.Decode(&doc); err != nil {
-		return fmt.Errorf("expr: invalid JSON: %w", err)
+		return nil, fmt.Errorf("expr: invalid JSON: %w", err)
 	}
 	obj, ok := doc.(map[string]any)
 	if !ok {
-		return errors.New("expr: expected {$expr: [op, ...args]} object")
+		return nil, errors.New("expr: expected {$expr: [op, ...args]} object")
 	}
 	if len(obj) != 1 {
-		return errors.New("expr: object must contain only the $expr key")
+		return nil, errors.New("expr: object must contain only the $expr key")
 	}
 	arr, ok := obj["$expr"].([]any)
 	if !ok {
-		return errors.New("expr: $expr must be an array")
+		return nil, errors.New("expr: $expr must be an array")
 	}
-	nodes := 0
-	return checkExprArray(arr, 1, &nodes, false)
+	return arr, nil
 }
 
 // CheckExprNode validates a raw JSON ExprNode (either {"$expr": [op, ...args]} or a finite JSON scalar).

@@ -9,19 +9,44 @@
   },
   "$defs": {
     "ModelErrorCode": {
-      "description": "error.code of model.complete besides permission_denied (data {scope: \"models\"}): invalid_params; assistant_offline (the manager is away: try again); model_unavailable (nothing to call for this extension: the user picks a model for it in Settings › Model configuration); model_paused (the connection is held for quota or load, nothing was sent; data ModelPause: try again after until); model_failed (the upstream failed the request: an error status or a dropped connection); model_refused (the model declined to answer this input, a refusal or a content filter: sending it again unchanged gets the same answer, so split it, drop a part or report it; data ModelRefusal); timeout (past timeout_seconds); invalid_output (with json_schema, the reply was still not JSON matching it after one more try; data ModelInvalidOutput); model_candidates_failed (with two or more candidates, every one failed; data ModelCandidatesFailed names how each did; a single candidate that fails answers with its own code and data).",
+      "description": "error.code of model.complete besides permission_denied (data {scope: \"models\"}): invalid_params; assistant_offline (the manager is away: try again); model_unavailable (nothing to call for this extension: the user picks a model for it in Settings › Model configuration); model_paused (the connection is held for quota or load, nothing was sent; data ModelPause: try again after until); model_failed (the upstream failed the request: an error status or a dropped connection); model_refused (the model declined to answer this input, a refusal or a content filter: sending it again unchanged gets the same answer, so split it, drop a part or report it; data ModelRefusal); timeout (past timeout_seconds); invalid_output (with json_schema, the reply was still not JSON matching it after one more try; data ModelInvalidOutput); image_input_unsupported (the selected model or launcher does not accept image input; data ModelImageInputUnsupported: retry without images or pick a vision-capable model); model_candidates_failed (with two or more candidates, every one failed; data ModelCandidatesFailed names how each did; a single candidate that fails answers with its own code and data).",
       "type": "string",
-      "enum": ["invalid_params", "assistant_offline", "model_unavailable", "model_paused", "model_failed", "model_refused", "timeout", "invalid_output", "model_candidates_failed"]
+      "enum": ["invalid_params", "assistant_offline", "model_unavailable", "model_paused", "model_failed", "model_refused", "timeout", "invalid_output", "model_candidates_failed", "image_input_unsupported"]
+    },
+    "ModelContentPartType": {
+      "description": "The kind of a structured content block in a ModelMessage: plain text or inline base64 image.",
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["text", "image"]
+    },
+    "ModelImageMimeType": {
+      "description": "MIME type of an inline image part in ModelMessage (image/jpeg, image/png, image/webp, or image/gif).",
+      "type": "string",
+      "x-text": "ModelImageMimeType",
+      "pattern": "^image/(jpeg|png|webp|gif)$"
+    },
+    "ModelContentPart": {
+      "description": "One structured content block of a ModelMessage: type \"text\" carries text; type \"image\" carries mime_type and base64-encoded image_base64 (user turns only; decoded bytes bounded by the hub).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {"$ref": "#/$defs/ModelContentPartType"},
+        "text": {"type": "string", "minLength": 1},
+        "mime_type": {"$ref": "#/$defs/ModelImageMimeType"},
+        "image_base64": {"type": "string", "minLength": 1}
+      },
+      "required": ["type"]
     },
     "ModelMessage": {
-      "description": "One turn of the conversation: the user's, or the model's earlier answer.",
+      "description": "One turn of the conversation: the user's, or the model's earlier answer. Provide content (plain text), parts (structured text/image blocks), or both (content is prepended as a leading text block). Image parts are allowed only on user turns.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "role": {"$ref": "#/$defs/ModelRole"},
-        "content": {"type": "string", "minLength": 1}
+        "content": {"type": "string"},
+        "parts": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/$defs/ModelContentPart"}}
       },
-      "required": ["role", "content"]
+      "required": ["role"]
     },
     "ModelRole": {
       "type": "string",
@@ -124,6 +149,15 @@
         "usage": {"$ref": "#/$defs/ModelUsage"}
       },
       "required": ["usage"]
+    },
+    "ModelImageInputUnsupported": {
+      "description": "The data of image_input_unsupported: which model does not accept image input and why.",
+      "type": "object",
+      "properties": {
+        "model": {"type": "string"},
+        "reason": {"type": "string"}
+      },
+      "required": ["model"]
     }
   }
 }
