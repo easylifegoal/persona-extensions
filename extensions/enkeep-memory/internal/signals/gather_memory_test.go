@@ -395,7 +395,7 @@ func TestDigSourcesLinesAcrossAllAskReturnPaths(t *testing.T) {
 		o := Options{
 			Hub: hub,
 			Model: scriptedDigModel{mineReply: func(model.Request) (model.Response, error) {
-				return model.Response{}, &model.PausedError{Reason: "model_paused"}
+				return model.Response{}, &model.PausedError{Message: "model_paused"}
 			}},
 			Lang:    "en",
 			Loc:     time.UTC,
