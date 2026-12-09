@@ -387,13 +387,7 @@ func (h *HTTP) ItemsPaged(ctx context.Context, machine, session string, q ItemsQ
 		v.Set("limit", strconv.Itoa(q.Limit))
 	}
 	path := "/api/v1/sessions/" + url.PathEscape(machine) + "/" + url.PathEscape(session) + "/items"
-	page, err := h.items(ctx, path, v, q)
-	if q.Fold && q.Through == 0 {
-		// Later pages (asked with after_seq) or hubs answering unfolded are folded locally while
-		// preserving already-folded KindFold entries from server-side folding.
-		page.Items = FoldWork(page.Items, true)
-	}
-	return page, err
+	return h.items(ctx, path, v, q)
 }
 
 func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuery) (ItemsPage, error) {
@@ -401,8 +395,20 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 	if limit <= 0 {
 		limit = 500
 	}
+	// When q.Fold && q.Through == 0, stream pages directly into a single
+	// workFolder without flushing at page boundaries so raw tool_use,
+	// tool_result, and thinking payloads never accumulate across pages while
+	// producing output byte-identical to folding all pages after pagination.
+	streamFold := q.Fold && q.Through == 0
 	var out []Item
+	folder := workFolder{known: true}
 	pages := 0
+	result := func(truncated bool) ItemsPage {
+		if streamFold {
+			return ItemsPage{Items: folder.finish(), Truncated: truncated, Pages: pages}
+		}
+		return ItemsPage{Items: out, Truncated: truncated, Pages: pages}
+	}
 	prevLast := -1
 	for page := 0; page < limit; page++ {
 		var r struct {
@@ -411,7 +417,7 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 			More      bool      `json:"more"`
 		}
 		if err := h.get(ctx, "items", path, v, &r); err != nil {
-			return ItemsPage{Items: out, Pages: pages}, err
+			return result(false), err
 		}
 		pages++
 		last := -1
@@ -419,8 +425,35 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 			if it.Kind == "fold" && it.Fold == nil {
 				continue
 			}
+			if streamFold {
+				switch it.Kind {
+				case "tool_use":
+					folder.addToolUse(it.ID, it.Seq, it.TS, it.ToolName, it.Input)
+					if it.Seq > last {
+						last = it.Seq
+					}
+					continue
+				case "tool_result":
+					isErr := it.IsError || (it.Outcome != nil && it.Outcome.Status == "failed")
+					folder.addToolResult(it.ID, it.Seq, it.TS, isErr)
+					if it.Seq > last {
+						last = it.Seq
+					}
+					continue
+				case "thinking":
+					folder.addThinking(it.ID, it.Seq, it.TS)
+					if it.Seq > last {
+						last = it.Seq
+					}
+					continue
+				}
+			}
 			item := it.item()
-			out = append(out, item)
+			if streamFold {
+				folder.addItem(item)
+			} else {
+				out = append(out, item)
+			}
 			seq := it.Seq
 			if item.Fold != nil && item.Fold.To > seq {
 				seq = item.Fold.To
@@ -430,31 +463,31 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 			}
 		}
 		if last < 0 {
-			return ItemsPage{Items: out, Truncated: r.MoreAfter || (q.Through > 0 && r.More), Pages: pages}, nil
+			return result(r.MoreAfter || (q.Through > 0 && r.More)), nil
 		}
 		hasMore := false
 		switch {
 		case q.Through > 0 && r.More && last < q.Through: // a fold's lines go on
 			hasMore = true
 			if last <= prevLast {
-				return ItemsPage{Items: out, Truncated: true, Pages: pages}, nil
+				return result(true), nil
 			}
 			v.Set("from_seq", strconv.Itoa(last+1))
 		case q.Through == 0 && r.MoreAfter:
 			hasMore = true
 			if last <= prevLast {
-				return ItemsPage{Items: out, Truncated: true, Pages: pages}, nil
+				return result(true), nil
 			}
 			v.Set("after_seq", strconv.Itoa(last))
 		default:
-			return ItemsPage{Items: out, Pages: pages}, nil
+			return result(false), nil
 		}
 		prevLast = last
 		if hasMore && page == limit-1 {
-			return ItemsPage{Items: out, Truncated: true, Pages: pages}, nil
+			return result(true), nil
 		}
 	}
-	return ItemsPage{Items: out, Truncated: true, Pages: pages}, nil
+	return result(true), nil
 }
 
 // hubInteraction is db.InteractionRecord: the card, its status and its resolution.

@@ -1,6 +1,7 @@
 package signals
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -133,8 +134,7 @@ func gather(ctx context.Context, o Options, day string, sd *side) (*gathered, er
 				}
 				continue
 			}
-			raw, _ := json.Marshal(items)
-			g.FoldBytes += len(raw)
+			g.FoldBytes += jsonItemsBytes(items)
 			src := entry.SrcAgent
 			if s.Assistant {
 				src = entry.SrcAssistant
@@ -325,4 +325,27 @@ func (g *gathered) session(ref string) *session {
 		}
 	}
 	return nil
+}
+
+// jsonItemsBytes returns the exact byte length of json.Marshal(items) without
+// allocating a full serialized buffer for the entire slice.
+func jsonItemsBytes(items []hubapi.Item) int {
+	if items == nil {
+		return len("null")
+	}
+	if len(items) == 0 {
+		return len("[]")
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	total := 2 + (len(items) - 1) // '[' + ']' + commas
+	for i := range items {
+		buf.Reset()
+		if err := enc.Encode(&items[i]); err != nil {
+			return 0
+		}
+		// json.Encoder.Encode appends a single trailing '\n' beyond json.Marshal output.
+		total += buf.Len() - 1
+	}
+	return total
 }

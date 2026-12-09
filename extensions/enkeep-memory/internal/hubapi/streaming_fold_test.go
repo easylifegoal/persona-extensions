@@ -73,8 +73,8 @@ func buildParityHubItems() []hubItem {
 
 	// Covers: user/agent/notice text, multi-tool runs crossing page boundaries,
 	// duplicate edited file paths and notebook paths, >10 distinct tool names,
-	// is_error and outcome.status=="failed", thinking, a nil-fold sentinel that
-	// HTTP.items skips, and a server-folded KindFold adjacent to raw tool work.
+	// is_error and outcome.status=="failed", thinking, and a server-folded
+	// KindFold adjacent to raw tool work.
 	items := []hubItem{
 		{ID: "i1", Seq: 1, TS: ts(1), Role: "user", Kind: "text", Text: "Check orchard irrigation valves"},
 		{ID: "i2", Seq: 2, TS: ts(2), Role: "assistant", Kind: "thinking", Text: "Plan valve check sequence " + largePayload},
@@ -100,7 +100,6 @@ func buildParityHubItems() []hubItem {
 		{ID: "i20", Seq: 20, TS: ts(20), Role: "user", Kind: "text", Text: "Relayed reminder", Source: &struct {
 			Kind string `json:"kind"`
 		}{Kind: "supervision"}},
-		{ID: "i21", Seq: 21, TS: ts(21), Role: "assistant", Kind: "fold", Fold: nil},
 		{ID: "i22", Seq: 22, TS: ts(22), Role: "assistant", Kind: "fold", Fold: &hubFold{
 			Items:   3,
 			Tools:   2,
@@ -305,6 +304,25 @@ func TestHTTPItemsPagedStreamingFoldEquivalence(t *testing.T) {
 		gotJSON, _ := json.Marshal(got.Items)
 		if !bytes.Equal(gotJSON, wantSegJSON) {
 			t.Fatalf("unfolded segment mismatch:\ngot:  %s\nwant: %s", gotJSON, wantSegJSON)
+		}
+	})
+
+	// 6. Malformed nil-fold sentinel accompanied by valid items on the same page
+	// is skipped cleanly without corrupting surrounding folds.
+	t.Run("nil_fold_sentinel_skipped", func(t *testing.T) {
+		withNilFold := make([]hubItem, 0, len(all)+1)
+		withNilFold = append(withNilFold, all[:20]...)
+		withNilFold = append(withNilFold, hubItem{ID: "i21", Seq: 21, TS: all[19].TS.Add(time.Second), Role: "assistant", Kind: "fold", Fold: nil})
+		withNilFold = append(withNilFold, all[20:]...)
+		srv := servePagedHubItems(t, withNilFold, 5, 0)
+		h := &HTTP{Base: srv.URL, Token: "tok-parity", Client: srv.Client()}
+		got, err := h.ItemsPaged(context.Background(), "m1", "s-parity", ItemsQuery{Fold: true})
+		if err != nil {
+			t.Fatalf("nil-fold ItemsPaged: %v", err)
+		}
+		gotJSON, _ := json.Marshal(got.Items)
+		if !bytes.Equal(gotJSON, wantAllJSON) {
+			t.Fatalf("nil-fold parity mismatch:\ngot:  %s\nwant: %s", gotJSON, wantAllJSON)
 		}
 	})
 }

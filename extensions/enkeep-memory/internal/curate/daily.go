@@ -455,6 +455,11 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 	// after Stage 2 digestion so their heap never overlaps with Stage 3 streaming consolidation (PR-X1b).
 	priorDone = nil
 	stageLedger = nil
+	nUnits := len(units)
+	units = nil
+	byRef = nil
+	admitted = nil
+	decisions = nil
 	dropItems()
 	dropDone()
 	if !dry {
@@ -468,7 +473,7 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 	// Only a day the model really read counts as active (design v2 D.5, E4): a day without a model, or one whose
 	// units were all screened out before any call, is not counted, or the reruns' empty days would put entries to
 	// sleep early. A unit read before with the same prompt and reused counts as read.
-	if len(units) > 0 && dayRead(metered, run) {
+	if nUnits > 0 && dayRead(metered, run) {
 		c.MarkActive(day)
 	}
 	if !dry {
@@ -538,7 +543,7 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 		}
 		// Commit source cursors and ActiveDays only after the whole day completed. In particular, the model-down return
 		// above leaves them untouched so a retry rereads everything the model could not summarize.
-		c.collectEnd(day, len(units))
+		c.collectEnd(day, nUnits)
 	}
 	if metered != nil {
 		run.Counts["model_calls"] = metered.Calls

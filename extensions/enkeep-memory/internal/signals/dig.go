@@ -470,8 +470,7 @@ func ask(ctx context.Context, o *Options, s *session, h hit, rec *entry.Dig) min
 			seg = append(seg, it)
 		}
 	}
-	raw, _ := json.Marshal(seg)
-	got := minedAnswer{bytes: len(raw), shown: map[int]hubapi.Item{}}
+	got := minedAnswer{bytes: jsonItemsBytes(seg), shown: map[int]hubapi.Item{}}
 	// The words: the folded page's around the hit, and any inside the stretch.
 	var ctxLines []pageLine
 	seen := map[int]bool{}

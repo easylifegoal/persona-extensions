@@ -119,6 +119,20 @@ func TestGatherAndDigExactByteCountsParity(t *testing.T) {
 	if got.bytes != len(segRaw) {
 		t.Fatalf("ask SegmentBytes = %d, want %d", got.bytes, len(segRaw))
 	}
+
+	// Direct boundary check on jsonItemsBytes against hand-checked lengths and json.Marshal.
+	if n := jsonItemsBytes(nil); n != wantNilBytes {
+		t.Fatalf("jsonItemsBytes(nil) = %d, want %d", n, wantNilBytes)
+	}
+	if n := jsonItemsBytes([]hubapi.Item{}); n != wantEmptyBytes {
+		t.Fatalf("jsonItemsBytes(empty) = %d, want %d", n, wantEmptyBytes)
+	}
+	if n := jsonItemsBytes(richFolded); n != len(richRaw) {
+		t.Fatalf("jsonItemsBytes(richFolded) = %d, want %d", n, len(richRaw))
+	}
+	if n := jsonItemsBytes(segItems); n != len(segRaw) {
+		t.Fatalf("jsonItemsBytes(segItems) = %d, want %d", n, len(segRaw))
+	}
 }
 
 // Structural allocation probe (must FAIL on baseline json.Marshal(items) and
