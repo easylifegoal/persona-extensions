@@ -485,18 +485,39 @@ func FoldWork(items []Item, known bool) []Item {
 	return w.finish()
 }
 
+// containsFoldASCII reports whether s contains the lowercase ASCII substring
+// lowerSub using ASCII case-folding without allocating a lowercased copy.
+func containsFoldASCII(s, lowerSub string) bool {
+	n := len(lowerSub)
+	if len(s) < n {
+		return false
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		match := true
+		for j := 0; j < n; j++ {
+			if (s[i+j] | 0x20) != lowerSub[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
 // isEditWriteTool reports whether tool is an edit/write tool whose input JSON
 // may carry a written file_path or notebook_path. Shared by editedFileBytes
 // and streaming HTTP folding so the predicate exists in one place.
 func isEditWriteTool(tool string) bool {
-	t := strings.ToLower(tool)
-	return strings.Contains(t, "edit") || strings.Contains(t, "write")
+	return containsFoldASCII(tool, "edit") || containsFoldASCII(tool, "write")
 }
 
 // editedFileBytes extracts the written file path from raw tool_input JSON bytes
 // only for edit/write tools, avoiding string conversion on unrelated tools.
 func editedFileBytes(tool string, input []byte) string {
-	if !isEditWriteTool(tool) {
+	if len(input) == 0 || !isEditWriteTool(tool) {
 		return ""
 	}
 	var in struct {
