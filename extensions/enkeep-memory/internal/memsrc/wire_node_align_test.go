@@ -1052,3 +1052,79 @@ func TestHubPageWithPlaceIndexCacheIsolationAndAuditHelpers(t *testing.T) {
 		t.Fatalf("summary = %q", summary)
 	}
 }
+
+func TestAlignWireWhereEmptyIndexRejectsOfflineTruncatedConvID(t *testing.T) {
+	now := "2026-08-15"
+	truncPlace := settle.WirePlace{Kind: settle.WirePlaceTask, ID: "chats/persona-1a2b3c4d"}
+
+	for _, idxCase := range []struct {
+		name string
+		idx  *WirePlaceIndex
+	}{
+		{name: "nil_index", idx: nil},
+		{name: "empty_index", idx: BuildWirePlaceIndex(nil, nil, nil, nil)},
+	} {
+		t.Run(idxCase.name, func(t *testing.T) {
+			t.Run("user_grade_exclusion_no_send", func(t *testing.T) {
+				var audit WireApplicabilityAudit
+				res := finalizeFoldedWireWithContext("e-trunc-user", settle.WireApplicability{
+					Where: settle.WireWhere{
+						Mode:     settle.WireModeUnstated,
+						Excluded: []settle.WirePlace{truncPlace},
+					},
+					Who:  settle.WireWho{Mode: settle.WireModeUnstated},
+					When: settle.WireWhen{Mode: settle.WireModeUnstated},
+				}, nil, false, WireFoldOptions{Now: now, PlaceIndex: idxCase.idx}, &audit)
+				if !res.NoSend {
+					t.Fatalf("empty index must not pass offline truncated 8-hex conv exclusion: res=%+v audit=%+v", res, audit)
+				}
+				if audit.AlignedNoSend != 1 || audit.NoSend != 1 {
+					t.Fatalf("audit = %+v, want AlignedNoSend=1 NoSend=1", audit)
+				}
+				if audit.NoSendReasons[WireNoSendUnalignedUserExclusion] != 1 {
+					t.Fatalf("NoSendReasons = %+v, want %s=1", audit.NoSendReasons, WireNoSendUnalignedUserExclusion)
+				}
+				if !slices.Equal(audit.NoSendIDs, []string{"e-trunc-user"}) || !slices.Equal(audit.AlignedNoSendIDs, []string{"e-trunc-user"}) {
+					t.Fatalf("NoSendIDs=%v AlignedNoSendIDs=%v, want [e-trunc-user]", audit.NoSendIDs, audit.AlignedNoSendIDs)
+				}
+			})
+
+			t.Run("reading_grade_exclusion_dropped_and_emitted", func(t *testing.T) {
+				var audit WireApplicabilityAudit
+				res := finalizeFoldedWireWithContext("e-trunc-reading", settle.WireApplicability{
+					Where: settle.WireWhere{
+						Mode:     settle.WireModeUnstated,
+						Excluded: []settle.WirePlace{truncPlace},
+					},
+					ReadingExcluded: []settle.WirePlace{truncPlace},
+					Who:             settle.WireWho{Mode: settle.WireModeUnstated},
+					When:            settle.WireWhen{Mode: settle.WireModeUnstated},
+				}, nil, false, WireFoldOptions{Now: now, PlaceIndex: idxCase.idx}, &audit)
+				if res.NoSend || !res.Degraded || res.Where == nil || len(res.Where.Excluded) != 0 {
+					t.Fatalf("empty index reading-grade truncated exclusion must drop and widen: res=%+v audit=%+v", res, audit)
+				}
+				if audit.AlignedDegraded != 1 || audit.DegradedReasons[WireDegradeUnalignedReadingExclusionDropped] != 1 {
+					t.Fatalf("audit = %+v, want AlignedDegraded=1 and %s=1", audit, WireDegradeUnalignedReadingExclusionDropped)
+				}
+			})
+
+			t.Run("limited_positive_degrades_to_unstated", func(t *testing.T) {
+				var audit WireApplicabilityAudit
+				res := finalizeFoldedWireWithContext("e-trunc-pos", settle.WireApplicability{
+					Where: settle.WireWhere{
+						Mode:   settle.WireModeLimited,
+						Places: []settle.WirePlace{truncPlace},
+					},
+					Who:  settle.WireWho{Mode: settle.WireModeUnstated},
+					When: settle.WireWhen{Mode: settle.WireModeUnstated},
+				}, nil, false, WireFoldOptions{Now: now, PlaceIndex: idxCase.idx}, &audit)
+				if res.NoSend || !res.Degraded || res.Where == nil || res.Where.Mode != settle.WireModeUnstated || len(res.Where.Places) != 0 {
+					t.Fatalf("empty index limited truncated conv must degrade to unstated: res=%+v audit=%+v", res, audit)
+				}
+				if audit.AlignedDegraded != 1 || audit.DegradedReasons[WireDegradeUnalignedTask] != 1 {
+					t.Fatalf("audit = %+v, want AlignedDegraded=1 and %s=1", audit, WireDegradeUnalignedTask)
+				}
+			})
+		})
+	}
+}

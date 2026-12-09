@@ -338,3 +338,51 @@ func TestHubConversationPlacesAndLeaderGeometry(t *testing.T) {
 		t.Fatalf("main conversation = %+v, want Main=true Space=\"\" Project=\"\"", mainConv)
 	}
 }
+
+// Parity regression: Hub.Conversations must preserve the main-branch space
+// inference and origin="task" admission rules regardless of wire_applicability,
+// while additionally decoding Main and Project.
+func TestHubConversationsSpaceInferenceMatchesMainBaseline(t *testing.T) {
+	at := func(h int) time.Time { return time.Date(2026, 11, 12, h, 0, 0, 0, time.UTC) }
+	hub := hubFor(t, map[string]func(json.RawMessage) (any, error){
+		"assistant.conversations": func(json.RawMessage) (any, error) {
+			return map[string]any{
+				"items": []map[string]any{
+					{"id": "conv-main-tagged", "title": "SPACE:health Morning Check", "main": true, "origin": "user", "updated": at(9)},
+					{"id": "conv-leader-tagged", "title": "SPACE:botanical Orchard Plan", "project": "Orchard-Alpha", "origin": "spawned", "updated": at(10)},
+					{"id": "conv-task-tagged", "title": "SPACE:health Run Log", "project": "Orchard-Alpha", "origin": "task", "updated": at(11)},
+				},
+				"total": 3,
+			}, nil
+		},
+		"assistant.messages": func(json.RawMessage) (any, error) {
+			return wire.AssistantMessagesResult{
+				Messages: []wire.AssistantMessage{
+					{Seq: 1, At: at(10), Role: wire.AssistantRoleUser, Text: "Review orchard irrigation log for this week."},
+				},
+			}, nil
+		},
+	})
+
+	cs, err := (Hub{H: hub}).Conversations(context.Background(), time.Date(2026, 11, 12, 0, 0, 0, 0, time.UTC), time.Time{})
+	if err != nil {
+		t.Fatalf("Conversations: %v", err)
+	}
+	byID := map[string]Conversation{}
+	for _, c := range cs {
+		byID[c.ID] = c
+	}
+
+	mainConv, ok := byID["conv-main-tagged"]
+	if !ok || !mainConv.Main || mainConv.Space != "health" || mainConv.Project != "" {
+		t.Fatalf("conv-main-tagged = %+v (ok=%v), want Main=true Space=\"health\" Project=\"\"", mainConv, ok)
+	}
+	leaderConv, ok := byID["conv-leader-tagged"]
+	if !ok || leaderConv.Space != "botanical" || leaderConv.Project != "Orchard-Alpha" {
+		t.Fatalf("conv-leader-tagged = %+v (ok=%v), want Space=\"botanical\" Project=\"Orchard-Alpha\"", leaderConv, ok)
+	}
+	taskConv, ok := byID["conv-task-tagged"]
+	if !ok || taskConv.Space != "health" || taskConv.Project != "Orchard-Alpha" {
+		t.Fatalf("conv-task-tagged = %+v (ok=%v), want admitted with Space=\"health\" Project=\"Orchard-Alpha\"", taskConv, ok)
+	}
+}
