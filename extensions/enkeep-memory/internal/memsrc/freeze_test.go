@@ -7,52 +7,52 @@ import (
 func TestFreezeLedgerCadence(t *testing.T) {
 	var l *FreezeLedger
 	// Nil/empty ledger: initial publish.
-	d := l.Evaluate("2026-12-05", "sig-a", 0)
+	d := l.EvaluateWithClaims("2026-12-05", "sig-a", 0, "", "")
 	if !d.Publish || d.Reason != FreezeReasonInitial {
 		t.Fatalf("nil ledger decision = %+v, want initial publish", d)
 	}
 	l = &FreezeLedger{}
-	d = l.Evaluate("2026-12-05", "sig-a", 0)
+	d = l.EvaluateWithClaims("2026-12-05", "sig-a", 0, "", "")
 	if !d.Publish || d.Reason != FreezeReasonInitial {
 		t.Fatalf("empty ledger decision = %+v, want initial publish", d)
 	}
-	l.Commit("2026-12-05", "sig-a", "hash-1", "2026-12-05T03:40:00Z", 0, FreezeReasonInitial)
+	l.CommitWithClaims("2026-12-05", "sig-a", "hash-1", "2026-12-05T03:40:00Z", 0, FreezeReasonInitial, "", "")
 	if l.PublishCount != 1 || l.FrozenDay != "2026-12-05" {
 		t.Fatalf("commit state wrong: %+v", l)
 	}
 
 	// Same day, same core signature, no new correction event: reuse.
-	d = l.Evaluate("2026-12-05", "sig-a", 0)
+	d = l.EvaluateWithClaims("2026-12-05", "sig-a", 0, "", "")
 	if d.Publish || d.Reason != FreezeReasonFrozenSameDay {
 		t.Fatalf("same-day unchanged decision = %+v, want frozen reuse", d)
 	}
 	// Minor fluctuations do not enter the gate inputs: the caller passes the
 	// unchanged core signature and correction sequence.
-	d = l.Evaluate("2026-12-05", "sig-a", 0)
+	d = l.EvaluateWithClaims("2026-12-05", "sig-a", 0, "", "")
 	if d.Publish {
 		t.Fatal("minor entry/atlas fluctuation must not break the same-day freeze")
 	}
 
 	// C1 correction event advances the core correction sequence: immediate break.
-	d = l.Evaluate("2026-12-05", "sig-b", 1)
+	d = l.EvaluateWithClaims("2026-12-05", "sig-b", 1, "", "")
 	if !d.Publish || d.Reason != FreezeReasonCoreCorrection {
 		t.Fatalf("C1 correction decision = %+v, want core_correction publish", d)
 	}
-	l.Commit("2026-12-05", "sig-b", "hash-2", "2026-12-05T12:01:00Z", 1, FreezeReasonCoreCorrection)
+	l.CommitWithClaims("2026-12-05", "sig-b", "hash-2", "2026-12-05T12:01:00Z", 1, FreezeReasonCoreCorrection, "", "")
 	// After committing the break, the same day re-freezes.
-	d = l.Evaluate("2026-12-05", "sig-b", 1)
+	d = l.EvaluateWithClaims("2026-12-05", "sig-b", 1, "", "")
 	if d.Publish || d.Reason != FreezeReasonFrozenSameDay {
 		t.Fatalf("post-correction same-day decision = %+v, want reuse", d)
 	}
 
 	// A C0 confirm that changes a core value without a new log event also breaks.
-	d = l.Evaluate("2026-12-05", "sig-c", 1)
+	d = l.EvaluateWithClaims("2026-12-05", "sig-c", 1, "", "")
 	if !d.Publish || d.Reason != FreezeReasonCoreChange {
 		t.Fatalf("core signature change decision = %+v, want core_slot_change", d)
 	}
 
 	// New natural day: daily rollover publish even with identical signature/seq.
-	d = l.Evaluate("2026-12-06", "sig-b", 1)
+	d = l.EvaluateWithClaims("2026-12-06", "sig-b", 1, "", "")
 	if !d.Publish || d.Reason != FreezeReasonDailyRollover {
 		t.Fatalf("next-day decision = %+v, want daily_rollover", d)
 	}
@@ -65,7 +65,7 @@ func TestFreezeLedgerPersistenceRoundTrip(t *testing.T) {
 	if err != nil || l == nil || l.FrozenDay != "" {
 		t.Fatalf("LoadFreezeLedger missing = %+v %v", l, err)
 	}
-	l.Commit("2026-12-05", "sig-x", "hash-x", "2026-12-05T03:40:00Z", 2, FreezeReasonDailyRollover)
+	l.CommitWithClaims("2026-12-05", "sig-x", "hash-x", "2026-12-05T03:40:00Z", 2, FreezeReasonDailyRollover, "", "")
 	if err := SaveFreezeLedger(dir, l); err != nil {
 		t.Fatal(err)
 	}

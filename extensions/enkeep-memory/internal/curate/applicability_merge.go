@@ -808,30 +808,10 @@ func seedIsCurrentSystem(e *entry.Entry) bool {
 	return strings.EqualFold(strings.TrimSpace(e.Seed.Source), settle.SystemPersona)
 }
 
-// evidenceMatchesBirthChannel reports whether one evidence row originates from
-// the specified account-level birth channel (SelfReport, FromOnboarding, or
-// Seed), using the same row predicate as per-reading birth-channel checks
-// (Ref prefix first, Source fallback only when Ref is empty; onboarding
-// requires an "onboarding/" Ref). Applied uniformly to both non-history and
-// history-era evidence rows.
-func evidenceMatchesBirthChannel(origin entry.Origin, ev entry.Evidence) bool {
-	ref := strings.ToLower(strings.TrimSpace(ev.Ref))
-	src := strings.TrimSpace(ev.Source)
-	switch origin {
-	case entry.SelfReport:
-		return strings.HasPrefix(ref, "about/") || (ref == "" && strings.EqualFold(src, entry.SrcAbout))
-	case entry.FromOnboarding:
-		return strings.HasPrefix(ref, "onboarding/")
-	case entry.Seed:
-		return strings.HasPrefix(ref, "seed/") || (ref == "" && strings.EqualFold(src, "seed"))
-	default:
-		return false
-	}
-}
-
 // evidenceMatchesEntryBirthChannel conservatively requires at least one
 // evidence row, every evidence row on e (including history-era rows) to match
-// e.Origin's own birth channel and carry non-empty Ref and Day, and zero
+// e's birth channel via the canonical entry.ClaimBirthChannel /
+// entry.ClaimBornRowsOnly mapping and carry non-empty Ref and Day, and zero
 // truncated non-history sightings (Count > 0 and Count <= distinct non-history
 // (Ref, Day) sightings retained on e, matching recountOwn / HistoryFreeOccurrences).
 // If e has no evidence, any row missing Ref or Day, any cross-channel row
@@ -841,11 +821,11 @@ func evidenceMatchesEntryBirthChannel(e *entry.Entry) bool {
 	if e == nil || len(e.Evidence) == 0 {
 		return false
 	}
+	if !entry.ClaimBornRowsOnly(entry.ClaimBirthChannel(e), e.Evidence) {
+		return false
+	}
 	set := make(map[string]struct{}, len(e.Evidence))
 	for _, ev := range e.Evidence {
-		if !evidenceMatchesBirthChannel(e.Origin, ev) {
-			return false
-		}
 		ref, day := strings.TrimSpace(ev.Ref), strings.TrimSpace(ev.Day)
 		if ref == "" || day == "" {
 			return false

@@ -818,7 +818,9 @@ func (a *app) withdraw(ctx context.Context) {
 	if sub.Exits != nil {
 		projects = sub.Exits.Projects
 	}
+	claimsIn := a.claimsInputForState(&sub)
 	rep, err := exits.Compile(ctx, &sub, exits.Options{Dir: c.St.Dir, Lang: lang, Loc: c.Loc, Hub: c.Hub, Run: "page", Projects: projects,
+		ClaimsSource: claimsIn.Source, ClaimsBase: claimsIn.Base,
 		Event: func(ev entry.Event) { _ = c.St.AppendEvents(ev) }, MutateEntry: localMut, Logf: a.logf})
 	if err != nil {
 		a.logf("enkeep-memory: withdraw: %v", err)

@@ -29,6 +29,13 @@ package main
 // The input carries entry ids, labels, event fields and basis pointers only,
 // never entry bodies or anyone's words; unknown fields are rejected. The
 // command never opens corrections.jsonl and never writes state.json.
+//
+// When claims_read is "on" (via -claims-read on or ENKEEP_CLAIMS_READ=on),
+// main-conversation verification uses per-group claims reading
+// (settle.SelectClaimsCorrections, ReadEntryClaims/ReadClaimsMembers, and
+// MatchClaims). Verifying main-space exclusions against the main conversation
+// requires claims_read=on; when unset (default off), off, or shadow the legacy
+// entry-level matcher runs unchanged.
 
 import (
 	"bytes"
@@ -43,16 +50,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
-
-// applicabilityImportGroupOf maps an entry id to its same-text group key.
-// Each entry is its own group; a caller that groups entries differently
-// replaces this function, and the log format does not change. The key is
-// opaque: nothing here assumes or parses any id format.
-var applicabilityImportGroupOf = func(id string) string { return strings.TrimSpace(id) }
 
 // applicabilityImportNow is the clock for the at field and the default
 // matching day; tests replace it.
@@ -102,6 +105,7 @@ type applicabilityImportExpectRow struct {
 
 type applicabilityImportOpts struct {
 	StateDir     string
+	ClaimsRead   string
 	InputPath    string
 	ExpectPath   string
 	DryRun       bool
@@ -157,14 +161,16 @@ type applicabilityImportMismatch struct {
 }
 
 type applicabilityImportReport struct {
-	Command string                        `json:"command"`
-	Mode    string                        `json:"mode"`
-	Day     string                        `json:"day"`
-	Events  []applicabilityImportEventRow `json:"events"`
-	Pairs   []applicabilityImportPairRow  `json:"pairs"`
-	Written int                           `json:"written"`
-	Skipped int                           `json:"skipped"`
-	Entries []applicabilityImportEntryRow `json:"entries"`
+	Command          string                        `json:"command"`
+	Mode             string                        `json:"mode"`
+	ClaimsRead       string                        `json:"claims_read,omitempty"`
+	ClaimsReadSource string                        `json:"claims_read_source,omitempty"`
+	Day              string                        `json:"day"`
+	Events           []applicabilityImportEventRow `json:"events"`
+	Pairs            []applicabilityImportPairRow  `json:"pairs"`
+	Written          int                           `json:"written"`
+	Skipped          int                           `json:"skipped"`
+	Entries          []applicabilityImportEntryRow `json:"entries"`
 	// ShownToHidden lists entries carried before and not after, so a reviewer
 	// can check that nothing outside the intended set stopped showing.
 	ShownToHidden []string                      `json:"shown_to_hidden"`
@@ -178,6 +184,7 @@ func applicabilityImportCmd(args []string) error {
 	fs := flag.NewFlagSet("applicability-import", flag.ContinueOnError)
 	var o applicabilityImportOpts
 	fs.StringVar(&o.StateDir, "state", "", "extension data directory (state.json and the applicability logs)")
+	fs.StringVar(&o.ClaimsRead, "claims-read", "", "claims reading mode: off, shadow, or on (default: off; overrides ENKEEP_CLAIMS_READ)")
 	fs.StringVar(&o.InputPath, "in", "", "local input file: {\"events\":[...],\"pairs\":[...]}")
 	fs.StringVar(&o.ExpectPath, "expect", "", "optional expectation file: {\"entries\":[{\"entry\":...,\"main\":\"shown|hidden\",\"cite\":bool}]}")
 	fs.BoolVar(&o.Apply, "apply", false, "write the batch or the revoke (without it the command only reports)")
@@ -208,6 +215,10 @@ func applicabilityImportCmd(args []string) error {
 }
 
 func runApplicabilityImport(o applicabilityImportOpts) (*applicabilityImportReport, error) {
+	claimsRead, claimsReadSource, err := resolveOfflineClaimsReadFlag(o.ClaimsRead, curate.ClaimsReadOff)
+	if err != nil {
+		return nil, err
+	}
 	dir := strings.TrimSpace(o.StateDir)
 	if dir == "" {
 		return nil, errors.New("-state is required (the extension data directory)")
@@ -298,17 +309,19 @@ func runApplicabilityImport(o applicabilityImportOpts) (*applicabilityImportRepo
 	}
 
 	rep := &applicabilityImportReport{
-		Command:       "applicability-import",
-		Mode:          applicabilityImportMode(write, revoke != ""),
-		Day:           day,
-		Events:        []applicabilityImportEventRow{},
-		Pairs:         []applicabilityImportPairRow{},
-		Entries:       []applicabilityImportEntryRow{},
-		ShownToHidden: []string{},
-		Mismatches:    []applicabilityImportMismatch{},
-		LogIssues:     len(logIssues),
-		PairIssues:    len(pairIssues),
-		Notes:         notes,
+		Command:          "applicability-import",
+		Mode:             applicabilityImportMode(write, revoke != ""),
+		ClaimsRead:       claimsRead,
+		ClaimsReadSource: claimsReadSource,
+		Day:              day,
+		Events:           []applicabilityImportEventRow{},
+		Pairs:            []applicabilityImportPairRow{},
+		Entries:          []applicabilityImportEntryRow{},
+		ShownToHidden:    []string{},
+		Mismatches:       []applicabilityImportMismatch{},
+		LogIssues:        len(logIssues),
+		PairIssues:       len(pairIssues),
+		Notes:            notes,
 	}
 	if o.LegacyGlobal {
 		rep.Notes = append(rep.Notes, "every global scope is read as the old default fill (unstated)")
@@ -365,7 +378,7 @@ func runApplicabilityImport(o applicabilityImportOpts) (*applicabilityImportRepo
 		}
 	}
 	for id := range st.Entries {
-		if touched[settle.ApplicabilityGroupOf(id, applicabilityImportGroupOf)] {
+		if touched[settle.ApplicabilityGroupOf(id, settle.DefaultCorrectionGroupID)] {
 			targets[id] = true
 		}
 	}
@@ -375,17 +388,21 @@ func runApplicabilityImport(o applicabilityImportOpts) (*applicabilityImportRepo
 	}
 	sort.Strings(ids)
 	results := map[string]applicabilityMainResult{}
+	beforeClaims := buildSharedClaimsInputFromLog(st, claimsRead, existing, nil, nil)
+	afterClaims := buildSharedClaimsInputFromLog(st, claimsRead, after, nil, nil)
+	beforeIdx := settle.NewApplicabilityCorrectionIndex(existing)
+	afterIdx := settle.NewApplicabilityCorrectionIndex(after)
 	for _, id := range ids {
 		e := st.Entries[id]
 		if e == nil {
 			continue
 		}
-		before := applicabilityMainMatch(e, existing, o.LegacyGlobal, day)
-		aft := applicabilityMainMatch(e, after, o.LegacyGlobal, day)
+		before := applicabilityMainMatchIndexed(e, beforeClaims, beforeIdx, o.LegacyGlobal, day, claimsRead)
+		aft := applicabilityMainMatchIndexed(e, afterClaims, afterIdx, o.LegacyGlobal, day, claimsRead)
 		results[id] = aft
 		label := expectLabel[id]
 		rep.Entries = append(rep.Entries, applicabilityImportEntryRow{
-			Entry: id, Label: label, Group: settle.ApplicabilityGroupOf(id, applicabilityImportGroupOf),
+			Entry: id, Label: label, Group: settle.ApplicabilityGroupOf(id, settle.DefaultCorrectionGroupID),
 			Before: before, After: aft, Changed: before != aft,
 		})
 		if before.Shown && !aft.Shown {
@@ -463,20 +480,34 @@ func applicabilityImportMode(write, revoke bool) string {
 	return "write"
 }
 
-// applicabilityMainMatch is the reading an exit will make: take the entry's
-// group corrections from the log, compute the applicability, and match the
-// main conversation. A global scope that the entry marks as default-filled is
-// always read as unstated; legacyGlobal reads every other global so too,
-// which is the safe reading for entries from before that mark existed.
-func applicabilityMainMatch(e *entry.Entry, log []settle.ApplicabilityLogEvent, legacyGlobal bool, day string) applicabilityMainResult {
-	corr, _ := settle.SelectApplicabilityCorrections(log, e.ID, applicabilityImportGroupOf)
-	app := settle.ComputeApplicability(settle.ApplicabilityFromEntry(e, legacyGlobal || e.ScopeDefaulted, corr, nil))
-	m := settle.Match(app, settle.SessionFacts{
+// applicabilityMainMatchIndexed is the reading an exit will make: take the
+// entry's group corrections from the indexed log, compute the applicability,
+// and match the main conversation. When claimsRead is "on", per-group claims
+// reading (ReadEntryClaims / ReadClaimsMembers + MatchClaims) is used so
+// main-space exclusions and two-grade corrections match the switched exits;
+// when off or shadow, legacy entry-level matching runs byte-identically.
+func applicabilityMainMatchIndexed(e *entry.Entry, claimsIn sharedClaimsInput, idx *settle.ApplicabilityCorrectionIndex, legacyGlobal bool, day, claimsRead string) applicabilityMainResult {
+	mainSess := settle.SessionFacts{
 		Place:            settle.Place{System: settle.SystemPersona},
 		MainConversation: true,
 		Actor:            settle.ActorMain,
 		Now:              day,
-	})
+	}
+	if curate.NormalizeClaimsRead(claimsRead) == curate.ClaimsReadOn {
+		res := exitline.ReadingFromEntriesResolved(claimsIn.Source, e.ID, []*entry.Entry{e}, claimsIn.Base)
+		m := settle.MatchClaims(res.Reading, mainSess)
+		return applicabilityMainResult{Shown: m.Shown, Reason: string(m.Reason), Cite: m.Cite}
+	}
+	sel := idx.Select(e.ID, settle.DefaultCorrectionGroupID)
+	var corr []settle.ApplicabilityCorrection
+	if len(sel) > 0 {
+		corr = make([]settle.ApplicabilityCorrection, len(sel))
+		for i, c := range sel {
+			corr[i] = c.Event
+		}
+	}
+	app := settle.ComputeApplicability(settle.ApplicabilityFromEntry(e, legacyGlobal || e.ScopeDefaulted, corr, nil))
+	m := settle.Match(app, mainSess)
 	return applicabilityMainResult{Shown: m.Shown, Reason: string(m.Reason), Cite: m.Cite}
 }
 
@@ -570,7 +601,7 @@ func buildApplicabilityBatch(spec applicabilityImportInput, at string, existing 
 		ev := settle.FinalizeApplicabilityLogEvent(settle.ApplicabilityLogEvent{
 			At:        at,
 			Type:      in.Type,
-			Group:     settle.ApplicabilityGroupOf(entryID, applicabilityImportGroupOf),
+			Group:     settle.ApplicabilityGroupOf(entryID, settle.DefaultCorrectionGroupID),
 			Dimension: in.Dimension,
 			Place:     in.Place,
 			Actor:     in.Actor,
@@ -620,8 +651,8 @@ func buildApplicabilityBatch(spec applicabilityImportInput, at string, existing 
 		pr := store.FinalizeApplicabilityPairEvent(store.ApplicabilityPairEvent{
 			At:     at,
 			Type:   store.ApplicabilityPairType,
-			A:      settle.ApplicabilityGroupOf(a, applicabilityImportGroupOf),
-			B:      settle.ApplicabilityGroupOf(b, applicabilityImportGroupOf),
+			A:      settle.ApplicabilityGroupOf(a, settle.DefaultCorrectionGroupID),
+			B:      settle.ApplicabilityGroupOf(b, settle.DefaultCorrectionGroupID),
 			By:     in.By,
 			Basis:  in.Basis,
 			Reason: strings.TrimSpace(in.Reason),

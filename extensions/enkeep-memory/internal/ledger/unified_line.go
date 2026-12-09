@@ -13,10 +13,11 @@ import (
 // exports. Its zero value (UnifiedLine == false) runs the legacy export path
 // byte-identically.
 type ExportOptions struct {
-	UnifiedLine bool
-	LineOptions exitline.Options
-	ClaimsCtx   settle.ClaimsContext
-	Audit       *exitline.AuditStats
+	UnifiedLine  bool
+	LineOptions  exitline.Options
+	ClaimsCtx    settle.ClaimsContext
+	ClaimsSource *exitline.ClaimsSource
+	Audit        *exitline.AuditStats
 }
 
 // FormattedRule pairs one formatted exitline.LineResult with its winning
@@ -219,6 +220,10 @@ func rawLedgerPoles(ps []Pole) []entry.LedgerPole {
 }
 
 func ruleToExitItem(st *store.State, r *LedgerRule, ctx settle.ClaimsContext) exitline.Item {
+	return ruleToExitItemWithSource(st, r, ctx, nil)
+}
+
+func ruleToExitItemWithSource(st *store.State, r *LedgerRule, ctx settle.ClaimsContext, src *exitline.ClaimsSource) exitline.Item {
 	body := strings.TrimSpace(r.Text)
 	if body == "" {
 		body = strings.TrimSpace(r.EffectiveText())
@@ -239,8 +244,10 @@ func ruleToExitItem(st *store.State, r *LedgerRule, ctx settle.ClaimsContext) ex
 	}
 	backing := ledgerBackingEntries(st, r.BaseEvidenceIDs())
 	if len(backing) > 0 {
-		reading := exitline.ReadingFromEntries(r.ID, backing, ctx)
-		item.Reading = &reading
+		effSrc := src.WithLookup(store.EntryLookup(st))
+		res := exitline.ReadingFromEntriesResolved(effSrc, r.ID, backing, ctx)
+		item.Reading = &res.Reading
+		item.Corrections = res.Corrections
 	} else if sc := exitline.HumanScopeLabel(r.Scope); sc != "" {
 		item.Situation = sc
 	}
@@ -251,6 +258,7 @@ func ledgerBackingEntries(st *store.State, ids []string) []*entry.Entry {
 	if st == nil || len(ids) == 0 {
 		return nil
 	}
+	lookup := store.EntryLookup(st)
 	out := make([]*entry.Entry, 0, len(ids))
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
@@ -259,7 +267,7 @@ func ledgerBackingEntries(st *store.State, ids []string) []*entry.Entry {
 			continue
 		}
 		seen[id] = true
-		if e := st.Entries[id]; e != nil && e.Live() {
+		if e := lookup(id); e != nil && e.Live() {
 			out = append(out, e)
 		}
 	}
@@ -282,7 +290,7 @@ func formatFilteredUnified(s *State, st *store.State, asOf string, opts ExportOp
 	byID := make(map[string]*LedgerRule, len(rules))
 	for _, r := range rules {
 		byID[r.ID] = r
-		items = append(items, ruleToExitItem(st, r, opts.ClaimsCtx))
+		items = append(items, ruleToExitItemWithSource(st, r, opts.ClaimsCtx, opts.ClaimsSource))
 	}
 	results, stats := exitline.FormatLines(items, lineOpts)
 	if opts.Audit != nil {

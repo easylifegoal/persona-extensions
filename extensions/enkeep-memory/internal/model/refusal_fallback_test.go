@@ -440,39 +440,42 @@ func TestRouteRefInFlightIsolationAndConcurrentSwap(t *testing.T) {
 	swg.Wait()
 }
 
-// TestSplitOnRefusal verifies the shared binary-split refusal helper used by both daily and signals_correct.
+// TestSplitOnRefusal verifies the shared binary-split helper used by both daily and signals_correct.
 func TestSplitOnRefusal(t *testing.T) {
 	items := []int{1, 2, 3, 4, 5, 6, 7, 8}
 	var kept []int
 	var events []string
-	err := SplitOnRefusal(items, SplitPolicy{MinBatch: 1}, func(batch []int) error {
+	treeCalls, err := SplitOn(items, SplitPolicy{MinBatch: 1}, func(batch []int) error {
 		if slices.Contains(batch, 6) {
 			return &RefusalError{Message: "declined", Models: []string{"synth-a"}}
 		}
 		kept = append(kept, batch...)
 		return nil
-	}, func(batch []int, outcome SplitOutcome, _ error) {
-		events = append(events, fmt.Sprintf("%v:%s", batch, outcome))
+	}, func(batch []int, cause string, outcome SplitOutcome, _ error) {
+		events = append(events, fmt.Sprintf("%v:%s:%s", batch, cause, outcome))
 	})
 	if err != nil {
-		t.Fatalf("SplitOnRefusal: %v", err)
+		t.Fatalf("SplitOn: %v", err)
+	}
+	if treeCalls != 7 {
+		t.Fatalf("treeCalls = %d, want 7", treeCalls)
 	}
 	if !slices.Equal(kept, []int{1, 2, 3, 4, 5, 7, 8}) {
 		t.Fatalf("kept = %v, want [1 2 3 4 5 7 8]", kept)
 	}
-	wantEvents := []string{"[1 2 3 4 5 6 7 8]:split", "[5 6 7 8]:split", "[5 6]:split", "[6]:skipped"}
+	wantEvents := []string{"[1 2 3 4 5 6 7 8]:refused:split", "[5 6 7 8]:refused:split", "[5 6]:refused:split", "[6]:refused:skipped"}
 	if !slices.Equal(events, wantEvents) {
 		t.Fatalf("events = %v, want %v", events, wantEvents)
 	}
 
-	// Non-refusal error aborts immediately without splitting.
+	// Non-splittable error aborts immediately without splitting.
 	calls := 0
-	err = SplitOnRefusal(items, SplitPolicy{MinBatch: 1}, func([]int) error {
+	treeCalls, err = SplitOn(items, SplitPolicy{MinBatch: 1}, func([]int) error {
 		calls++
 		return ErrPaused
 	}, nil)
-	if !errors.Is(err, ErrPaused) || calls != 1 {
-		t.Fatalf("non-refusal: err=%v calls=%d", err, calls)
+	if !errors.Is(err, ErrPaused) || calls != 1 || treeCalls != 1 {
+		t.Fatalf("non-splittable: err=%v calls=%d treeCalls=%d", err, calls, treeCalls)
 	}
 }
 

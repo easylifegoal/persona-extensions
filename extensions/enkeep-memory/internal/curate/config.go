@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/people"
@@ -80,10 +81,16 @@ type Config struct {
 	// ApplicabilityMergeCoercedFromConfig records in-memory that app-level
 	// config parsing folded a configured "on" value to "shadow" so curate can
 	// report config-source coercion warnings distinctly from env overrides.
-	ApplicabilityMergeCoercedFromConfig bool   `json:"-"`
-	BackfillDays                        int    `json:"backfill_days"` // the first-run replay's reach in days (4.1); 0: none
-	RerunRange                          string `json:"rerun_range"`   // "YYYY-MM-DD..YYYY-MM-DD": days to digest again with the current daily prompt, once each
-	StaleDays                           int    `json:"stale_days"`    // 30
+	ApplicabilityMergeCoercedFromConfig bool `json:"-"`
+	// ClaimsRead controls per-group applicability reading across exits,
+	// retirement, and overview promotion ("off" | "shadow" | "on", default
+	// "off"). ENKEEP_CLAIMS_READ overrides this setting when non-empty;
+	// unknown values normalize to off.
+	ClaimsRead string `json:"claims_read,omitempty"`
+
+	BackfillDays int    `json:"backfill_days"` // the first-run replay's reach in days (4.1); 0: none
+	RerunRange   string `json:"rerun_range"`   // "YYYY-MM-DD..YYYY-MM-DD": days to digest again with the current daily prompt, once each
+	StaleDays    int    `json:"stale_days"`    // 30
 	// SelfcardAtlas is the WP-2 Wave-2 consumption-layer switch
 	// (persona-extension.json "selfcard_atlas"), a plain boolean defaulting
 	// to false. When false (the locked default) the memory.entries surface, the
@@ -243,6 +250,28 @@ func (c Config) OverviewStandingMode() string {
 	return NormalizeOverviewStanding(c.OverviewStanding)
 }
 
+// ClaimsRead switch values and environment override (canonical definitions in exitline).
+const (
+	ClaimsReadOff    = exitline.ClaimsReadOff
+	ClaimsReadShadow = exitline.ClaimsReadShadow
+	ClaimsReadOn     = exitline.ClaimsReadOn
+	ClaimsReadEnv    = exitline.ClaimsReadEnv
+)
+
+// NormalizeClaimsRead canonicalizes raw into off | shadow | on, defaulting
+// empty or unknown values to off.
+func NormalizeClaimsRead(s string) string {
+	return exitline.NormalizeClaimsRead(s)
+}
+
+// ClaimsReadMode resolves claims_read as $ENKEEP_CLAIMS_READ > setting > "off".
+func (c Config) ClaimsReadMode() string {
+	if env := strings.TrimSpace(os.Getenv(ClaimsReadEnv)); env != "" {
+		return NormalizeClaimsRead(env)
+	}
+	return NormalizeClaimsRead(c.ClaimsRead)
+}
+
 // Defaults are the settings when nothing is set.
 func Defaults() Config {
 	return Config{
@@ -255,6 +284,7 @@ func Defaults() Config {
 		StandingProfile:     "legacy",
 		SettleV2:            SettleV2Off,
 		ApplicabilityMerge:  ApplicabilityMergeOff,
+		ClaimsRead:          ClaimsReadOff,
 		SelfcardAtlas:       false,
 		WireApplicability:   false,
 		StaleDays:           30, ResidentBytes: 1400, FastMinutes: 10,

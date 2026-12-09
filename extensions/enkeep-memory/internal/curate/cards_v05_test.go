@@ -148,8 +148,8 @@ func TestV05CardsDeepDimsPortraitSummaryAndReportedProvenance(t *testing.T) {
 		t.Fatalf("reported inference in PersonProfile.Basis missing [转述 · 来自 person-beta]: %+v", prof.Inferences)
 	}
 
-	// Verify ExportPersonPortraits exposes Focus contact with alias in Subjects, PortraitSummary, and [转述 · 来自 person-beta].
-	exports := c.ExportPersonPortraits("2026-11-08", 25)
+	// Verify people.ExportPersonPortraitsWithIndex exposes Focus contact with alias in Subjects, PortraitSummary, and [转述 · 来自 person-beta].
+	exports := people.ExportPersonPortraitsWithIndex(people.NewCardIndex(c.cardInput("2026-11-08")), 25, c.language())
 	var gotExp *entry.PersonPortraitExport
 	for i := range exports {
 		if exports[i].Person == pA {

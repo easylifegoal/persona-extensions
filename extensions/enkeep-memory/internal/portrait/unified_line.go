@@ -14,10 +14,11 @@ import (
 // exports. Its zero value (UnifiedLine == false) runs the legacy ExportView
 // path byte-identically.
 type ExportOptions struct {
-	UnifiedLine bool
-	LineOptions exitline.Options
-	ClaimsCtx   settle.ClaimsContext
-	Audit       *exitline.AuditStats
+	UnifiedLine  bool
+	LineOptions  exitline.Options
+	ClaimsCtx    settle.ClaimsContext
+	ClaimsSource *exitline.ClaimsSource
+	Audit        *exitline.AuditStats
 }
 
 // FormattedClaim pairs one formatted exitline.LineResult with its winning
@@ -100,7 +101,7 @@ func (p *Portrait) FormatViewLines(st *store.State, opts ExportOptions) []Format
 			}
 			lane := claimLane(spec)
 			byKey[lane+"\x1f"+cl.ID] = claimRecord{claim: cl, spec: spec}
-			items = append(items, claimToExitItem(st, spec, cl, opts.ClaimsCtx))
+			items = append(items, claimToExitItemWithSource(st, spec, cl, opts.ClaimsCtx, opts.ClaimsSource))
 		}
 	}
 	if len(items) == 0 {
@@ -151,6 +152,10 @@ func (p *Portrait) FormatViewLines(st *store.State, opts ExportOptions) []Format
 }
 
 func claimToExitItem(st *store.State, spec DimSpec, cl PortraitClaim, ctx settle.ClaimsContext) exitline.Item {
+	return claimToExitItemWithSource(st, spec, cl, ctx, nil)
+}
+
+func claimToExitItemWithSource(st *store.State, spec DimSpec, cl PortraitClaim, ctx settle.ClaimsContext, src *exitline.ClaimsSource) exitline.Item {
 	item := exitline.Item{
 		ID:       cl.ID,
 		Lane:     claimLane(spec),
@@ -158,8 +163,10 @@ func claimToExitItem(st *store.State, spec DimSpec, cl PortraitClaim, ctx settle
 		Body:     cleanLine(cl.Shown()),
 	}
 	if backing := portraitBackingEntries(st, cl.EvidenceIDs); len(backing) > 0 {
-		reading := exitline.ReadingFromEntries(cl.ID, backing, ctx)
-		item.Reading = &reading
+		effSrc := src.WithLookup(store.EntryLookup(st))
+		res := exitline.ReadingFromEntriesResolved(effSrc, cl.ID, backing, ctx)
+		item.Reading = &res.Reading
+		item.Corrections = res.Corrections
 	}
 	return item
 }
@@ -168,6 +175,7 @@ func portraitBackingEntries(st *store.State, ids []string) []*entry.Entry {
 	if st == nil || len(ids) == 0 {
 		return nil
 	}
+	lookup := store.EntryLookup(st)
 	out := make([]*entry.Entry, 0, len(ids))
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
@@ -176,7 +184,7 @@ func portraitBackingEntries(st *store.State, ids []string) []*entry.Entry {
 			continue
 		}
 		seen[id] = true
-		if e := st.Entries[id]; e != nil && e.Live() {
+		if e := lookup(id); e != nil && e.Live() {
 			out = append(out, e)
 		}
 	}

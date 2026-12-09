@@ -22,6 +22,39 @@ func (e *RefusalError) Error() string {
 
 func (e *RefusalError) Unwrap() error { return ErrRefused }
 
+// UnreadableOutputError wraps ErrUnreadableOutput with the candidate models tried before the call failed.
+type UnreadableOutputError struct {
+	Message string
+	Models  []string
+}
+
+func (e *UnreadableOutputError) Error() string {
+	if e.Message == "" {
+		return ErrUnreadableOutput.Error()
+	}
+	return ErrUnreadableOutput.Error() + ": " + e.Message
+}
+
+func (e *UnreadableOutputError) Unwrap() error { return ErrUnreadableOutput }
+
+// Split cause names returned by SplitCauseOf.
+const (
+	SplitCauseRefused    = "refused"
+	SplitCauseUnreadable = "unreadable"
+)
+
+// SplitCauseOf is the single classification entry point for errors handled by binary-split or skip logic.
+func SplitCauseOf(err error) (string, bool) {
+	switch {
+	case errors.Is(err, ErrRefused):
+		return SplitCauseRefused, true
+	case errors.Is(err, ErrUnreadableOutput):
+		return SplitCauseUnreadable, true
+	default:
+		return "", false
+	}
+}
+
 // RefusedModels returns a copy of the candidate models carried by a RefusalError in err's chain.
 func RefusedModels(err error) []string {
 	var re *RefusalError
@@ -31,14 +64,30 @@ func RefusedModels(err error) []string {
 	return slices.Clone(re.Models)
 }
 
+// SplitModels returns a copy of the candidate models carried by either UnreadableOutputError or RefusalError.
+func SplitModels(err error) []string {
+	var ue *UnreadableOutputError
+	if errors.As(err, &ue) && len(ue.Models) > 0 {
+		return slices.Clone(ue.Models)
+	}
+	return RefusedModels(err)
+}
+
 func newRefusalError(attempts []Attempt, fallback string) *RefusalError {
 	return &RefusalError{
-		Message: refusalChainMessage(attempts, fallback),
+		Message: chainFailureMessage(attempts, fallback),
 		Models:  attemptedModels(attempts),
 	}
 }
 
-func refusalChainMessage(attempts []Attempt, fallback string) string {
+func newUnreadableOutputError(attempts []Attempt, fallback string) *UnreadableOutputError {
+	return &UnreadableOutputError{
+		Message: chainFailureMessage(attempts, fallback),
+		Models:  attemptedModels(attempts),
+	}
+}
+
+func chainFailureMessage(attempts []Attempt, fallback string) string {
 	if len(attempts) <= 1 {
 		return fallback
 	}
@@ -63,7 +112,25 @@ func RefusalReason(err error) string {
 	return msg
 }
 
-// SplitOutcome describes what SplitOnRefusal did with a refused batch.
+// SplitReason strips the sentinel and RPC prefixes from err according to cause, preserving RefusalReason
+// byte-for-byte for refusal causes.
+func SplitReason(cause string, err error) string {
+	if cause == SplitCauseRefused {
+		return RefusalReason(err)
+	}
+	if err == nil {
+		return ""
+	}
+	msg := strings.TrimPrefix(err.Error(), ErrUnreadableOutput.Error())
+	msg = strings.TrimSpace(strings.TrimPrefix(msg, ":"))
+	msg = strings.TrimSpace(strings.TrimPrefix(msg, "model.complete:"))
+	if msg == "" {
+		return "回复截断或不可解析"
+	}
+	return msg
+}
+
+// SplitOutcome describes what SplitOn did with a failed splittable batch.
 type SplitOutcome string
 
 const (
@@ -71,12 +138,12 @@ const (
 	SplitOutcomeSkipped SplitOutcome = "skipped"
 )
 
-// SplitPolicy bounds how SplitOnRefusal and ResolveSplit halve a batch.
+// SplitPolicy bounds how SplitOn and ResolveSplit halve a batch.
 // MinBatch is the largest batch size that is not split further (<=1 splits down to single items).
 // MaxDepth caps how many times a batch may be halved:
 //   - >0: split at most MaxDepth levels
 //   - 0: unlimited (split until len(items) <= MinBatch)
-//   - <0: never split (skip immediately on refusal)
+//   - <0: never split (skip immediately)
 type SplitPolicy struct {
 	MinBatch int
 	MaxDepth int
@@ -91,7 +158,7 @@ func (p SplitPolicy) CanSplit(n, depth int) bool {
 	return n > minBatch && p.MaxDepth >= 0 && (p.MaxDepth == 0 || depth < p.MaxDepth)
 }
 
-// Halve splits items in order using the exact cut point shared by SplitOnRefusal and ResolveSplit.
+// Halve splits items in order using the exact cut point shared by SplitOn and ResolveSplit.
 func Halve[T any](items []T) (left, right []T) {
 	half := len(items) / 2
 	return items[:half], items[half:]
@@ -105,7 +172,7 @@ type SplitLeaf[T any] struct {
 	Matched bool
 }
 
-// ResolveSplit walks the exact deterministic binary split tree of SplitOnRefusal for items under policy:
+// ResolveSplit walks the exact deterministic binary split tree of SplitOn for items under policy:
 //   - If matched(items) is true, it returns the single matched batch without descending.
 //   - If matched(items) is false and any descendant in the split tree is matched, it returns the minimal
 //     ordered list of matched sub-batches and unmatched leaves so matched work can be replayed and only
@@ -136,44 +203,54 @@ func resolveSplit[T any](items []T, depth int, policy SplitPolicy, matched func(
 	return out, true
 }
 
-// SplitOnRefusal calls fn on items; when fn returns an error matching ErrRefused it halves items in order and retries
-// each half until len(items) <= max(1, policy.MinBatch) or policy.MaxDepth is reached. Every refused batch is reported
-// to onRefused (when non-nil) with SplitOutcomeSplit before halving or SplitOutcomeSkipped when no further split is
-// allowed. Any non-refusal error stops immediately and is returned to the caller.
-func SplitOnRefusal[T any](
+// SplitOn calls fn on items; when SplitCauseOf(err) reports a splittable cause (refusal or unreadable
+// output), it halves items in order and retries each half until len(items) <= max(1, policy.MinBatch) or
+// policy.MaxDepth is reached. Every splittable failure is reported to onFailed (when non-nil) with its
+// cause and SplitOutcomeSplit before halving or SplitOutcomeSkipped when no further split is allowed.
+// Returns the total number of fn calls made across the split tree and any non-splittable error (which
+// stops immediately).
+func SplitOn[T any](
 	items []T,
 	policy SplitPolicy,
 	fn func(batch []T) error,
-	onRefused func(batch []T, outcome SplitOutcome, err error),
-) error {
-	return splitOnRefusal(items, 0, policy, fn, onRefused)
+	onFailed func(batch []T, cause string, outcome SplitOutcome, err error),
+) (int, error) {
+	calls := 0
+	err := splitOn(items, 0, policy, fn, onFailed, &calls)
+	return calls, err
 }
 
-func splitOnRefusal[T any](
+func splitOn[T any](
 	items []T,
 	depth int,
 	policy SplitPolicy,
 	fn func(batch []T) error,
-	onRefused func(batch []T, outcome SplitOutcome, err error),
+	onFailed func(batch []T, cause string, outcome SplitOutcome, err error),
+	calls *int,
 ) error {
+	*calls++
 	err := fn(items)
-	if !errors.Is(err, ErrRefused) {
+	if err == nil {
+		return nil
+	}
+	cause, splittable := SplitCauseOf(err)
+	if !splittable {
 		return err
 	}
 	if !policy.CanSplit(len(items), depth) {
-		if onRefused != nil {
-			onRefused(items, SplitOutcomeSkipped, err)
+		if onFailed != nil {
+			onFailed(items, cause, SplitOutcomeSkipped, err)
 		}
 		return nil
 	}
-	if onRefused != nil {
-		onRefused(items, SplitOutcomeSplit, err)
+	if onFailed != nil {
+		onFailed(items, cause, SplitOutcomeSplit, err)
 	}
 	left, right := Halve(items)
-	if err := splitOnRefusal(left, depth+1, policy, fn, onRefused); err != nil {
+	if err := splitOn(left, depth+1, policy, fn, onFailed, calls); err != nil {
 		return err
 	}
-	return splitOnRefusal(right, depth+1, policy, fn, onRefused)
+	return splitOn(right, depth+1, policy, fn, onFailed, calls)
 }
 
 func attemptedModels(attempts []Attempt) []string {

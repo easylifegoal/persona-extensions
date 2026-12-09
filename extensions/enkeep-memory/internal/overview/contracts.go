@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -302,7 +301,7 @@ func (r *Runner) SyncContracts(ctx context.Context, st *store.State, s *State, r
 	if r.applicabilityMergeMode() == ApplicabilityMergeOn {
 		return r.syncContractsScoped(ctx, st, s, run, cutoff, now)
 	}
-	refusedBefore := run.Counts["contracts_refused"]
+	skippedBatches := 0
 	rules := contractCandidates(st, cutoff)
 	run.Counts["contract_candidates"] = len(rules)
 	if len(rules) == 0 {
@@ -376,9 +375,15 @@ func (r *Runner) SyncContracts(ctx context.Context, st *store.State, s *State, r
 
 		var out contractOutput
 		err := r.call(ctx, run, "contracts", model.Medium, contractsPrompt, contractsSchema, in, contractMaxTokens, &out)
-		if errors.Is(err, model.ErrRefused) {
-			run.Counts["contracts_refused"]++
-			run.Notes = append(run.Notes, fmt.Sprintf("contracts: the model declined batch %d", run.Counts["contract_batches"]))
+		if cause, ok := model.SplitCauseOf(err); ok {
+			skippedBatches++
+			if cause == model.SplitCauseRefused {
+				run.Counts["contracts_refused"]++
+				run.Notes = append(run.Notes, fmt.Sprintf("contracts: the model declined batch %d", run.Counts["contract_batches"]))
+			} else {
+				run.Counts["contracts_unreadable"]++
+				run.Notes = append(run.Notes, fmt.Sprintf("contracts: the model reply was unreadable for batch %d", run.Counts["contract_batches"]))
+			}
 			continue
 		}
 		if err != nil {
@@ -389,8 +394,8 @@ func (r *Runner) SyncContracts(ctx context.Context, st *store.State, s *State, r
 		touched = union(touched, batchTouched...)
 	}
 
-	// Do not advance ContractsSig when any batch was skipped due to refusal in this run.
-	if cutoff == "" && run.Counts["contracts_refused"]-refusedBefore == 0 {
+	// Do not advance ContractsSig when any batch was skipped in this run.
+	if cutoff == "" && skippedBatches == 0 {
 		s.ContractsSig = sig
 	}
 	return touched, nil

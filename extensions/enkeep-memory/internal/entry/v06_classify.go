@@ -339,6 +339,7 @@ func ClassifyMemoryClassV06(e *Entry) MemoryClass {
 		return ClassUniversalContract
 	}
 
+	// Intentional raw-field heuristic for memory class classification, not applicability admission.
 	hasGlobal := false
 	hasNarrowScope := false
 	hasConcreteInfraScope := false

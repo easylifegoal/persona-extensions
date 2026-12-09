@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -516,5 +517,118 @@ func TestSelectReadingRevokeOfPaddedUserID(t *testing.T) {
 	_, stats := SelectApplicabilityCorrections([]ApplicabilityLogEvent{user, rv}, "synth-g1", nil)
 	if stats.ReadingRevokesUser != 1 || stats.Selected != 1 {
 		t.Fatalf("stats = %+v", stats)
+	}
+}
+
+func TestSelectClaimsCorrectionsPreservesGradeAndLogOrder(t *testing.T) {
+	userNotHere := synthUserNotHere("synth-g1", Place{System: SystemPersona, Project: "project-pantry"}, "chats/synth-u1")
+	readingNotHere := synthReadingHereToo("synth-g1", Place{System: SystemPersona, Project: "project-greenhouse"}, "draft/synth-r1")
+	readingNotHere.Type = ApplicabilityNotHere
+	readingNotHere = FinalizeApplicabilityLogEvent(readingNotHere)
+	readingRevokeUser := FinalizeApplicabilityLogEvent(ApplicabilityLogEvent{
+		At: "2026-12-06T10:00:00Z", Type: ApplicabilityRevoke, Group: "synth-g1", Revokes: userNotHere.ID,
+		By: ApplicabilityByReading, Basis: ApplicabilityBasis{Kind: BasisDraftRuling, Ref: "draft/synth-r2", Day: "2026-12-06"},
+	})
+	periodic := FinalizeApplicabilityLogEvent(ApplicabilityLogEvent{
+		At: "2026-12-07T10:00:00Z", Type: ApplicabilityNotHere, Group: "synth-g1", Dimension: CorrectionDimensionPlace,
+		Place: &Place{System: SystemPersona, Project: "project-orchard"},
+		By:    ApplicabilityByPeriodic, Basis: ApplicabilityBasis{Kind: BasisPeriodicSuggestion, Ref: "periodic/w49", Day: "2026-12-07"},
+	})
+	otherGroup := synthUserNotHere("synth-g2", Place{System: SystemPersona, Project: "project-cellar"}, "chats/synth-u2")
+
+	events := []ApplicabilityLogEvent{userNotHere, readingNotHere, readingRevokeUser, periodic, otherGroup}
+	got, stats := SelectClaimsCorrections(events, "synth-g1-ap1", func(id string) string {
+		return strings.TrimSuffix(id, "-ap1")
+	})
+	if stats.Group != "synth-g1" || stats.Selected != 2 || stats.Periodic != 1 || stats.ReadingRevokesUser != 1 {
+		t.Fatalf("stats = %+v", stats)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len(got) = %d, want 2", len(got))
+	}
+	if got[0].Reading || got[0].Event.ID != userNotHere.ID || !got[0].Event.DirectUser {
+		t.Fatalf("got[0] = %+v, want user event %s", got[0], userNotHere.ID)
+	}
+	if !got[1].Reading || got[1].Event.ID != readingNotHere.ID || got[1].Event.DirectUser {
+		t.Fatalf("got[1] = %+v, want reading event %s", got[1], readingNotHere.ID)
+	}
+}
+
+func TestApplicabilityCorrectionIndexMatchesSelectClaimsCorrections(t *testing.T) {
+	userNotHere := synthUserNotHere("synth-g1", Place{System: SystemPersona, Project: "project-pantry"}, "chats/synth-u1")
+	readingNotHere := synthReadingHereToo("synth-g1", Place{System: SystemPersona, Project: "project-greenhouse"}, "draft/synth-r1")
+	readingNotHere.Type = ApplicabilityNotHere
+	readingNotHere = FinalizeApplicabilityLogEvent(readingNotHere)
+	readingRevokeUser := FinalizeApplicabilityLogEvent(ApplicabilityLogEvent{
+		At: "2026-12-06T10:00:00Z", Type: ApplicabilityRevoke, Group: "synth-g1", Revokes: userNotHere.ID,
+		By: ApplicabilityByReading, Basis: ApplicabilityBasis{Kind: BasisDraftRuling, Ref: "draft/synth-r2", Day: "2026-12-06"},
+	})
+	periodic := FinalizeApplicabilityLogEvent(ApplicabilityLogEvent{
+		At: "2026-12-07T10:00:00Z", Type: ApplicabilityNotHere, Group: "synth-g1", Dimension: CorrectionDimensionPlace,
+		Place: &Place{System: SystemPersona, Project: "project-orchard"},
+		By:    ApplicabilityByPeriodic, Basis: ApplicabilityBasis{Kind: BasisPeriodicSuggestion, Ref: "periodic/w49", Day: "2026-12-07"},
+	})
+	userG2 := synthUserNotHere("synth-g2", Place{System: SystemPersona, Project: "project-cellar"}, "chats/synth-u2")
+	userRevokeG2 := FinalizeApplicabilityLogEvent(ApplicabilityLogEvent{
+		At: "2026-12-07T11:00:00Z", Type: ApplicabilityRevoke, Group: "synth-g2", Revokes: userG2.ID,
+		By: ApplicabilityByUser, Basis: ApplicabilityBasis{Kind: BasisUserSaid, Source: "S1", Ref: "chats/synth-u3", Day: "2026-12-07", N: 1},
+	})
+
+	events := []ApplicabilityLogEvent{userNotHere, readingNotHere, readingRevokeUser, periodic, userG2, userRevokeG2}
+	idx := NewApplicabilityCorrectionIndex(events)
+	for _, tc := range []struct {
+		name    string
+		entryID string
+		groupOf func(string) string
+	}{
+		{name: "split_sibling_g1", entryID: "synth-g1-ap2", groupOf: DefaultCorrectionGroupID},
+		{name: "direct_g1", entryID: "synth-g1", groupOf: nil},
+		{name: "revoked_g2", entryID: "synth-g2", groupOf: DefaultCorrectionGroupID},
+		{name: "missing_group", entryID: "synth-g99", groupOf: DefaultCorrectionGroupID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantCorr, _ := SelectClaimsCorrections(events, tc.entryID, tc.groupOf)
+			gotCorr := idx.Select(tc.entryID, tc.groupOf)
+			if len(gotCorr) != len(wantCorr) || (len(gotCorr) > 0 && !reflect.DeepEqual(gotCorr, wantCorr)) {
+				t.Fatalf("index Select corrections mismatch:\n got: %+v\nwant: %+v", gotCorr, wantCorr)
+			}
+		})
+	}
+	var nilIdx *ApplicabilityCorrectionIndex
+	if gotNil := nilIdx.Select("synth-g1-ap1", DefaultCorrectionGroupID); len(gotNil) != 0 {
+		t.Fatalf("nil index Select = %+v, want empty slice", gotNil)
+	}
+}
+
+func TestApplicabilityLogMaxLineLengthAligned(t *testing.T) {
+	ev := synthUserNotHere("synth-g1", Place{System: SystemPersona, Project: "project-alpha"}, "chats/synth-said-1")
+	ev.Reason = strings.Repeat("x", MaxApplicabilityLogLineBytes)
+	ev = FinalizeApplicabilityLogEvent(ev)
+	var buf bytes.Buffer
+	if err := EncodeApplicabilityLogEvent(&buf, ev); err == nil {
+		t.Fatalf("EncodeApplicabilityLogEvent accepted oversized line (%d bytes > %d)", buf.Len(), MaxApplicabilityLogLineBytes)
+	}
+
+	// Reader must also stop with an issue on an oversized line exceeding MaxApplicabilityLogLineBytes.
+	good := synthUserNotHere("synth-g1", Place{System: SystemPersona, Project: "project-alpha"}, "chats/synth-said-1")
+	var raw bytes.Buffer
+	if err := EncodeApplicabilityLogEvent(&raw, good); err != nil {
+		t.Fatal(err)
+	}
+	raw.WriteString(`{"v":1,"reason":"`)
+	raw.WriteString(strings.Repeat("a", MaxApplicabilityLogLineBytes+64))
+	raw.WriteString("\"}\n")
+	_, issues := DecodeApplicabilityLog(&raw)
+	if len(issues) == 0 {
+		t.Fatal("DecodeApplicabilityLog returned 0 issues on oversized line, want reader error")
+	}
+	foundStopped := false
+	for _, iss := range issues {
+		if iss.Stopped {
+			foundStopped = true
+		}
+	}
+	if !foundStopped {
+		t.Fatalf("expected Stopped=true issue for oversized line, got %+v", issues)
 	}
 }

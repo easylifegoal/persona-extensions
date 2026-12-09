@@ -348,8 +348,8 @@ func TestDerivedAliasNeverMergesCards(t *testing.T) {
 		t.Fatalf("DerivedAliases leaked into card ExpandGroup aliases: alpha=%v beta=%v", alphaAliases, betaAliases)
 	}
 
-	// 2. exportPersonPortraitsFromState attaches read-only DerivedAliases without mutating st.Contacts.
-	exports := exportPersonPortraitsFromState(st, "2026-12-02", people.DefaultFocusLimit, "en", true)
+	// 2. exportPersonPortraitsFromStateWithClaims attaches read-only DerivedAliases without mutating st.Contacts.
+	exports := exportPersonPortraitsFromStateWithClaims(st, "2026-12-02", people.DefaultFocusLimit, "en", true, sharedClaimsInput{}, nil)
 	if len(st.Contacts["person:alpha"].Aliases) != 0 || len(st.Contacts["person:beta"].Aliases) != 0 {
 		t.Fatalf("Contact.Aliases was mutated: alpha=%v beta=%v", st.Contacts["person:alpha"].Aliases, st.Contacts["person:beta"].Aliases)
 	}

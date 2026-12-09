@@ -501,6 +501,16 @@ type PortraitExportClaim struct {
 	EvidenceIDs     []string `json:"evidence_ids,omitempty"`     // backing L0 entry or seed IDs
 	Subjects        []string `json:"subjects,omitempty"`         // retrieval subjects for memory.entries
 	UpdatedAt       string   `json:"updated_at,omitempty"`       // YYYY-MM-DD or RFC 3339
+	// UserEdited is wire-invisible (json:"-") and marks claims directly edited
+	// or authored by the user so synthesis filtering preserves user-authored text.
+	UserEdited bool `json:"-"`
+}
+
+// PortraitBioSentence binds one BioOverview sentence to its supporting portrait
+// claim IDs for read-only synthesis filtering without altering exported JSON.
+type PortraitBioSentence struct {
+	Text     string
+	ClaimIDs []string
 }
 
 // PortraitExportView is a lightweight read-only snapshot of portrait.json consumed by memsrc
@@ -510,6 +520,9 @@ type PortraitExportView struct {
 	DataThrough string                `json:"data_through,omitempty"`
 	BioOverview string                `json:"bio_overview,omitempty"`
 	Claims      []PortraitExportClaim `json:"claims,omitempty"`
+	// BioSentences carries sentence-to-claim bindings strictly in memory
+	// (json:"-") so off/shadow JSON serialization stays byte-identical.
+	BioSentences []PortraitBioSentence `json:"-"`
 }
 
 // PersonPortraitExport is a lightweight read-only view of one Focus person's dual-channel export

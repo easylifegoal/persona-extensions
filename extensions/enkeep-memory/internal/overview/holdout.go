@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha1"
 	_ "embed"
-	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -182,7 +181,7 @@ func (r *Runner) askTrials(ctx context.Context, run *Run, mem string, nQ int, tr
 		}
 		var out predictOutput
 		err := r.call(ctx, run, "predict", model.Small, predictPrompt, predictSchema, in, holdoutMaxTok, &out)
-		if errors.Is(err, model.ErrRefused) {
+		if _, ok := model.SplitCauseOf(err); ok {
 			declined++
 			continue
 		}

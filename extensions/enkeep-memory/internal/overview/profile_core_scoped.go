@@ -3,7 +3,6 @@ package overview
 import (
 	"context"
 	_ "embed"
-	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -69,9 +68,14 @@ func (r *Runner) syncProfileCoreScoped(ctx context.Context, st *store.State, s *
 
 	var out profileCoreOutput
 	err := r.call(ctx, run, "profile_core", model.Medium, profileCoreScopedPrompt, profileCoreSchema, in, profileCoreMaxTokens, &out)
-	if errors.Is(err, model.ErrRefused) {
-		run.Counts["profile_core_refused"]++
-		run.Notes = append(run.Notes, "profile_core: the model declined")
+	if cause, ok := model.SplitCauseOf(err); ok {
+		if cause == model.SplitCauseRefused {
+			run.Counts["profile_core_refused"]++
+			run.Notes = append(run.Notes, "profile_core: the model declined")
+		} else {
+			run.Counts["profile_core_unreadable"]++
+			run.Notes = append(run.Notes, "profile_core: the model reply was unreadable")
+		}
 		return nil, nil
 	}
 	if err != nil {
@@ -147,7 +151,7 @@ func (r *Runner) syncProfileCoreScoped(ctx context.Context, st *store.State, s *
 		}
 		p.Reason = strings.TrimSpace(prop.Reason)
 		p.UpdatedAt = now
-		recountScoped(st, p, cutoff)
+		r.recountScopedFor(st, p, cutoff)
 		if p.Gate == "" && len(p.Categories) == 0 && p.OriginSpace == "" {
 			p.Lifecycle = Core
 			p.Rooted = true

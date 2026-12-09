@@ -4,7 +4,6 @@ import (
 	"context"
 	crand "crypto/sha1"
 	_ "embed"
-	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -166,9 +165,13 @@ func (r *Runner) Audit(ctx context.Context, st *store.State, s *State) (*Audit, 
 		}
 		var out auditOutput
 		err := r.call(ctx, run, "audit", model.Medium, auditPrompt, auditSchema, in, auditMaxTok, &out)
-		if errors.Is(err, model.ErrRefused) {
+		if cause, ok := model.SplitCauseOf(err); ok {
+			verdict := "declined"
+			if cause == model.SplitCauseUnreadable {
+				verdict = "unreadable"
+			}
 			for _, p := range batch {
-				a.Items = append(a.Items, AuditItem{ID: p.ID, Facet: p.Facet, Text: p.Text, Verdict: "declined"})
+				a.Items = append(a.Items, AuditItem{ID: p.ID, Facet: p.Facet, Text: p.Text, Verdict: verdict})
 			}
 			continue
 		}

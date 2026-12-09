@@ -625,6 +625,7 @@ func ClassifyOpsRunbook(e *Entry) bool {
 	if e.MemoryClass == ClassUniversalContract || IsGuardrailExempt(e) {
 		return false
 	}
+	// Intentional raw-field heuristic for ops-runbook classification, not applicability admission.
 	hasGlobal := false
 	hasConcreteInfraScope := false
 	for _, s := range e.Scopes {

@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -181,9 +180,14 @@ func (r *Runner) SyncProfileCore(ctx context.Context, st *store.State, s *State,
 
 	var out profileCoreOutput
 	err := r.call(ctx, run, "profile_core", model.Medium, profileCorePrompt, profileCoreSchema, in, profileCoreMaxTokens, &out)
-	if errors.Is(err, model.ErrRefused) {
-		run.Counts["profile_core_refused"]++
-		run.Notes = append(run.Notes, "profile_core: the model declined")
+	if cause, ok := model.SplitCauseOf(err); ok {
+		if cause == model.SplitCauseRefused {
+			run.Counts["profile_core_refused"]++
+			run.Notes = append(run.Notes, "profile_core: the model declined")
+		} else {
+			run.Counts["profile_core_unreadable"]++
+			run.Notes = append(run.Notes, "profile_core: the model reply was unreadable")
+		}
 		return nil, nil
 	}
 	if err != nil {

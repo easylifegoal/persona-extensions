@@ -15,9 +15,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/hubapi"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -40,6 +42,12 @@ type Options struct {
 	// project file (it stays in memory.entries). Nil: the list could not be read, and files are named by kb.Slug's
 	// rule from the entry's own project name.
 	Projects []entry.KBProject
+	// ClaimsSource (optional) routes static exit file dispatch through
+	// exitline.ReadingFromEntriesResolved when claims_read is "on". When nil or
+	// inactive ("off"/"shadow"), export behavior stays byte-identical to legacy.
+	ClaimsSource *exitline.ClaimsSource
+	// ClaimsBase carries the optional base ClaimsContext paired with ClaimsSource.
+	ClaimsBase settle.ClaimsContext
 }
 
 // Report is what a compile did, for the run's notes, the page and the replay.
@@ -82,6 +90,110 @@ type compiler struct {
 	kbList []*kbEntry          // all indexed projects, for unique-substring fallback
 	// madeTexts, set by Preview only, maps an entry id to the texts its lines were given.
 	madeTexts map[string][]string
+	// claimsSrc caches the lookup-equipped ClaimsSource for this compile pass when active.
+	claimsSrc *exitline.ClaimsSource
+}
+
+func (c *compiler) claimsActive() bool {
+	return c.o.ClaimsSource != nil && c.o.ClaimsSource.Active()
+}
+
+func (c *compiler) claimsSource() *exitline.ClaimsSource {
+	if !c.claimsActive() {
+		return nil
+	}
+	if c.claimsSrc != nil {
+		return c.claimsSrc
+	}
+	src := c.o.ClaimsSource.WithLookup(store.EntryLookup(c.st))
+	if src != nil && len(src.KnownProjects) == 0 && len(c.o.Projects) > 0 {
+		cp := *src
+		cp.KnownProjects = settle.KnownProjectsFromKB(c.o.Projects)
+		src = &cp
+	}
+	c.claimsSrc = src
+	return src
+}
+
+func (c *compiler) claimsToday() string {
+	return c.now().In(c.loc()).Format("2006-01-02")
+}
+
+func (c *compiler) claimsAllowsSession(e *entry.Entry, sess settle.SessionFacts) bool {
+	if !c.claimsActive() || e == nil {
+		return true
+	}
+	rr := exitline.ReadingFromEntriesResolved(c.claimsSource(), e.ID, []*entry.Entry{e}, c.o.ClaimsBase)
+	ok, _ := settle.ExportAllowsReadingAtSession(rr.Reading, rr.Corrections, sess)
+	return ok
+}
+
+func (c *compiler) claimsAllowsMain(e *entry.Entry) bool {
+	if !c.claimsActive() {
+		return true
+	}
+	return c.claimsAllowsSession(e, settle.SessionFacts{
+		Place:            settle.Place{System: settle.SystemPersona},
+		MainConversation: true,
+		Actor:            settle.ActorMain,
+		Now:              c.claimsToday(),
+	})
+}
+
+func (c *compiler) claimsAllowsSkill(e *entry.Entry) bool {
+	if !c.claimsActive() {
+		return true
+	}
+	return c.claimsAllowsSession(e, settle.SessionFacts{
+		Place: settle.Place{System: settle.SystemPersona},
+		Now:   c.claimsToday(),
+	})
+}
+
+func (c *compiler) claimsAllowsProject(e *entry.Entry, r projRef) bool {
+	if !c.claimsActive() || e == nil {
+		return true
+	}
+	rr := exitline.ReadingFromEntriesResolved(c.claimsSource(), e.ID, []*entry.Entry{e}, c.o.ClaimsBase)
+	today := c.claimsToday()
+	seen := map[string]bool{}
+	var names []string
+	for _, raw := range append([]string{r.slug, r.name}, r.aliases...) {
+		n := strings.TrimSpace(raw)
+		if n == "" || seen[strings.ToLower(n)] {
+			continue
+		}
+		seen[strings.ToLower(n)] = true
+		names = append(names, n)
+	}
+	if len(names) == 0 {
+		ok, _ := settle.ExportAllowsReadingAtSession(rr.Reading, rr.Corrections, settle.SessionFacts{
+			Place: settle.Place{System: settle.SystemPersona},
+			Now:   today,
+		})
+		return ok
+	}
+	// If any canonical name or alias of this project hits a global block or
+	// user-grade exclusion, block the entry from this project file; otherwise
+	// allow if at least one name is permitted (reading-grade restrictions widen).
+	anyAllowed := false
+	for _, name := range names {
+		sess := settle.SessionFacts{
+			Place: settle.Place{System: settle.SystemPersona, Project: name},
+			Now:   today,
+		}
+		ok, reason := settle.ExportAllowsReadingAtSession(rr.Reading, rr.Corrections, sess)
+		if ok {
+			anyAllowed = true
+			continue
+		}
+		switch reason {
+		case settle.FoldNoSendNoGroups, settle.FoldNoSendExcludedEverywhere, settle.FoldNoSendUserExclusionsOver32,
+			string(settle.HideExpired), string(settle.HidePlaceCorrected), string(settle.HideActorCorrected):
+			return false
+		}
+	}
+	return anyAllowed
 }
 
 func (c *compiler) now() time.Time {
@@ -263,7 +375,7 @@ func (c *compiler) plan() *plan {
 	// What holds only in a knowledge-base project goes to that project's block (exit D), not to every turn: it would be
 	// applied everywhere else (0.2.0-beta.37). Without the project list it stays in exit A as before.
 	general := func(e *entry.Entry) bool {
-		return notHandwritten(e) && !(c.on(entry.K6WorkflowSkill) && c.inProject(e))
+		return notHandwritten(e) && !(c.on(entry.K6WorkflowSkill) && c.inProject(e)) && c.claimsAllowsMain(e)
 	}
 	if c.on(entry.K1PerTurnBlock) {
 		p.a["interaction"] = underExported(c.entries(entry.Interaction, general))
@@ -273,10 +385,10 @@ func (c *compiler) plan() *plan {
 		p.a["workflow"] = underExported(c.entries(entry.Workflow, func(e *entry.Entry) bool {
 			return general(e) && (e.Grain != entry.Abstract || c.on(entry.K3Abstract))
 		}))
-		p.a["world"] = c.entries(entry.World, openCommitment)
+		p.a["world"] = c.entries(entry.World, func(e *entry.Entry) bool { return openCommitment(e) && c.claimsAllowsMain(e) })
 		if c.on(entry.K4Persona) {
 			p.a["persona"] = underExported(c.entries(entry.Persona, func(e *entry.Entry) bool {
-				return notHandwritten(e) && (c.lifted(e) || entry.SelfFact(e))
+				return notHandwritten(e) && (c.lifted(e) || entry.SelfFact(e)) && c.claimsAllowsMain(e)
 			}))
 		}
 		for _, s := range []string{"interaction", "judgement", "workflow", "persona"} {
@@ -287,7 +399,7 @@ func (c *compiler) plan() *plan {
 	}
 	// Exit B (K5, K6): every stable ② entry by object; every stable ④ entry by kind of task.
 	if c.on(entry.K5ToolsSkill) {
-		p.tools = c.entries(entry.Tools, notHandwritten)
+		p.tools = c.entries(entry.Tools, func(e *entry.Entry) bool { return notHandwritten(e) && c.claimsAllowsSkill(e) })
 		seen := map[string]bool{}
 		for _, e := range p.tools {
 			if o := objectOf(e); o != "" && !seen[strings.ToLower(o)] {
@@ -303,6 +415,9 @@ func (c *compiler) plan() *plan {
 		for _, f := range []entry.Facet{entry.Interaction, entry.Tools, entry.Judgement, entry.Workflow, entry.World} {
 			for _, e := range c.entries(f, nil) {
 				for _, r := range c.projectsFor(e) {
+					if !c.claimsAllowsProject(e, r) {
+						continue
+					}
 					pr := p.projects[r.slug]
 					if pr == nil {
 						pr = &project{name: r.name, aliases: r.aliases, parts: map[string][]*entry.Entry{}}
@@ -321,22 +436,24 @@ func (c *compiler) plan() *plan {
 	}
 	// Exit E: who matters and open commitments (⑤, ⑤′ commitments), how to communicate with them (⑤′ tips, K14; inferred
 	// ones K15), the user's identity and way of communicating (⑥, K4), ①'s communication requirements.
-	p.inbox["world"] = c.entries(entry.World, openCommitment)
+	p.inbox["world"] = c.entries(entry.World, func(e *entry.Entry) bool { return openCommitment(e) && c.claimsAllowsMain(e) })
 	if c.on(entry.K14People) {
 		p.contacts = c.contactNames(5)
 		p.inbox["world"] = append(p.inbox["world"], c.entries(entry.People, func(e *entry.Entry) bool {
-			return e.Part == entry.PartCommitment && openCommitment(e)
+			return e.Part == entry.PartCommitment && openCommitment(e) && c.claimsAllowsMain(e)
 		})...)
 		for _, e := range c.entries(entry.People, func(e *entry.Entry) bool {
 			return e.Part != entry.PartCommitment && e.Impact.Moment == "reply_person" && c.name(e.Person) != "" &&
-				(e.Part != entry.PartInferred || c.on(entry.K15Inferred)) && !(e.Inferred && !c.on(entry.K15Inferred))
+				(e.Part != entry.PartInferred || c.on(entry.K15Inferred)) && !(e.Inferred && !c.on(entry.K15Inferred)) && c.claimsAllowsMain(e)
 		}) {
 			p.inbox["people"] = append(p.inbox["people"], e)
 			add(e, ModeTip, "E")
 		}
 	}
 	if c.on(entry.K4Persona) {
-		ps := c.entries(entry.Persona, func(e *entry.Entry) bool { return c.lifted(e) || e.Impact.Moment == "reply_person" })
+		ps := c.entries(entry.Persona, func(e *entry.Entry) bool {
+			return (c.lifted(e) || e.Impact.Moment == "reply_person") && c.claimsAllowsMain(e)
+		})
 		sort.SliceStable(ps, func(i, j int) bool {
 			return ps[i].Impact.Moment == "reply_person" && ps[j].Impact.Moment != "reply_person"
 		})
@@ -345,7 +462,9 @@ func (c *compiler) plan() *plan {
 			add(e, ModePlain, "E")
 		}
 	}
-	p.inbox["interaction"] = c.entries(entry.Interaction, func(e *entry.Entry) bool { return e.Impact.Moment == "reply_person" })
+	p.inbox["interaction"] = c.entries(entry.Interaction, func(e *entry.Entry) bool {
+		return e.Impact.Moment == "reply_person" && c.claimsAllowsMain(e)
+	})
 	for _, e := range p.inbox["interaction"] {
 		add(e, ModePlain, "E")
 	}
@@ -862,7 +981,8 @@ func (c *compiler) write(files []file) error {
 // stable any more). Before 0.2.0-beta.38 such a file waited for the next day when the same compile also added a line.
 func (c *compiler) stale(ids []string) bool {
 	for _, id := range ids {
-		if e := c.st.Entries[id]; e == nil || !c.usable(e) {
+		e := c.st.Entries[id]
+		if e == nil || !c.usable(e) || !c.claimsAllowsMain(e) {
 			return true
 		}
 	}

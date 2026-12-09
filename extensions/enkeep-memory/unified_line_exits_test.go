@@ -164,9 +164,9 @@ func TestOverviewExitStateOffByteIdenticalAcrossLiveAndEvalEntries(t *testing.T)
 	if err != nil {
 		t.Fatalf("collectStandingEntries: %v", err)
 	}
-	wantCLIStanding, err := collectStandingEntriesWithExtras(st, nil, legacyExtras, memsrc.ResidentBytes)
+	wantCLIStanding, err := collectStandingEntriesWithExtrasAndClaims(st, nil, legacyExtras, memsrc.ResidentBytes, "", sharedClaimsInput{})
 	if err != nil {
-		t.Fatalf("collectStandingEntriesWithExtras: %v", err)
+		t.Fatalf("collectStandingEntriesWithExtrasAndClaims: %v", err)
 	}
 	gotCLI, _ := json.Marshal(cliStanding)
 	wantCLI, _ := json.Marshal(wantCLIStanding)

@@ -27,9 +27,15 @@ type Line struct {
 	ID string
 	// Text is the line exactly as the exit carries it.
 	Text string
-	// Entries are the curated entries the line rests on. A line whose own
-	// id is an entry rests on that entry only.
+	// Entries are the curated entries the line rests on, derived independently
+	// from state for the contract side of the audit. A line whose own id is an
+	// entry rests on that entry only.
 	Entries []string
+	// ExitEntries optionally records the exact entry ID list the exit itself
+	// passed to exitline when reading this line. When set, the audit's exit
+	// side evaluates ExitEntries independently from Entries so flattened or
+	// missing backing lists trigger members_contract_mismatch.
+	ExitEntries []string
 }
 
 // Exit is one exit and the session it is delivered into.
@@ -76,6 +82,17 @@ type Input struct {
 	// NotSeen names what the exits take into account that this audit does
 	// not see, reported as given.
 	NotSeen []string
+	// ClaimsRead selects per-group claims reading ("on") vs legacy adapter
+	// ("off" / "shadow", default "off") for both the contract and wired exits.
+	ClaimsRead string
+	// ClaimsReadSource records where ClaimsRead came from ("flag", "env", or
+	// "default") for offline CLI reporting.
+	ClaimsReadSource string
+	// ClaimsAudit carries the read-only per-group claims health, wire-fold, and
+	// legacy-vs-claims comparison counts (or explicit not_applicable / error
+	// status) reported alongside an exit audit. Pure counts and entry/event IDs;
+	// never raw text.
+	ClaimsAudit *ClaimsAuditReport
 	// WireAssumptions records the Hub capabilities assumed when recomputing
 	// wire applicability offline, nil when not provided.
 	WireAssumptions *WireAssumptions
@@ -84,6 +101,60 @@ type Input struct {
 	// memsrc wire boundary, nil when omitted. Any non-zero fold violation
 	// count fails CheckWireFoldViolation.
 	WireAudit *memsrc.WireApplicabilityAudit
+}
+
+// ClaimsAudit evaluation status values reported on ClaimsAuditReport.Status.
+const (
+	ClaimsAuditStatusEvaluated     = "evaluated"
+	ClaimsAuditStatusNotApplicable = "not_applicable"
+	ClaimsAuditStatusError         = "error"
+)
+
+// ClaimsAuditReport holds count- and ID-only claims storage health, fold, and
+// legacy-vs-claims comparison counters reported alongside an exit audit.
+type ClaimsAuditReport struct {
+	Status                              string              `json:"status,omitempty"`
+	Reason                              string              `json:"reason,omitempty"`
+	TotalLiveEntries                    int                 `json:"total_live_entries,omitempty"`
+	HubSystemMismatch                   bool                `json:"hub_system_mismatch,omitempty"`
+	FoldInexactCount                    int                 `json:"fold_inexact_count,omitempty"`
+	FoldInexactByReason                 map[string]int      `json:"fold_inexact_by_reason,omitempty"`
+	UserExclusionsOver32Count           int                 `json:"user_exclusions_over_32_count,omitempty"`
+	UserExclusionsOver32IDs             []string            `json:"user_exclusions_over_32_ids,omitempty"`
+	NoSendCount                         int                 `json:"no_send_count,omitempty"`
+	NoSendIDs                           []string            `json:"no_send_ids,omitempty"`
+	GroupsOver16Count                   int                 `json:"groups_over_16_count,omitempty"`
+	GroupsOver16IDs                     []string            `json:"groups_over_16_ids,omitempty"`
+	VersionOrSeenMismatchCount          int                 `json:"version_or_seen_mismatch_count,omitempty"`
+	VersionOrSeenMismatchIDs            []string            `json:"version_or_seen_mismatch_ids,omitempty"`
+	RejectedClaimsCount                 int                 `json:"rejected_claims_count,omitempty"`
+	RejectedClaimsIDs                   []string            `json:"rejected_claims_ids,omitempty"`
+	MalformedGroupsCount                int                 `json:"malformed_groups_count,omitempty"`
+	MalformedGroupsIDs                  []string            `json:"malformed_groups_ids,omitempty"`
+	FallbackByReason                    map[string]int      `json:"fallback_by_reason,omitempty"`
+	MemberExclusionFoldDiffCount        int                 `json:"member_exclusion_fold_diff_count,omitempty"`
+	MemberExclusionFoldDiffIDs          []string            `json:"member_exclusion_fold_diff_ids,omitempty"`
+	MemberWidensDropped                 map[string][]string `json:"member_widens_dropped,omitempty"`
+	LegacyMainSpaceExclusionMissedCount int                 `json:"legacy_main_space_exclusion_missed_count,omitempty"`
+	LegacyMainSpaceExclusionMissedIDs   []string            `json:"legacy_main_space_exclusion_missed_ids,omitempty"`
+	ShownDiffCount                      int                 `json:"shown_diff_count,omitempty"`
+	ShownDiffIDs                        []string            `json:"shown_diff_ids,omitempty"`
+	CiteDiffCount                       int                 `json:"cite_diff_count,omitempty"`
+	CiteDiffIDs                         []string            `json:"cite_diff_ids,omitempty"`
+	SettleV2VtMismatchCount             int                 `json:"settle_v2_vt_mismatch_count,omitempty"`
+	SettleV2VtMismatchIDs               []string            `json:"settle_v2_vt_mismatch_ids,omitempty"`
+	UserPartialExclusionCount           int                 `json:"user_partial_exclusion_count,omitempty"`
+	UserPartialExclusionByReason        map[string]int      `json:"user_partial_exclusion_by_reason,omitempty"`
+	UserPartialExclusionIDs             []string            `json:"user_partial_exclusion_ids,omitempty"`
+	PersonCardFilteredCount             int                 `json:"person_card_filtered_count,omitempty"`
+	PersonCardFilteredByReason          map[string]int      `json:"person_card_filtered_by_reason,omitempty"`
+	PersonCardFilteredIDs               []string            `json:"person_card_filtered_ids,omitempty"`
+	SynthesisFilteredCount              int                 `json:"synthesis_filtered_count,omitempty"`
+	SynthesisFilteredByReason           map[string]int      `json:"synthesis_filtered_by_reason,omitempty"`
+	SynthesisFilteredIDs                []string            `json:"synthesis_filtered_ids,omitempty"`
+	WireUnavailableFilteredCount        int                 `json:"wire_unavailable_filtered_count,omitempty"`
+	WireUnavailableFilteredByReason     map[string]int      `json:"wire_unavailable_filtered_by_reason,omitempty"`
+	WireUnavailableFilteredIDs          []string            `json:"wire_unavailable_filtered_ids,omitempty"`
 }
 
 // Wire evaluation status values reported on WireAssumptions.Status.
@@ -176,8 +247,10 @@ const (
 
 // Report is the audit's result.
 type Report struct {
-	Today string `json:"today"`
-	Pass  bool   `json:"pass"`
+	Today            string `json:"today"`
+	Pass             bool   `json:"pass"`
+	ClaimsRead       string `json:"claims_read,omitempty"`
+	ClaimsReadSource string `json:"claims_read_source,omitempty"`
 	// LinesChecked and LinesUnchecked count the exit lines read and those
 	// with nothing under them to read (a skipped exit counts as one).
 	// ReadingsFit says lines were read, every line of every exit was read,
@@ -208,6 +281,9 @@ type Report struct {
 	// caller had none.
 	LineStatsProvided bool                 `json:"line_stats_provided"`
 	LineStats         *exitline.AuditStats `json:"line_stats"`
+	// ClaimsAudit reports per-group claims health, fold, and legacy-vs-claims
+	// comparison counts (or explicit not_applicable / error status).
+	ClaimsAudit *ClaimsAuditReport `json:"claims_audit,omitempty"`
 	// WireAssumptions states the Hub capabilities assumed during offline wire
 	// boundary evaluation (omitted when not evaluated).
 	WireAssumptions *WireAssumptions `json:"wire_assumptions,omitempty"`
@@ -227,12 +303,15 @@ func Run(in Input) Report {
 	a := newAuditor(in)
 	rep := Report{
 		Today:             strings.TrimSpace(in.Today),
+		ClaimsRead:        strings.TrimSpace(in.ClaimsRead),
+		ClaimsReadSource:  strings.TrimSpace(in.ClaimsReadSource),
 		Exits:             make([]ExitReport, 0, len(in.Exits)),
 		LineStatsProvided: in.LineStats != nil,
 		LineStats:         in.LineStats,
 		PerTurn:           in.PerTurn,
 		Skipped:           append(make([]Skipped, 0, len(in.Skipped)), in.Skipped...),
 		NotSeen:           append(make([]string, 0, len(in.NotSeen)), in.NotSeen...),
+		ClaimsAudit:       in.ClaimsAudit,
 	}
 	var wireNotEvaluated bool
 	if in.WireAssumptions != nil {
@@ -293,13 +372,22 @@ func Run(in Input) Report {
 
 // auditor holds the indexes one run shares.
 type auditor struct {
-	in     Input
-	today  string
-	groups map[string][]string // group key -> live entry ids, sorted
+	in        Input
+	today     string
+	useClaims bool
+	groups    map[string][]string // group key -> live entry ids, sorted
+	corrIdx   *settle.ApplicabilityCorrectionIndex
 }
 
 func newAuditor(in Input) *auditor {
-	a := &auditor{in: in, today: strings.TrimSpace(in.Today), groups: map[string][]string{}}
+	useClaims := exitline.NormalizeClaimsRead(in.ClaimsRead) == exitline.ClaimsReadOn
+	a := &auditor{
+		in:        in,
+		today:     strings.TrimSpace(in.Today),
+		useClaims: useClaims,
+		groups:    map[string][]string{},
+		corrIdx:   settle.NewApplicabilityCorrectionIndex(in.Log),
+	}
 	ids := make([]string, 0, len(in.Entries))
 	for id, e := range in.Entries {
 		if e != nil && e.Live() {
@@ -327,8 +415,13 @@ func (a *auditor) live(id string) *entry.Entry {
 }
 
 // corrections are the entry's group corrections with their grade, as the
-// selection orders them (reading first, user last).
+// selection orders them. When claims_read is on, the pre-built O(1) index
+// preserves log order and exact grade identically to SelectClaimsCorrections;
+// otherwise the legacy selector runs.
 func (a *auditor) corrections(id string) []settle.ClaimsCorrection {
+	if a.useClaims {
+		return a.corrIdx.Select(id, a.in.GroupOf)
+	}
 	sel, _ := settle.SelectApplicabilityCorrections(a.in.Log, id, a.in.GroupOf)
 	out := make([]settle.ClaimsCorrection, 0, len(sel))
 	for _, c := range sel {
@@ -337,14 +430,19 @@ func (a *auditor) corrections(id string) []settle.ClaimsCorrection {
 	return out
 }
 
-// reading reads one entry through the legacy-freeze path with its group
-// corrections.
+// reading reads one entry with its group corrections: persisted e.Claims when
+// claims_read is on, or legacy-freeze nil otherwise.
 func (a *auditor) reading(e *entry.Entry) settle.ClaimsReading {
 	ctx := a.in.Base
 	ctx.ID = e.ID
 	ctx.Seed = e.Seed
 	ctx.Corrections = a.corrections(e.ID)
-	return settle.ReadEntryClaims(e, nil, entry.ClaimBirthChannel(e), ctx)
+	var stored *entry.Claims
+	if a.useClaims {
+		stored = e.Claims
+		ctx.MainSpaceNames = settle.NormalizeMainSpaceNames(ctx.MainSpaceNames)
+	}
+	return settle.ReadEntryClaims(e, stored, entry.ClaimBirthChannel(e), ctx)
 }
 
 // match reads an entry at one session.

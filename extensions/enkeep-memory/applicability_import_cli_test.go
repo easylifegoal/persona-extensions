@@ -523,7 +523,7 @@ func TestApplicabilityImportLeavesFactCorrectionReadersUnchanged(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		selfCard, _ = json.Marshal(w2SlotInputsFromState(st, dir, "2026-12-07"))
+		selfCard, _ = json.Marshal(w2SlotInputsFromStateWithSharedClaims(st, dir, "2026-12-07", buildSharedClaimsInput(st, dir, curate.NormalizeClaimsRead(os.Getenv(curate.ClaimsReadEnv)), nil, nil, false), nil))
 		return raw, read, selfCard
 	}
 	raw1, read1, card1 := snapshot()
@@ -688,10 +688,12 @@ func TestApplicabilityImportLegacyGlobalCite(t *testing.T) {
 	e := synthImportSeedEntry("synth-defaulted")
 	e.ScopeDefaulted = true
 	plain := synthImportSeedEntry("synth-explicit")
-	if got := applicabilityMainMatch(e, nil, false, "2026-12-07"); !got.Shown || !got.Cite {
+	emptyIdx := settle.NewApplicabilityCorrectionIndex(nil)
+	emptyClaims := buildSharedClaimsInputFromLog(nil, curate.ClaimsReadOff, nil, nil, nil)
+	if got := applicabilityMainMatchIndexed(e, emptyClaims, emptyIdx, false, "2026-12-07", curate.ClaimsReadOff); !got.Shown || !got.Cite {
 		t.Fatalf("a default-filled global must keep its source note: %+v", got)
 	}
-	if got := applicabilityMainMatch(plain, nil, false, "2026-12-07"); !got.Shown || got.Cite {
+	if got := applicabilityMainMatchIndexed(plain, emptyClaims, emptyIdx, false, "2026-12-07", curate.ClaimsReadOff); !got.Shown || got.Cite {
 		t.Fatalf("an explicit global with legacy reading off carries no source note: %+v", got)
 	}
 }
@@ -873,5 +875,72 @@ func TestApplicabilityImportRefusesMainConversationPlaceExclusion(t *testing.T) 
 	}
 	if r := applicabilityEntryRow(t, rep, "synth-3"); !r.After.Shown || r.Changed {
 		t.Fatalf("a project exclusion must leave the main conversation as it was: %+v", r)
+	}
+}
+
+func TestApplicabilityImportClaimsReadSwitch(t *testing.T) {
+	fixedImportClock(t)
+	dir := buildApplicabilityImportFixture(t)
+	in := map[string]any{"events": []map[string]any{{
+		"label":     "main-space-excl",
+		"entry":     "synth-51",
+		"type":      "not_applicable_here",
+		"dimension": "place",
+		"place":     map[string]any{"system": "persona", "space": "main"},
+		"by":        "user",
+		"basis":     userBasis("chats/synth-main-u9"),
+	}}}
+	inPath := writeSynthJSON(t, in)
+
+	t.Setenv(curate.ClaimsReadEnv, "")
+	repBase, err := runApplicabilityImport(applicabilityImportOpts{StateDir: dir, InputPath: inPath})
+	if err != nil {
+		t.Fatalf("unset env run: %v", err)
+	}
+	if repBase.ClaimsRead != curate.ClaimsReadOff || repBase.ClaimsReadSource != claimsReadSourceDefault {
+		t.Fatalf("unset env mode/source = (%q, %q), want (off, default)", repBase.ClaimsRead, repBase.ClaimsReadSource)
+	}
+	baseStrip := *repBase
+	baseStrip.ClaimsRead = ""
+	baseStrip.ClaimsReadSource = ""
+	baseJSON, err := json.Marshal(&baseStrip)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, mode := range []string{curate.ClaimsReadOff, curate.ClaimsReadShadow} {
+		t.Setenv(curate.ClaimsReadEnv, mode)
+		repMode, err := runApplicabilityImport(applicabilityImportOpts{StateDir: dir, InputPath: inPath})
+		if err != nil {
+			t.Fatalf("mode %s run: %v", mode, err)
+		}
+		if repMode.ClaimsRead != mode || repMode.ClaimsReadSource != claimsReadSourceEnv {
+			t.Fatalf("mode %s mode/source = (%q, %q), want (%q, env)", mode, repMode.ClaimsRead, repMode.ClaimsReadSource, mode)
+		}
+		modeStrip := *repMode
+		modeStrip.ClaimsRead = ""
+		modeStrip.ClaimsReadSource = ""
+		gotJSON, err := json.Marshal(&modeStrip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(baseJSON, gotJSON) {
+			t.Fatalf("mode %s output diverged from legacy baseline:\nwant: %s\ngot:  %s", mode, baseJSON, gotJSON)
+		}
+		if r := applicabilityEntryRow(t, repMode, "synth-51"); !r.After.Shown {
+			t.Fatalf("mode %s must keep legacy main match behavior (Shown=true), got %+v", mode, r)
+		}
+	}
+
+	t.Setenv(curate.ClaimsReadEnv, curate.ClaimsReadOn)
+	repOn, err := runApplicabilityImport(applicabilityImportOpts{StateDir: dir, InputPath: inPath})
+	if err != nil {
+		t.Fatalf("mode on run: %v", err)
+	}
+	if repOn.ClaimsRead != curate.ClaimsReadOn || repOn.ClaimsReadSource != claimsReadSourceEnv {
+		t.Fatalf("mode on mode/source = (%q, %q), want (on, env)", repOn.ClaimsRead, repOn.ClaimsReadSource)
+	}
+	if r := applicabilityEntryRow(t, repOn, "synth-51"); !r.Before.Shown || r.After.Shown || !r.Changed {
+		t.Fatalf("mode on must hide main-space-excluded entry in main conversation, got %+v", r)
 	}
 }

@@ -353,7 +353,7 @@ func tierColdExits(dir, promoteMode string) (map[string]string, error) {
 		}
 	}
 	if len(proj.Contacts) > 0 {
-		carrier.PersonPortraits = exportPersonPortraitsFromState(proj, day, 0, "zh-Hans", true)
+		carrier.PersonPortraits = exportPersonPortraitsFromStateWithClaims(proj, day, 0, "zh-Hans", true, sharedClaimsInput{}, nil)
 		out["person_portraits"] = jsonSHA256(carrier.PersonPortraits)
 		out["longtail_person_cards"] = hashLongTailPersonCards(proj, day, "zh-Hans")
 	}

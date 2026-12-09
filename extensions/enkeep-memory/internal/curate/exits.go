@@ -7,12 +7,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/export"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/hubapi"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/profile"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/readings"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/signals"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
@@ -50,6 +52,9 @@ func (c *Curator) afterDaily(ctx context.Context, m model.Model, day string, run
 		}
 		if res.RefusedSkipped > 0 {
 			run.Counts["signals_correct_refused_skipped"] = res.RefusedSkipped
+		}
+		if res.SplitCalls > 0 {
+			run.Counts["signals_correct_split_calls"] = res.SplitCalls
 		}
 		if len(res.Refusals) > 0 {
 			run.Refusals = append(run.Refusals, res.Refusals...)
@@ -120,9 +125,22 @@ func (c *Curator) readings(ctx context.Context, day string, run *store.Run) {
 // It returns the error only when the hub held the model (model.ErrPaused): the exits stay as they were.
 func (c *Curator) compileExits(ctx context.Context, m model.Model, run *store.Run) error {
 	projects := c.kbProjects(ctx)
+	var claimsSrc *exitline.ClaimsSource
+	if c.Config().ClaimsReadMode() == ClaimsReadOn && c.St != nil {
+		loaded, issues, ok, lerr := store.LoadApplicabilityCorrectionsStrict(c.St.Dir)
+		if !ok {
+			cnt, stopped, reason := store.FormatApplicabilityLogIssues(issues, lerr)
+			c.logf("exits: applicability-corrections.jsonl unreadable (issues=%d stopped=%t reason=%s); falling back to claims_read=off", cnt, stopped, reason)
+		} else {
+			claimsSrc = BuildClaimsSource(c.St.S, ClaimsReadOn, loaded, settle.NewApplicabilityCorrectionIndex(loaded), true, nil, nil)
+			if kp := settle.KnownProjectsFromKB(projects); len(kp) > 0 {
+				claimsSrc.KnownProjects = kp
+			}
+		}
+	}
 	rep, err := export.Compile(ctx, c.St.S, export.Options{Dir: c.St.Dir, Model: m, Tier: tier(c.Config().DailyTier), Lang: c.language(),
 		Loc: c.Loc, Now: c.now, Hub: c.Hub, Run: run.ID, Event: func(ev entry.Event) { c.event(ev) },
-		MutateEntry: c.St.MutateEntry, Logf: c.logf, Projects: projects})
+		MutateEntry: c.St.MutateEntry, Logf: c.logf, Projects: projects, ClaimsSource: claimsSrc})
 	if c.St.S.Exits != nil && projects != nil {
 		c.St.S.Exits.Projects = projects
 	}

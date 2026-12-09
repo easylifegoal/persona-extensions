@@ -912,12 +912,14 @@ func collabBatches[T any](xs []T, fn func([]T) error) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := fn(batch); err != nil && !errors.Is(err, model.ErrRefused) {
-				mu.Lock()
-				if first == nil {
-					first = err
+			if err := fn(batch); err != nil {
+				if _, ok := model.SplitCauseOf(err); !ok {
+					mu.Lock()
+					if first == nil {
+						first = err
+					}
+					mu.Unlock()
 				}
-				mu.Unlock()
 			}
 		}()
 	}

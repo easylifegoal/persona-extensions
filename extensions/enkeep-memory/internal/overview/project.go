@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
@@ -535,7 +536,7 @@ func apply(p *Pattern, t tally) {
 //
 // t is the tally of countScoped (no history-lane evidence, same-text siblings as
 // one source).
-func gateScoped(st *store.State, p *Pattern, live []string, t tally) string {
+func gateScopedWithClaims(st *store.State, p *Pattern, live []string, t tally, claimsMode string, claimsSrc *exitline.ClaimsSource) string {
 	if p.IsOpsRunbook() {
 		if len(t.sources) == 0 && !t.hasUserOwned && len(p.EvidenceIDs) == 0 {
 			return GateEmpty
@@ -550,7 +551,7 @@ func gateScoped(st *store.State, p *Pattern, live []string, t tally) string {
 			return ""
 		}
 	}
-	unlimited := patternHasExplicitUnlimitedPlace(st, live)
+	unlimited, _ := patternHasExplicitUnlimitedPlaceWithMode(st, live, claimsMode, claimsSrc)
 	if p.IsContract() || p.IsProfileCore() {
 		if len(t.sources) == 0 && !t.hasUserOwned {
 			return GateEmpty
@@ -582,14 +583,14 @@ func gateScoped(st *store.State, p *Pattern, live []string, t tally) string {
 	return ""
 }
 
-// applyScoped writes the full tally onto p (the counts shown) and the gate of
-// gateScoped over the scoped tally.
-func applyScoped(st *store.State, p *Pattern, live []string, full, scoped tally) {
+// applyScopedWithClaims writes the full tally onto p (the counts shown) and
+// the gate of gateScopedWithClaims over the scoped tally.
+func applyScopedWithClaims(st *store.State, p *Pattern, live []string, full, scoped tally, claimsMode string, claimsSrc *exitline.ClaimsSource) {
 	p.ScenesCount, p.SourcesCount, p.UniqueQuotes = full.sceneCount(), len(full.sources), len(full.uniqueQuotes)
 	p.ActiveWeeks, p.LastEvidence = full.weeks, full.last
 	p.Perspective = full.perspective()
 	p.Rooted = p.IsProfileCore() || len(full.weeks) >= 4 || (p.IsContract() && p.Hard)
-	p.Gate = gateScoped(st, p, live, scoped)
+	p.Gate = gateScopedWithClaims(st, p, live, scoped, claimsMode, claimsSrc)
 }
 
 // tags are the categories and the source space a pattern carries (v0.4.0 §1.6 Payload-First):

@@ -25,6 +25,17 @@ func (p *Portrait) ExportView() entry.PortraitExportView {
 		DataThrough: p.DataThrough,
 		BioOverview: cleanLine(p.BioOverview),
 	}
+	if len(p.BioSentences) > 0 {
+		view.BioSentences = make([]entry.PortraitBioSentence, 0, len(p.BioSentences))
+		for _, bs := range p.BioSentences {
+			if txt := cleanLine(bs.Text); txt != "" {
+				view.BioSentences = append(view.BioSentences, entry.PortraitBioSentence{
+					Text:     txt,
+					ClaimIDs: slices.Clone(bs.ClaimIDs),
+				})
+			}
+		}
+	}
 	for _, sec := range p.Sections {
 		spec, ok := DimSpecOf(sec.Dimension)
 		if !ok {
@@ -50,6 +61,7 @@ func (p *Portrait) ExportView() entry.PortraitExportView {
 				EvidenceIDs:     slices.Clone(cl.EvidenceIDs),
 				Subjects:        exportSubjects(spec, cl),
 				UpdatedAt:       cl.UpdatedAt,
+				UserEdited:      cl.SourceKind == SourceUserEdited || (cl.UserEdit != nil && strings.TrimSpace(cl.UserEdit.Text) != ""),
 			}
 			switch spec.Group {
 			case GroupGuardrails:

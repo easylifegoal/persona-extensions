@@ -21,7 +21,9 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/speaker"
 )
 
@@ -144,27 +146,68 @@ type Line struct {
 
 // Card is one person's card (or one merged group's).
 type Card struct {
-	Person            string            `json:"person"`                     // the card's key: the first person entry of a merge
-	Persons           []string          `json:"persons"`                    // every person entry it covers
-	Merge             string            `json:"merge,omitempty"`            // the plugin-side merge id, when several
-	Name              string            `json:"name"`                       // display name
-	Aliases           []string          `json:"aliases,omitempty"`          // bound aliases aggregated into this card
-	PortraitTier      string            `json:"portrait_tier,omitempty"`    // focus | standard | normal | excluded
-	LocalOnly         bool              `json:"local_only,omitempty"`       // plugin-local contact without a KB person yet
-	PortraitSummary   string            `json:"portrait_summary,omitempty"` // 2–4 sentence summary marked "for reference only"
-	PortraitSummaryID string            `json:"portrait_summary_id,omitempty"`
-	Contact           *entry.Contact    `json:"contact,omitempty"` // dealings, summed over the persons
-	Rhythm            *Rhythm           `json:"rhythm,omitempty"`
-	Parts             map[string][]Line `json:"parts"`
-	Advice            string            `json:"advice,omitempty"` // how to communicate with them: tips only, no evaluation
-	AdviceID          string            `json:"advice_id,omitempty"`
-	Actions           int               `json:"actions"` // action entries about them (the evidence before folding)
-	Pending           int               `json:"pending"` // actions not folded yet
-	Hidden            int               `json:"hidden"`  // lines left out by a switch (K13 category off, K15 off)
+	Person            string   `json:"person"`                     // the card's key: the first person entry of a merge
+	Persons           []string `json:"persons"`                    // every person entry it covers
+	Merge             string   `json:"merge,omitempty"`            // the plugin-side merge id, when several
+	Name              string   `json:"name"`                       // display name
+	Aliases           []string `json:"aliases,omitempty"`          // bound aliases aggregated into this card
+	PortraitTier      string   `json:"portrait_tier,omitempty"`    // focus | standard | normal | excluded
+	LocalOnly         bool     `json:"local_only,omitempty"`       // plugin-local contact without a KB person yet
+	PortraitSummary   string   `json:"portrait_summary,omitempty"` // 2–4 sentence summary marked "for reference only"
+	PortraitSummaryID string   `json:"portrait_summary_id,omitempty"`
+	// PortraitSummarySuppressed marks that a cached synthesized PortraitSummary
+	// was omitted by claims_read=on synthesis filtering so BuildPortraitSummary
+	// does not silently regenerate a fallback summary.
+	PortraitSummarySuppressed bool              `json:"-"`
+	Contact                   *entry.Contact    `json:"contact,omitempty"` // dealings, summed over the persons
+	Rhythm                    *Rhythm           `json:"rhythm,omitempty"`
+	Parts                     map[string][]Line `json:"parts"`
+	Advice                    string            `json:"advice,omitempty"` // how to communicate with them: tips only, no evaluation
+	AdviceID                  string            `json:"advice_id,omitempty"`
+	Actions                   int               `json:"actions"` // action entries about them (the evidence before folding)
+	Pending                   int               `json:"pending"` // actions not folded yet
+	Hidden                    int               `json:"hidden"`  // lines left out by a switch (K13 category off, K15 off)
 }
 
 // Count is the number of lines in a part.
 func (c *Card) Count(sec string) int { return len(c.Parts[sec]) }
+
+// ClaimsFilterAudit records count- and ID-only telemetry (never raw entry
+// text) for entries excluded from person summary cards under claims_read=on.
+type ClaimsFilterAudit struct {
+	Total       int            `json:"total,omitempty"`
+	ByReason    map[string]int `json:"by_reason,omitempty"`
+	ExcludedIDs []string       `json:"excluded_ids,omitempty"`
+	seen        map[string]bool
+}
+
+// Record logs one excluded entry ID under reason, deduplicating by entry ID so
+// repeated card builds never double-count the same backing entry.
+func (a *ClaimsFilterAudit) Record(reason, id string) {
+	if a == nil {
+		return
+	}
+	id = strings.TrimSpace(id)
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "excluded"
+	}
+	if a.seen == nil {
+		a.seen = map[string]bool{}
+	}
+	if id != "" {
+		if a.seen[id] {
+			return
+		}
+		a.seen[id] = true
+		a.ExcludedIDs = append(a.ExcludedIDs, id)
+	}
+	if a.ByReason == nil {
+		a.ByReason = map[string]int{}
+	}
+	a.ByReason[reason]++
+	a.Total++
+}
 
 // Input is what assembling a card reads.
 type Input struct {
@@ -189,6 +232,16 @@ type Input struct {
 	ColdForPerson func(persons []string, aliasTokens map[string]bool) []*entry.Entry
 	// ColdEntryByID (optional) resolves a single cold entry by ID when not present in Entries or ColdForPerson.
 	ColdEntryByID func(id string) *entry.Entry
+	// ClaimsSource (optional) filters out entries that are excluded everywhere,
+	// expired, or carry any user-grade partial exclusion (where/who/when) when
+	// claims_read is "on", so person summary cards never surface excluded text.
+	// Entries with reading-grade-only restrictions remain included.
+	ClaimsSource *exitline.ClaimsSource
+	// ClaimsBase carries the optional base ClaimsContext paired with ClaimsSource.
+	ClaimsBase settle.ClaimsContext
+	// ClaimsAudit (optional) collects count- and ID-only counts of entries
+	// withheld from person cards by ClaimsSource.
+	ClaimsAudit *ClaimsFilterAudit
 }
 
 func (in Input) quoteOf(ev entry.Evidence) string {
@@ -741,6 +794,17 @@ func buildCardWithMatched(in Input, merges []entry.PersonMerge, persons, aliases
 	if c.Name == "" && in.Names != nil {
 		c.Name = CanonicalName(in.Names(c.Person))
 	}
+	// Pass 1: filter non-summary/non-advice entries through the shared
+	// exitline synthesis rule and collect the card's full input entry set so
+	// synthesized PartPortraitSummary / PartAdvice entries without explicit
+	// Members fall back to checking every card input entry.
+	claimsSrc := peopleClaimsSource(in, coldByID)
+	var synthAudit *exitline.SynthesisFilterAudit
+	if in.ClaimsAudit != nil {
+		synthAudit = &exitline.SynthesisFilterAudit{}
+	}
+	var otherMatchedIDs []string
+	var deferred []*entry.Entry
 	for _, ie := range matched {
 		e := ie.e
 		if e.Facet == entry.People && e.Grain == entry.Action && e.Commitment == nil {
@@ -763,6 +827,62 @@ func buildCardWithMatched(in Input, merges []entry.PersonMerge, persons, aliases
 			c.Hidden++
 			continue
 		}
+		if e.Part == PartAdvice || e.Part == PartPortraitSummary {
+			deferred = append(deferred, e)
+			continue
+		}
+		otherMatchedIDs = append(otherMatchedIDs, e.ID)
+		if claimsSrc != nil && claimsSrc.Active() {
+			if ok, _ := exitline.CheckSynthesisSources(claimsSrc, in.ClaimsBase, in.Today, exitline.SynthesisSourceSpec{
+				ItemID:    e.ID,
+				SourceIDs: []string{e.ID},
+			}, synthAudit); !ok {
+				c.Hidden++
+				continue
+			}
+		}
+		folded := e.Grain != entry.Action || e.Commitment != nil
+		if !folded && (e.Parent != "" || slices.Contains(e.Flags, Standalone)) {
+			continue // in a line already, or left alone
+		}
+		if !folded {
+			c.Pending++
+		}
+		l := lineOf(in, e, persons, coldByID)
+		l.Pending = !folded
+		c.Parts[l.Section] = append(c.Parts[l.Section], l)
+	}
+	// Pass 2: evaluate cached PartPortraitSummary and PartAdvice entries under
+	// the unified synthesis traceability rule:
+	//   - check e itself first (so direct exclusions on e always hold);
+	//   - user-authored/edited lines (e.User != nil) are NOT synthesized and emit;
+	//   - otherwise check e.Members, or fall back to otherMatchedIDs; if any
+	//     source is blocked or untraceable, omit whole summary/advice and
+	//     suppress fallback BuildPortraitSummary regeneration.
+	for _, e := range deferred {
+		if claimsSrc != nil && claimsSrc.Active() {
+			if okSelf, reasonSelf := exitline.EntryAllowedInSynthesis(claimsSrc, e, in.ClaimsBase, in.Today); !okSelf {
+				synthAudit.Record(reasonSelf, e.ID)
+				if e.Part == PartPortraitSummary {
+					c.PortraitSummarySuppressed = true
+				}
+				c.Hidden++
+				continue
+			}
+			userAuthored := e.User != nil && strings.TrimSpace(e.User.Text) != ""
+			if okSrc, _ := exitline.CheckSynthesisSources(claimsSrc, in.ClaimsBase, in.Today, exitline.SynthesisSourceSpec{
+				ItemID:           e.ID,
+				SourceIDs:        e.Members,
+				FallbackInputIDs: otherMatchedIDs,
+				UserAuthored:     userAuthored,
+			}, synthAudit); !okSrc {
+				if e.Part == PartPortraitSummary {
+					c.PortraitSummarySuppressed = true
+				}
+				c.Hidden++
+				continue
+			}
+		}
 		if e.Part == PartAdvice {
 			if e.Person == c.Person || c.Advice == "" {
 				c.Advice, c.AdviceID = e.Shown(), e.ID
@@ -776,16 +896,9 @@ func buildCardWithMatched(in Input, merges []entry.PersonMerge, persons, aliases
 			}
 			continue
 		}
-		folded := e.Grain != entry.Action || e.Commitment != nil
-		if !folded && (e.Parent != "" || slices.Contains(e.Flags, Standalone)) {
-			continue // in a line already, or left alone
-		}
-		if !folded {
-			c.Pending++
-		}
-		l := lineOf(in, e, persons, coldByID)
-		l.Pending = !folded
-		c.Parts[l.Section] = append(c.Parts[l.Section], l)
+	}
+	if in.ClaimsAudit != nil && synthAudit != nil {
+		mergeSynthesisAuditIntoPeopleAudit(in.ClaimsAudit, synthAudit)
 	}
 	for _, sec := range Sections {
 		ls := c.Parts[sec]
@@ -806,6 +919,43 @@ func buildCardWithMatched(in Input, merges []entry.PersonMerge, persons, aliases
 		})
 	}
 	return c
+}
+
+// peopleClaimsSource wraps in.ClaimsSource with a lookup over in.Entries and
+// cold entries so exitline.CheckSynthesisSources resolves all card sources
+// through the shared O(1) index.
+func peopleClaimsSource(in Input, coldByID map[string]*entry.Entry) *exitline.ClaimsSource {
+	if in.ClaimsSource == nil || !in.ClaimsSource.Active() {
+		return nil
+	}
+	return in.ClaimsSource.WithLookup(func(id string) *entry.Entry {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return nil
+		}
+		if x := in.Entries[id]; x != nil {
+			return x
+		}
+		if x := coldByID[id]; x != nil {
+			return x
+		}
+		if in.ColdEntryByID != nil {
+			return in.ColdEntryByID(id)
+		}
+		return nil
+	})
+}
+
+func mergeSynthesisAuditIntoPeopleAudit(dst *ClaimsFilterAudit, src *exitline.SynthesisFilterAudit) {
+	if dst == nil || src == nil || src.Total == 0 {
+		return
+	}
+	for _, id := range src.ExcludedIDs {
+		if r := src.ReasonFor(id); r != "" {
+			dst.Record(r, id)
+		}
+	}
+	sort.Strings(dst.ExcludedIDs)
 }
 
 // IsReportedEvidence reports whether ev is a third-party mention of the card's subject (not spoken by the subject
@@ -1359,7 +1509,7 @@ func EnsureReferenceOnly(text, lang string) string {
 // when a card has at least 3 live non-pending lines (or facts+collab+inferred lines) and no model-authored summary yet.
 // Never includes raw SecUserEval model labels.
 func BuildPortraitSummary(c *Card, lang string) string {
-	if c == nil {
+	if c == nil || c.PortraitSummarySuppressed {
 		return ""
 	}
 	if strings.TrimSpace(c.PortraitSummary) != "" {
@@ -1599,16 +1749,6 @@ func ExportPersonPortrait(c *Card, lang string) entry.PersonPortraitExport {
 	sort.Strings(exp.EvidenceIDs)
 	exp.UpdatedAt = latest
 	return exp
-}
-
-// ExportPersonPortraits builds dual-channel entry.PersonPortraitExport views for the Focus Roster
-// (deduplicated by merged card key) for downstream consumption by internal/memsrc.
-func ExportPersonPortraits(in Input, focusLimit int, lang string) []entry.PersonPortraitExport {
-	roster := FocusRoster(in.Contacts, focusLimit, in.Today)
-	if len(roster) == 0 {
-		return nil
-	}
-	return ExportPersonPortraitsWithIndex(NewCardIndex(in), focusLimit, lang)
 }
 
 // ExportPersonPortraitsWithIndex builds dual-channel Focus Roster exports reusing a pre-built CardIndex.

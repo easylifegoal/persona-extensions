@@ -409,6 +409,15 @@ type ResidentOptions struct {
 	UnifiedLineContext settle.ClaimsContext
 	// UnifiedLineAudit, when non-nil and UnifiedLine is true, receives aggregated line audit stats.
 	UnifiedLineAudit *exitline.AuditStats
+	// ClaimsSource supplies per-entry claims resolution inputs (persisted
+	// Claims, two-level member lookup, per-entry corrections, main space names,
+	// closed to-dos) when claims_read is "on".
+	ClaimsSource *exitline.ClaimsSource
+	// WireApplicabilityActive reports whether folded applicability triples
+	// (where/who/when) will be attached for Hub delivery. When false under
+	// claims_read=on, context-unaware exits omit entries carrying user-grade
+	// partial exclusions (where/who/when) so those exclusions are never breached.
+	WireApplicabilityActive bool
 }
 
 const (
@@ -536,7 +545,8 @@ type Candidate struct {
 	Group string
 
 	// v0.5 semantic coverage, ledger priority, guardrail, and ExitTrace metadata (all optional).
-	CoveredIDs      []string // L0/seed IDs explicitly covered by this L1 pattern or ledger rule
+	CoveredIDs      []string // L0/seed IDs explicitly covered by this L1 pattern or ledger rule (may be lineage-expanded for L0 dedup)
+	ReadingIDs      []string // unflattened backing IDs passed to exitline.ReadingFromEntriesResolved under claims_read=on
 	ViolationCount  int      // cumulative recorded violation count
 	RecentViol14d   int      // violations in the last 14 days (promotes to Band 0 when >= 2)
 	SeedConfirmed   bool     // user-confirmed seed (eligible for uncovered L1 fallback)

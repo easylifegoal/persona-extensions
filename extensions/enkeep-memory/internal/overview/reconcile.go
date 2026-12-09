@@ -4,7 +4,6 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -137,8 +136,12 @@ func (r *Runner) Reconcile(ctx context.Context, st *store.State, s *State, run *
 
 	var out reconcileOutput
 	err := r.call(ctx, run, "reconcile", model.Medium, reconcilePrompt, reconcileSchema, in, reconcileMaxTokens, &out)
-	if errors.Is(err, model.ErrRefused) {
-		run.Counts["reconcile_refused"]++
+	if cause, ok := model.SplitCauseOf(err); ok {
+		if cause == model.SplitCauseRefused {
+			run.Counts["reconcile_refused"]++
+		} else {
+			run.Counts["reconcile_unreadable"]++
+		}
 		return touched, nil
 	}
 	if err != nil {

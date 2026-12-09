@@ -1,11 +1,15 @@
 package memsrc
 
 import (
+	"hash/fnv"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/profile"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/recall"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
@@ -118,7 +122,24 @@ func ResidentTextUnified(e *entry.Entry, prefix string, ctx settle.ClaimsContext
 	return exitline.FormatLine(entryToExitItem(e, "", prefix, exitline.Identity{}, ctx), opts)
 }
 
+func memsrcClaimsSource(st *store.State, src *exitline.ClaimsSource) *exitline.ClaimsSource {
+	if st == nil {
+		return src
+	}
+	out := src.WithLookup(store.EntryLookup(st))
+	if out != nil && len(out.KnownProjects) == 0 && st.Exits != nil && len(st.Exits.Projects) > 0 {
+		cp := *out
+		cp.KnownProjects = settle.KnownProjectsFromKB(st.Exits.Projects)
+		out = &cp
+	}
+	return out
+}
+
 func entryToExitItem(e *entry.Entry, lane, prefix string, identity exitline.Identity, ctx settle.ClaimsContext) exitline.Item {
+	return entryToExitItemWithSource(nil, e, lane, prefix, identity, ctx, nil)
+}
+
+func entryToExitItemWithSource(st *store.State, e *entry.Entry, lane, prefix string, identity exitline.Identity, ctx settle.ClaimsContext, src *exitline.ClaimsSource) exitline.Item {
 	line := strings.TrimSpace(recall.Head(e))
 	sit := strings.TrimSpace(e.Situation)
 	if p := e.Principle(); p != "" && entry.KindOf(e) == entry.KindUnderstanding && e.User == nil && e.Facet != entry.Persona {
@@ -136,16 +157,18 @@ func entryToExitItem(e *entry.Entry, lane, prefix string, identity exitline.Iden
 	if e.User != nil || (e.Export != nil && e.Export.User != "") {
 		exc = ""
 	}
-	reading := exitline.ReadingFromEntry(e, ctx)
+	effSrc := memsrcClaimsSource(st, src)
+	res := exitline.ReadingFromEntriesResolved(effSrc, e.ID, []*entry.Entry{e}, ctx)
 	return exitline.Item{
-		ID:        e.ID,
-		Lane:      lane,
-		Identity:  identity,
-		Prefix:    prefix,
-		Body:      StripStandingTag(line),
-		Situation: sit,
-		Exception: exc,
-		Reading:   &reading,
+		ID:          e.ID,
+		Lane:        lane,
+		Identity:    identity,
+		Prefix:      prefix,
+		Body:        StripStandingTag(line),
+		Situation:   sit,
+		Exception:   exc,
+		Reading:     &res.Reading,
+		Corrections: res.Corrections,
 	}
 }
 
@@ -153,6 +176,7 @@ func backingEntriesOf(st *store.State, ids []string) []*entry.Entry {
 	if st == nil || len(ids) == 0 {
 		return nil
 	}
+	lookup := store.EntryLookup(st)
 	out := make([]*entry.Entry, 0, len(ids))
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
@@ -161,7 +185,7 @@ func backingEntriesOf(st *store.State, ids []string) []*entry.Entry {
 			continue
 		}
 		seen[id] = true
-		if e := st.Entries[id]; e != nil && e.Live() {
+		if e := lookup(id); e != nil && e.Live() {
 			out = append(out, e)
 		}
 	}
@@ -192,6 +216,10 @@ func ledgerItemIdentity(r entry.ResidentLedgerItem, bucket string) exitline.Iden
 }
 
 func ledgerItemToExitItem(st *store.State, id, lane, prefix string, r entry.ResidentLedgerItem, coveredIDs []string, ctx settle.ClaimsContext) exitline.Item {
+	return ledgerItemToExitItemWithSource(st, id, lane, prefix, r, coveredIDs, ctx, nil)
+}
+
+func ledgerItemToExitItemWithSource(st *store.State, id, lane, prefix string, r entry.ResidentLedgerItem, coveredIDs []string, ctx settle.ClaimsContext, src *exitline.ClaimsSource) exitline.Item {
 	body := strings.TrimSpace(r.Text)
 	if body == "" {
 		body = r.EffectiveText()
@@ -206,8 +234,9 @@ func ledgerItemToExitItem(st *store.State, id, lane, prefix string, r entry.Resi
 		Poles:     ledgerItemPoles(r.Poles),
 	}
 	if backing := backingEntriesOf(st, coveredIDs); len(backing) > 0 {
-		reading := exitline.ReadingFromEntries(id, backing, ctx)
-		item.Reading = &reading
+		res := exitline.ReadingFromEntriesResolved(memsrcClaimsSource(st, src), id, backing, ctx)
+		item.Reading = &res.Reading
+		item.Corrections = res.Corrections
 	} else if sc := exitline.HumanScopeLabel(r.Scope); sc != "" {
 		item.Situation = sc
 	}
@@ -226,6 +255,10 @@ func ledgerItemPoles(ps []entry.LedgerPole) []exitline.Pole {
 }
 
 func portraitClaimToExitItem(st *store.State, id, lane, prefix string, cl entry.PortraitExportClaim, evidenceIDs []string, ctx settle.ClaimsContext) exitline.Item {
+	return portraitClaimToExitItemWithSource(st, id, lane, prefix, cl, evidenceIDs, ctx, nil)
+}
+
+func portraitClaimToExitItemWithSource(st *store.State, id, lane, prefix string, cl entry.PortraitExportClaim, evidenceIDs []string, ctx settle.ClaimsContext, src *exitline.ClaimsSource) exitline.Item {
 	ident := exitline.Identity{
 		Tier:   exitline.IdentityNormal,
 		Status: exitline.StatusActive,
@@ -245,13 +278,18 @@ func portraitClaimToExitItem(st *store.State, id, lane, prefix string, cl entry.
 		Body:     StripStandingTag(strings.TrimSpace(cl.Text)),
 	}
 	if backing := backingEntriesOf(st, evidenceIDs); len(backing) > 0 {
-		reading := exitline.ReadingFromEntries(id, backing, ctx)
-		item.Reading = &reading
+		res := exitline.ReadingFromEntriesResolved(memsrcClaimsSource(st, src), id, backing, ctx)
+		item.Reading = &res.Reading
+		item.Corrections = res.Corrections
 	}
 	return item
 }
 
 func overviewExtraToExitItem(st *store.State, id, lane, prefix string, x Extra, coveredIDs []string, ctx settle.ClaimsContext) exitline.Item {
+	return overviewExtraToExitItemWithSource(st, id, lane, prefix, x, coveredIDs, ctx, nil)
+}
+
+func overviewExtraToExitItemWithSource(st *store.State, id, lane, prefix string, x Extra, coveredIDs []string, ctx settle.ClaimsContext, src *exitline.ClaimsSource) exitline.Item {
 	ident := exitline.Identity{
 		Tier:   exitline.IdentityNormal,
 		Status: exitline.StatusActive,
@@ -284,8 +322,9 @@ func overviewExtraToExitItem(st *store.State, id, lane, prefix string, x Extra, 
 		Poles:     poles,
 	}
 	if backing := backingEntriesOf(st, coveredIDs); len(backing) > 0 {
-		reading := exitline.ReadingFromEntries(id, backing, ctx)
-		item.Reading = &reading
+		res := exitline.ReadingFromEntriesResolved(memsrcClaimsSource(st, src), id, backing, ctx)
+		item.Reading = &res.Reading
+		item.Corrections = res.Corrections
 	}
 	return item
 }
@@ -328,11 +367,15 @@ func splitLegacyOverviewSuffix(suffix string) (string, []exitline.Pole) {
 }
 
 func formatOverviewRecallUnified(st *store.State, x Extra, opts exitline.Options) (string, bool) {
+	return formatOverviewRecallUnifiedWithSource(st, x, opts, nil)
+}
+
+func formatOverviewRecallUnifiedWithSource(st *store.State, x Extra, opts exitline.Options, src *exitline.ClaimsSource) (string, bool) {
 	if strings.TrimSpace(x.Body) == "" && strings.TrimSpace(x.Entry.Text) == "" {
 		return "", false
 	}
 	covIDs := expandLineageIDs(st, mergeUniqueStrings(x.CoveredIDs, x.Evidence))
-	it := overviewExtraToExitItem(st, x.Entry.ID, "", x.Prefix, x, covIDs, settle.ClaimsContext{})
+	it := overviewExtraToExitItemWithSource(st, x.Entry.ID, "", x.Prefix, x, covIDs, settle.ClaimsContext{}, src)
 	res := exitline.FormatLine(it, opts)
 	if res.Dropped || res.Text == "" {
 		return "", false
@@ -341,8 +384,12 @@ func formatOverviewRecallUnified(st *store.State, x Extra, opts exitline.Options
 }
 
 func formatLedgerRecallUnified(st *store.State, id string, r entry.ResidentLedgerItem, opts exitline.Options) (string, bool) {
+	return formatLedgerRecallUnifiedWithSource(st, id, r, opts, nil)
+}
+
+func formatLedgerRecallUnifiedWithSource(st *store.State, id string, r entry.ResidentLedgerItem, opts exitline.Options, src *exitline.ClaimsSource) (string, bool) {
 	covIDs := expandLineageIDs(st, r.CoveredIDs)
-	it := ledgerItemToExitItem(st, id, "", "", r, covIDs, settle.ClaimsContext{})
+	it := ledgerItemToExitItemWithSource(st, id, "", "", r, covIDs, settle.ClaimsContext{}, src)
 	res := exitline.FormatLine(it, opts)
 	if res.Dropped || res.Text == "" {
 		return "", false
@@ -351,8 +398,12 @@ func formatLedgerRecallUnified(st *store.State, id string, r entry.ResidentLedge
 }
 
 func formatPortraitClaimRecallUnified(st *store.State, cl entry.PortraitExportClaim, opts exitline.Options) (string, bool) {
+	return formatPortraitClaimRecallUnifiedWithSource(st, cl, opts, nil)
+}
+
+func formatPortraitClaimRecallUnifiedWithSource(st *store.State, cl entry.PortraitExportClaim, opts exitline.Options, src *exitline.ClaimsSource) (string, bool) {
 	evIDs := expandLineageIDs(st, cl.EvidenceIDs)
-	it := portraitClaimToExitItem(st, cl.ID, "", "", cl, evIDs, settle.ClaimsContext{})
+	it := portraitClaimToExitItemWithSource(st, cl.ID, "", "", cl, evIDs, settle.ClaimsContext{}, src)
 	res := exitline.FormatLine(it, opts)
 	if res.Dropped || res.Text == "" {
 		return "", false
@@ -361,10 +412,18 @@ func formatPortraitClaimRecallUnified(st *store.State, cl entry.PortraitExportCl
 }
 
 func entryOfCompactUnified(st *store.State, ci compactItem, opts exitline.Options) (Entry, bool) {
+	return entryOfCompactUnifiedWithSource(st, ci, opts, nil)
+}
+
+func entryOfCompactUnifiedWithSource(st *store.State, ci compactItem, opts exitline.Options, src *exitline.ClaimsSource) (Entry, bool) {
 	if ci.cx != nil {
 		return ci.cx.x, true
 	}
-	res := ResidentTextUnified(ci.e, "", settle.ClaimsContext{}, opts)
+	if opts.MaxBytes <= 0 {
+		opts.MaxBytes = MaxText
+	}
+	it := entryToExitItemWithSource(st, ci.e, "", "", exitline.Identity{}, settle.ClaimsContext{}, src)
+	res := exitline.FormatLine(it, opts)
 	if res.Dropped || res.Text == "" {
 		return Entry{}, false
 	}
@@ -553,4 +612,327 @@ func sessionCacheKey(f *settle.SessionFacts) string {
 		string(f.Actor),
 		f.Now,
 	}, "\x1f")
+}
+
+// claimsSourceCacheKey isolates memsrc caches (pagePoolCache, poolRoomView,
+// standingCache) by claims_read mode and loaded correction/deployment inputs.
+// Returns "" when claims_read is off or shadow so legacy cache keys are unchanged.
+func claimsSourceCacheKey(src *exitline.ClaimsSource) string {
+	if !src.Active() {
+		return ""
+	}
+	if src == nil {
+		return "cr=on"
+	}
+	var b strings.Builder
+	b.WriteString("cr=on|cl=")
+	if src.CorrectionsLoaded {
+		b.WriteByte('1')
+	} else {
+		b.WriteByte('0')
+	}
+	if src.CorrectionsVersion != "" {
+		b.WriteString("|cv=")
+		b.WriteString(src.CorrectionsVersion)
+	}
+	b.WriteString("|cn=")
+	b.WriteString(strconv.Itoa(len(src.Corrections)))
+	if len(src.Corrections) > 0 {
+		h := fnv.New64a()
+		for _, ev := range src.Corrections {
+			_, _ = h.Write([]byte(ev.ID))
+			_, _ = h.Write([]byte{0})
+			_, _ = h.Write([]byte(ev.At))
+			_, _ = h.Write([]byte{0})
+			_, _ = h.Write([]byte(ev.Type))
+			_, _ = h.Write([]byte{0})
+			_, _ = h.Write([]byte(ev.Group))
+			_, _ = h.Write([]byte{0})
+			_, _ = h.Write([]byte(ev.Dimension))
+			_, _ = h.Write([]byte{0})
+			if ev.Place != nil {
+				_, _ = h.Write([]byte(ev.Place.System))
+				_, _ = h.Write([]byte{0})
+				_, _ = h.Write([]byte(ev.Place.Space))
+				_, _ = h.Write([]byte{0})
+				_, _ = h.Write([]byte(ev.Place.Project))
+				_, _ = h.Write([]byte{0})
+				_, _ = h.Write([]byte(ev.Place.Task))
+			}
+			_, _ = h.Write([]byte{0})
+			_, _ = h.Write([]byte(ev.Actor))
+			_, _ = h.Write([]byte{0})
+			if ev.All {
+				_, _ = h.Write([]byte{'1'})
+			}
+			_, _ = h.Write([]byte{0})
+			_, _ = h.Write([]byte(ev.Revokes))
+			_, _ = h.Write([]byte{0})
+			_, _ = h.Write([]byte(ev.By))
+			_, _ = h.Write([]byte{0})
+		}
+		b.WriteString("|ch=")
+		b.WriteString(strconv.FormatUint(h.Sum64(), 16))
+	}
+	if len(src.KnownProjects) > 0 {
+		kp := append([]string(nil), src.KnownProjects...)
+		sort.Strings(kp)
+		b.WriteString("|kp=")
+		b.WriteString(strings.Join(kp, ","))
+	}
+	if len(src.MainSpaceNames) > 0 {
+		b.WriteString("|ms=")
+		b.WriteString(strings.Join(settle.NormalizeMainSpaceNames(src.MainSpaceNames), ","))
+	}
+	if len(src.TodoClosed) > 0 {
+		ks := make([]string, 0, len(src.TodoClosed))
+		for k := range src.TodoClosed {
+			ks = append(ks, k)
+		}
+		sort.Strings(ks)
+		b.WriteString("|tc=")
+		for i, k := range ks {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(k)
+			b.WriteByte('=')
+			b.WriteString(src.TodoClosed[k])
+		}
+	}
+	return b.String()
+}
+
+func unifiedAndClaimsCacheKey(unifiedLine bool, session *settle.SessionFacts, src *exitline.ClaimsSource) string {
+	uk := unifiedLineCacheKey(unifiedLine, session)
+	ck := claimsSourceCacheKey(src)
+	if ck == "" {
+		return uk
+	}
+	return uk + "|" + ck
+}
+
+// filterClaimsCandidates applies per-group claims reading visibility filtering
+// to standing candidates when claims_read is "on" and UnifiedLine is false.
+// When claims_read is "off" or "shadow", this function is never called.
+func filterClaimsCandidates(
+	st *store.State,
+	cands []Candidate,
+	effOpts CompileOptions,
+	asOfDay string,
+	recordPre func(entry.ExitTraceItem),
+) []Candidate {
+	if len(cands) == 0 || st == nil {
+		return cands
+	}
+	effSrc := memsrcClaimsSource(st, effOpts.ClaimsSource)
+	var sess *settle.SessionFacts
+	if effOpts.UnifiedLineOptions != nil {
+		sess = effOpts.UnifiedLineOptions.Session
+	}
+	omitPartial := !effOpts.WireApplicabilityActive
+	tracedDrop := make(map[string]bool)
+	out := make([]Candidate, 0, len(cands))
+	for _, c := range cands {
+		var backing []*entry.Entry
+		if e := st.Entries[c.ID]; e != nil && e.Live() {
+			backing = []*entry.Entry{e}
+		} else if len(c.ReadingIDs) > 0 {
+			backing = backingEntriesOf(st, c.ReadingIDs)
+		} else if ids := mergeUniqueStrings(c.CoveredIDs, c.EvidenceIDs); len(ids) > 0 {
+			backing = backingEntriesOf(st, ids)
+		}
+		if len(backing) == 0 {
+			out = append(out, c)
+			continue
+		}
+		res := exitline.ReadingFromEntriesResolved(effSrc, c.ID, backing, effOpts.UnifiedLineContext)
+		dropReason := claimsDropReason(res, asOfDay, sess, omitPartial, effOpts.UnifiedLineAudit, c.ID)
+		if dropReason != "" {
+			if !tracedDrop[c.ID] {
+				tracedDrop[c.ID] = true
+				recordPre(entry.ExitTraceItem{
+					ID:            c.ID,
+					Kind:          c.TraceKind,
+					Text:          tracePreview(c.Text),
+					Disposition:   entry.ExitDispExcluded,
+					ExcludeReason: dropReason,
+				})
+			}
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+func claimsDropReason(res exitline.ResolvedReading, asOfDay string, sess *settle.SessionFacts, omitPartialUserExcl bool, audit *exitline.AuditStats, id string) string {
+	if sess != nil {
+		m := settle.MatchClaims(res.Reading, *sess)
+		if !m.Shown {
+			return mapUnifiedDropReason(string(m.Reason))
+		}
+		return ""
+	}
+	if expired, notYet := settle.ClaimsAllExpired(res.Reading, res.Corrections, asOfDay); expired || notYet {
+		return entry.ExitReasonApplicabilityExpired
+	}
+	w := settle.FoldForWire(res.Reading, res.Corrections, asOfDay, false)
+	if audit != nil {
+		if w.NoSendReason == settle.FoldNoSendUserExclusionsOver32 {
+			audit.UserExclusionsOver32++
+			if id != "" {
+				audit.UserExclusionsOver32IDs = append(audit.UserExclusionsOver32IDs, id)
+			}
+		}
+		if len(w.Inexact) > 0 {
+			if audit.FoldInexactByReason == nil {
+				audit.FoldInexactByReason = map[string]int{}
+			}
+			for _, reason := range w.Inexact {
+				audit.FoldInexactByReason[reason]++
+			}
+		}
+	}
+	if w.NoSend {
+		return entry.ExitReasonApplicabilityNoSend
+	}
+	if omitPartialUserExcl {
+		if hasPartial, reason := settle.ReadingHasUserPartialExclusion(res.Reading, res.Corrections, asOfDay); hasPartial {
+			if audit != nil {
+				if audit.UserPartialExclusionByReason == nil {
+					audit.UserPartialExclusionByReason = map[string]int{}
+				}
+				audit.UserPartialExclusionByReason[reason]++
+				if id != "" && !slices.Contains(audit.UserPartialExclusionIDs, id) {
+					audit.UserPartialExclusionIDs = append(audit.UserPartialExclusionIDs, id)
+				}
+			}
+			return entry.ExitReasonApplicabilityNoSend
+		}
+	}
+	return ""
+}
+
+func claimsRecallAllowEntry(st *store.State, e *entry.Entry, asOfDay string, sess *settle.SessionFacts, src *exitline.ClaimsSource) bool {
+	if e == nil || !src.Active() {
+		return true
+	}
+	res := exitline.ReadingFromEntriesResolved(memsrcClaimsSource(st, src), e.ID, []*entry.Entry{e}, settle.ClaimsContext{})
+	return claimsDropReason(res, asOfDay, sess, true, nil, e.ID) == ""
+}
+
+func claimsRecallAllowBacking(st *store.State, id string, ids []string, asOfDay string, sess *settle.SessionFacts, src *exitline.ClaimsSource) bool {
+	if st == nil || !src.Active() {
+		return true
+	}
+	backing := backingEntriesOf(st, ids)
+	if len(backing) == 0 {
+		return true
+	}
+	res := exitline.ReadingFromEntriesResolved(memsrcClaimsSource(st, src), id, backing, settle.ClaimsContext{})
+	return claimsDropReason(res, asOfDay, sess, true, nil, id) == ""
+}
+
+// AuditWireUnavailableDrops reports count- and ID-only telemetry (never raw
+// entry text) for all memory.entries candidates (curated entries, overview
+// extras, ledger rules, and portrait claims) that would be omitted under
+// claims_read=on when wire applicability triples cannot be delivered to the
+// Hub (including user-grade partial exclusions in where, who, or when).
+func AuditWireUnavailableDrops(st *store.State, extras []Extra, asOfDay string, src *exitline.ClaimsSource) (total int, byReason map[string]int, ids []string) {
+	if st == nil || src == nil || !src.Active() {
+		return 0, nil, nil
+	}
+	effSrc := memsrcClaimsSource(st, src)
+	byReason = map[string]int{}
+	seen := map[string]bool{}
+	record := func(reason, id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		byReason[reason]++
+		ids = append(ids, id)
+		total++
+	}
+	check := func(id string, backing []*entry.Entry) {
+		if len(backing) == 0 || seen[strings.TrimSpace(id)] {
+			return
+		}
+		res := exitline.ReadingFromEntriesResolved(effSrc, id, backing, settle.ClaimsContext{})
+		if exp, notYet := settle.ClaimsAllExpired(res.Reading, res.Corrections, asOfDay); exp || notYet {
+			record(string(settle.HideExpired), id)
+			return
+		}
+		w := settle.FoldForWire(res.Reading, res.Corrections, asOfDay, false)
+		if w.NoSend {
+			reason := w.NoSendReason
+			if reason == "" {
+				reason = settle.FoldNoSendExcludedEverywhere
+			}
+			record(reason, id)
+			return
+		}
+		if hasPartial, reason := settle.ReadingHasUserPartialExclusion(res.Reading, res.Corrections, asOfDay); hasPartial {
+			record(reason, id)
+		}
+	}
+	entryIDs := make([]string, 0, len(st.Entries))
+	for id := range st.Entries {
+		entryIDs = append(entryIDs, id)
+	}
+	sort.Strings(entryIDs)
+	for _, id := range entryIDs {
+		e := st.Entries[id]
+		if e == nil || !Pageable(st, e) || !idRe.MatchString(e.ID) {
+			continue
+		}
+		if strings.TrimSpace(recall.Line(e)) == "" {
+			continue
+		}
+		check(e.ID, []*entry.Entry{e})
+	}
+	views := collectV05Views(extras)
+	for _, x := range extras {
+		if strings.TrimSpace(x.Entry.ID) == "" {
+			continue
+		}
+		check(x.Entry.ID, backingEntriesOf(st, mergeUniqueStrings(x.CoveredIDs, x.Evidence)))
+	}
+	for _, r := range views.ledger {
+		if id := strings.TrimSpace(r.ID); id != "" {
+			check(id, backingEntriesOf(st, r.CoveredIDs))
+		}
+	}
+	for _, pv := range views.portrait {
+		if pv == nil {
+			continue
+		}
+		for _, cl := range pv.Claims {
+			if id := strings.TrimSpace(cl.ID); id != "" {
+				check(id, backingEntriesOf(st, cl.EvidenceIDs))
+			}
+		}
+	}
+	sort.Strings(ids)
+	if len(byReason) == 0 {
+		byReason = nil
+	}
+	return total, byReason, ids
+}
+
+// AuditSynthesisDrops evaluates profile summaries and portrait views through
+// the exact same claims_read=on synthesis filter used by HubPageWith, returning
+// pure count- and ID-only telemetry for offline exit-audit reporting.
+func AuditSynthesisDrops(st *store.State, sum *profile.Summary, extras []Extra, asOfDay string, src *exitline.ClaimsSource) exitline.SynthesisFilterAudit {
+	var audit exitline.SynthesisFilterAudit
+	if st == nil || src == nil || !src.Active() {
+		return audit
+	}
+	tombstones := collectRejectedLineages(extras)
+	_ = profileItems(st, sum, extras, tombstones, asOfDay, src, &audit)
+	views := collectV05Views(extras)
+	_ = portraitPoolItemsWithAudit(st, views.portrait, nil, nil, false, exitline.Options{}, asOfDay, nil, src, false, &audit)
+	return audit
 }

@@ -916,7 +916,7 @@ func runMigrateV05Phase3(
 	}
 
 	// 3.3 Compute Focus people dual-channel summaries.
-	pp := exportPersonPortraitsFromState(st, today, focusLimit, opts.Lang, true)
+	pp := exportPersonPortraitsFromStateWithClaims(st, today, focusLimit, opts.Lang, true, sharedClaimsInput{}, nil)
 	rep.FocusExported = len(pp)
 	for i, p := range pp {
 		if i >= 10 {

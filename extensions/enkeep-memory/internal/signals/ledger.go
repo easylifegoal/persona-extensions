@@ -133,7 +133,8 @@ func (l *ledger) run(ctx context.Context, g *gathered, res *Result) error {
 			issues = l.openIssuesSnapshot()
 		}
 		first := true
-		err := model.SplitOnRefusal(batch, model.SplitPolicy{MinBatch: 1}, func(sub []msg) error {
+		batchRefused, batchUnreadable := 0, 0
+		calls, err := model.SplitOn(batch, model.SplitPolicy{MinBatch: 1}, func(sub []msg) error {
 			var verdicts []verdict
 			var jerr error
 			if first && l.o.Workers > 1 {
@@ -163,14 +164,25 @@ func (l *ledger) run(ctx context.Context, g *gathered, res *Result) error {
 				}
 			}
 			return nil
-		}, func(sub []msg, outcome model.SplitOutcome, rerr error) {
-			res.RefusedBatches++
-			res.Refusals = append(res.Refusals, l.refusalRecord(sub, outcome, rerr))
+		}, func(sub []msg, cause string, outcome model.SplitOutcome, rerr error) {
+			if cause == model.SplitCauseUnreadable {
+				batchUnreadable++
+			} else {
+				batchRefused++
+				res.RefusedBatches++
+			}
+			res.Refusals = append(res.Refusals, l.failureRecord(sub, cause, outcome, rerr))
 			if outcome == model.SplitOutcomeSkipped && len(sub) == 1 {
-				res.RefusedSkipped++
-				l.recordRefused(sub[0], rerr, now)
+				if cause != model.SplitCauseUnreadable {
+					res.RefusedSkipped++
+				}
+				l.recordUnjudged(sub[0], cause, rerr, now)
 			}
 		})
+		if batchRefused > 0 || batchUnreadable > 0 {
+			res.SplitCalls += calls
+			l.o.logf("signals: correction judge split tree: calls=%d refused=%d unreadable=%d", calls, batchRefused, batchUnreadable)
+		}
 		if errors.Is(err, model.ErrPaused) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			// The hub held the model past the call's wait: the day's signals stop here and the day stays open; what
 			// was kept is kept (a correction is kept once, by its id) and the rest is judged on the next pass.
@@ -209,13 +221,17 @@ func (l *ledger) clearRefused(id string) {
 	}
 }
 
-func (l *ledger) recordRefused(m msg, err error, now string) {
+func (l *ledger) recordUnjudged(m msg, cause string, err error, now string) {
 	if l.sd.Refused == nil {
 		l.sd.Refused = map[string]*RefusedCandidate{}
 	}
 	rk := refusedKey(m)
-	models := model.RefusedModels(err)
-	reason := cut(verify.Redact(model.RefusalReason(err)), 160)
+	models := model.SplitModels(err)
+	reason := cut(verify.Redact(model.SplitReason(cause, err)), 160)
+	recCause := ""
+	if cause == model.SplitCauseUnreadable {
+		recCause = store.RefusalCauseUnreadable
+	}
 	l.sd.Refused[rk] = &RefusedCandidate{
 		ID:         rk,
 		Day:        l.day,
@@ -224,19 +240,23 @@ func (l *ledger) recordRefused(m msg, err error, now string) {
 		At:         m.At.UTC().Format(time.RFC3339),
 		Models:     models,
 		Reason:     reason,
+		Cause:      recCause,
 		RecordedAt: now,
 	}
-	l.o.logf("signals: correction judge refused single candidate %s (%s seq %d, models=%v): %s",
-		rk, m.Session, m.Seq, models, reason)
+	l.o.logf("signals: correction judge %s single candidate %s (%s seq %d, models=%v): %s",
+		cause, rk, m.Session, m.Seq, models, reason)
 }
 
-func (l *ledger) refusalRecord(sub []msg, outcome model.SplitOutcome, err error) store.Refusal {
-	reason := cut(verify.Redact(model.RefusalReason(err)), 160)
+func (l *ledger) failureRecord(sub []msg, cause string, outcome model.SplitOutcome, err error) store.Refusal {
+	reason := cut(verify.Redact(model.SplitReason(cause, err)), 160)
 	r := store.Refusal{
 		Step:   "signals_correct",
 		Day:    l.day,
 		Lines:  len(sub),
 		Reason: reason,
+	}
+	if cause == model.SplitCauseUnreadable {
+		r.Cause = store.RefusalCauseUnreadable
 	}
 	if outcome == model.SplitOutcomeSkipped {
 		r.Outcome = store.RefusalSkipped
@@ -500,7 +520,14 @@ func (l *ledger) judgeWithIssues(ctx context.Context, cat []catItem, issues []op
 		Verdicts []verdict `json:"verdicts"`
 	}
 	if err := json.Unmarshal([]byte(resp.Text), &out); err != nil {
-		return nil, fmt.Errorf("answer: %w", err)
+		var models []string
+		if resp.Model != "" {
+			models = []string{resp.Model}
+		}
+		return nil, &model.UnreadableOutputError{
+			Message: "unparseable signals JSON: " + err.Error(),
+			Models:  models,
+		}
 	}
 	return out.Verdicts, nil
 }

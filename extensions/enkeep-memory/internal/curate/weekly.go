@@ -1018,10 +1018,12 @@ func (c *Curator) consolidateItemsUnlocked(ctx context.Context, m model.Model, w
 		}
 		resp, merr := m.Complete(ctx, model.Request{Step: "weekly", Tier: tier(c.Config().WeeklyTier), System: prompts.Weekly,
 			User: jobs[i].reqBody, MaxTokens: 4000, Schema: prompts.WeeklySchema})
-		if merr == nil && json.Unmarshal([]byte(resp.Text), &jobs[i].out) == nil {
-			jobs[i].rawResp = resp.Text
-		} else {
+		if merr != nil {
 			jobs[i].modelErr = merr
+		} else if uerr := json.Unmarshal([]byte(resp.Text), &jobs[i].out); uerr != nil {
+			jobs[i].modelErr = fmt.Errorf("answer not readable: %w", uerr)
+		} else {
+			jobs[i].rawResp = resp.Text
 		}
 	}
 
@@ -1345,6 +1347,9 @@ func (c *Curator) Revalidate(ctx context.Context) (replayed int, err error) {
 		}
 		raw, err := c.St.Raw(d.Raw)
 		if err != nil {
+			return nil
+		}
+		if _, perr := parseDailyOutput(raw); perr != nil {
 			return nil
 		}
 		kind, id, _ := strings.Cut(d.Chat, "/")

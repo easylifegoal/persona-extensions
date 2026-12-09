@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/people"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	srcs "github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/sources"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/speaker"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
@@ -267,6 +268,7 @@ func (c *Curator) buildCardRequestLocked(key string, persons []string, items []*
 	if in.Deleted == nil {
 		in.Deleted = []string{}
 	}
+	// Internal card curation pass reads the full unfiltered state (not an exit).
 	card := people.BuildCard(c.cardInput(today), key)
 	existingLines := cardLines(s, persons)
 	if ct := card.Contact; ct != nil {
@@ -328,10 +330,19 @@ func (c *Curator) cardCall(ctx context.Context, m model.Model, key string, perso
 	body, lineIDs, itemIDs := c.buildCardRequestLocked(key, persons, items, today)
 	resp, err := m.Complete(ctx, model.Request{Step: "cards", Tier: model.Small, System: cardsPrompt, User: body,
 		MaxTokens: cardMaxTokens, Schema: cardsSchema})
-	if errors.Is(err, model.ErrRefused) {
-		run.Counts["cards_refused"]++
+	if cause, ok := model.SplitCauseOf(err); ok {
+		if cause == model.SplitCauseRefused {
+			run.Counts["cards_refused"]++
+		} else {
+			run.Counts["cards_unreadable"]++
+		}
 		if len(items) == 1 {
-			c.standalone(items[0], "refused", run)
+			if cause == model.SplitCauseRefused {
+				c.standalone(items[0], cause, run)
+			} else {
+				run.Counts["cards_unreadable_pending"]++
+				c.logf("cards %s %s: single item unreadable, left pending for next pass", key, items[0].ID)
+			}
 			return nil
 		}
 		half := len(items) / 2
@@ -372,15 +383,24 @@ func (c *Curator) cardCallUnlocked(ctx context.Context, m model.Model, key strin
 
 	resp, err := m.Complete(ctx, model.Request{Step: "cards", Tier: model.Small, System: cardsPrompt, User: body,
 		MaxTokens: cardMaxTokens, Schema: cardsSchema})
-	if errors.Is(err, model.ErrRefused) {
+	if cause, ok := model.SplitCauseOf(err); ok {
 		c.St.Lock()
-		run.Counts["cards_refused"]++
+		if cause == model.SplitCauseRefused {
+			run.Counts["cards_refused"]++
+		} else {
+			run.Counts["cards_unreadable"]++
+		}
 		if len(liveIDs) == 1 {
-			c.St.BeginEventBatch()
-			if e := c.St.S.Entries[liveIDs[0]]; e != nil && e.Live() {
-				c.standalone(e, "refused", run)
+			if cause == model.SplitCauseRefused {
+				c.St.BeginEventBatch()
+				if e := c.St.S.Entries[liveIDs[0]]; e != nil && e.Live() {
+					c.standalone(e, cause, run)
+				}
+				_ = c.St.EndEventBatch()
+			} else {
+				run.Counts["cards_unreadable_pending"]++
+				c.logf("cards %s %s: single item unreadable, left pending for next pass", key, liveIDs[0])
 			}
-			_ = c.St.EndEventBatch()
 			c.St.Unlock()
 			return nil
 		}
@@ -678,6 +698,7 @@ func (c *Curator) applyCard(key string, persons []string, out cardOutput, lineID
 		}
 		if ps == "" {
 			// Deterministic fallback for Focus contacts with >=3 live lines so portrait_summary stays populated.
+			// Internal card curation pass reads the full unfiltered state (exits filter at read/writeback).
 			rebuilt := people.BuildCard(c.cardInput(today), key)
 			ps = people.BuildPortraitSummary(rebuilt, c.language())
 		}
@@ -976,10 +997,36 @@ func (c *Curator) cardInput(today string) people.Input {
 	return in
 }
 
-// ExportPersonPortraits builds Stage-0 dual-channel PersonPortraitExport snapshots for the Focus Roster.
-// Call it with the store's lock held.
-func (c *Curator) ExportPersonPortraits(today string, focusLimit int) []entry.PersonPortraitExport {
-	return people.ExportPersonPortraits(c.cardInput(today), focusLimit, c.language())
+// cardInputWithClaims attaches the shared claims/synthesis filter source to
+// cardInput when claims_read=on, routing KB person-page writeback and outward
+// card/tip accessors through people.BuildCard's unified exitline.CheckSynthesisSources
+// gate. Under off and shadow it performs zero disk reads and returns (in, true).
+// On a corrupt or unreadable correction log under claims_read=on, it returns
+// (in, false) without applying a partial prefix so read-only accessors fall back
+// fail-closed to off while persistent KB writeback skips proposing unfiltered pages.
+func (c *Curator) cardInputWithClaims(today string, audit *people.ClaimsFilterAudit) (people.Input, bool) {
+	in := c.cardInput(today)
+	if c.Config().ClaimsReadMode() != ClaimsReadOn {
+		return in, true
+	}
+	s := c.St.S
+	var loaded []settle.ApplicabilityLogEvent
+	var corrIdx *settle.ApplicabilityCorrectionIndex
+	if strings.TrimSpace(c.St.Dir) != "" {
+		evs, issues, ok, lerr := store.LoadApplicabilityCorrectionsStrict(c.St.Dir)
+		if !ok {
+			cnt, stopped, reason := store.FormatApplicabilityLogIssues(issues, lerr)
+			c.logf("people cards: applicability-corrections.jsonl unreadable (issues=%d stopped=%t reason=%s); falling back to claims_read=off", cnt, stopped, reason)
+			return in, false
+		}
+		loaded = evs
+		corrIdx = settle.NewApplicabilityCorrectionIndex(evs)
+	}
+	src := BuildClaimsSource(s, ClaimsReadOn, loaded, corrIdx, true, nil, nil)
+	in.ClaimsSource = src
+	in.ClaimsBase = settle.ClaimsContext{KnownProjects: src.KnownProjects, MainSpaceNames: src.MainSpaceNames}
+	in.ClaimsAudit = audit
+	return in, true
 }
 
 // SetPersonFocus promotes a contact into the Focus Roster (focus=true) or explicitly excludes it (focus=false).
@@ -1077,12 +1124,16 @@ func (c *Curator) CreateLocalPerson(name string, aliases []string) (string, erro
 
 // PersonCards lists the cards in the intersection list's order, merged groups once. Call it with the store's lock
 // held.
-func (c *Curator) PersonCards(today string) []people.Summary { return people.List(c.cardInput(today)) }
+func (c *Curator) PersonCards(today string) []people.Summary {
+	in, _ := c.cardInputWithClaims(today, nil)
+	return people.List(in)
+}
 
 // PersonCard is one person's card (the merged group's when they are in one): the five parts, the counts and the
 // tip for the inbox, kept apart from the evaluation and inferred lines. Call it with the store's lock held.
 func (c *Curator) PersonCard(person, today string) *people.Card {
-	return people.BuildCard(c.cardInput(today), person)
+	in, _ := c.cardInputWithClaims(today, nil)
+	return people.BuildCard(in, person)
 }
 
 // PersonTip is the tip on how to communicate with a person, for the inbox exit (E): no evaluation, no quote, empty
@@ -1092,7 +1143,8 @@ func (c *Curator) PersonTip(person string) string {
 	if !entry.On(s.Switches, entry.K14People) || !entry.On(s.Switches, entry.K15Inferred) {
 		return ""
 	}
-	return people.BuildCard(c.cardInput(c.today()), person).Advice
+	in, _ := c.cardInputWithClaims(c.today(), nil)
+	return people.BuildCard(in, person).Advice
 }
 
 // SetContact is the user adding a person to the intersection list or taking one off (people.Added, people.Removed,
@@ -1342,7 +1394,13 @@ func (c *Curator) proposePeopleWithKnown(today string, k *known, loadKnown func(
 		return
 	}
 	seen := map[string]bool{}
-	in := c.cardInput(today)
+	var claimsAudit people.ClaimsFilterAudit
+	in, claimsOK := c.cardInputWithClaims(today, &claimsAudit)
+	if !claimsOK {
+		run.Counts["people_writeback_skipped_log_unreadable"]++
+		c.logf("propose people skipped: applicability-corrections.jsonl unreadable under claims_read=on (skipped=%d)", run.Counts["people_writeback_skipped_log_unreadable"])
+		return
+	}
 	if loader := s.NewColdPersonLoader(); loader != nil {
 		defer loader.Close()
 		in.ColdForPerson = loader.ForPerson
@@ -1419,6 +1477,10 @@ func (c *Curator) proposePeopleWithKnown(today string, k *known, loadKnown func(
 				}
 			}
 		}
+	}
+	if claimsAudit.Total > 0 {
+		run.Counts["people_claims_filtered"] += claimsAudit.Total
+		c.logf("propose people claims_read filtered=%d reasons=%v ids=%v", claimsAudit.Total, claimsAudit.ByReason, claimsAudit.ExcludedIDs)
 	}
 }
 

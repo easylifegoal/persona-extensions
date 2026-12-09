@@ -291,6 +291,8 @@ type ExitGateReport struct {
 	Schema               string      `json:"schema"`
 	AsOf                 string      `json:"as_of"`
 	Pass                 bool        `json:"pass"`
+	ClaimsRead           string      `json:"claims_read,omitempty"`
+	ClaimsReadSource     string      `json:"claims_read_source,omitempty"`
 	ResidentBytes        int         `json:"resident_bytes"`
 	ResidentBytesLimit   int         `json:"resident_bytes_limit"`
 	ResidentRuleCount    int         `json:"resident_rule_count"`
@@ -523,7 +525,7 @@ func pageWithW2(ctx context.Context, st *store.State, base *poolBase, view *pool
 			ent := entryOf(st, it)
 			if wireState != nil {
 				var keep bool
-				ent, keep = applyWirePoolState(ent, wireState)
+				ent, keep = applyWirePoolState(ent, wireState, p.UnifiedLine)
 				if !keep {
 					continue
 				}
@@ -545,7 +547,7 @@ func pageWithW2(ctx context.Context, st *store.State, base *poolBase, view *pool
 			ent := entryOfCompact(st, ci)
 			if wireState != nil {
 				var keep bool
-				ent, keep = applyWirePoolState(ent, wireState)
+				ent, keep = applyWirePoolState(ent, wireState, p.UnifiedLine)
 				if !keep {
 					continue
 				}
@@ -569,7 +571,7 @@ func pageWithW2(ctx context.Context, st *store.State, base *poolBase, view *pool
 			ent := entryOfCompact(st, ci)
 			if wireState != nil {
 				var keep bool
-				ent, keep = applyWirePoolState(ent, wireState)
+				ent, keep = applyWirePoolState(ent, wireState, p.UnifiedLine)
 				if !keep {
 					continue
 				}

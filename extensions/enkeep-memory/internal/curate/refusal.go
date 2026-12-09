@@ -34,7 +34,9 @@ func (c *Curator) batch(step string, u *Unit, d triage.Decision, part string, de
 		maxDepth = -1
 	}
 	first := true
-	return model.SplitOnRefusal(lines, model.SplitPolicy{MinBatch: minRefusedBatch, MaxDepth: maxDepth}, func(ns []int) error {
+	refusedInTree := 0
+	unreadableInTree := 0
+	calls, err := model.SplitOn(lines, model.SplitPolicy{MinBatch: minRefusedBatch, MaxDepth: maxDepth}, func(ns []int) error {
 		pd := d
 		p := part
 		if first {
@@ -47,28 +49,63 @@ func (c *Curator) batch(step string, u *Unit, d triage.Decision, part string, de
 			p = fmt.Sprintf("%d-%d", ns[0], ns[len(ns)-1])
 		}
 		return call(pd, p)
-	}, func(ns []int, outcome model.SplitOutcome, err error) {
-		r := c.refusal(step, u, ns, err)
-		run.Counts[step+"_refused"]++
+	}, func(ns []int, cause string, outcome model.SplitOutcome, ferr error) {
+		r := c.batchFailure(step, u, ns, cause, ferr)
+		if cause == model.SplitCauseUnreadable {
+			unreadableInTree++
+		} else {
+			refusedInTree++
+			run.Counts[step+"_refused"]++
+		}
 		if outcome == model.SplitOutcomeSkipped {
 			r.Outcome = store.RefusalSkipped
 			run.Refusals = append(run.Refusals, r)
-			run.Counts[step+"_refused_skipped"]++
-			run.Counts[step+"_refused_lines"] += len(ns)
-			c.logf("%s %s %s lines %d-%d refused, skipped: %s", step, u.Ref, u.Day, r.From, r.To, r.Reason)
+			if cause != model.SplitCauseUnreadable {
+				run.Counts[step+"_refused_skipped"]++
+				run.Counts[step+"_refused_lines"] += len(ns)
+			}
+			c.logf("%s %s %s lines %d-%d %s, skipped: %s", step, u.Ref, u.Day, r.From, r.To, cause, r.Reason)
 			return
 		}
 		r.Outcome = store.RefusalSplit
 		run.Refusals = append(run.Refusals, r)
 	})
+	if refusedInTree > 0 || unreadableInTree > 0 {
+		run.Counts[step+"_split_calls"] += calls
+		c.logf("%s %s %s split tree: calls=%d refused=%d unreadable=%d", step, u.Ref, u.Day, calls, refusedInTree, unreadableInTree)
+	}
+	return err
 }
 
-func (c *Curator) refusal(step string, u *Unit, lines []int, err error) store.Refusal {
-	r := store.Refusal{Step: step, Unit: u.Ref, Name: u.Meta.Name, Day: u.Day, Lines: len(lines), Reason: refusalReason(err)}
+func (c *Curator) batchFailure(step string, u *Unit, lines []int, cause string, err error) store.Refusal {
+	r := store.Refusal{Step: step, Unit: u.Ref, Name: u.Meta.Name, Day: u.Day, Lines: len(lines), Reason: model.SplitReason(cause, err)}
+	if cause == model.SplitCauseUnreadable {
+		r.Cause = store.RefusalCauseUnreadable
+	}
 	if len(lines) > 0 {
 		r.From, r.To = lines[0], lines[len(lines)-1]
 	}
 	return r
+}
+
+func countDailySkipped(refusals []store.Refusal) int {
+	n := 0
+	for _, r := range refusals {
+		if r.Step == "daily" && r.Outcome == store.RefusalSkipped {
+			n++
+		}
+	}
+	return n
+}
+
+func countRefusalsOnly(refusals []store.Refusal) int {
+	n := 0
+	for _, r := range refusals {
+		if !r.IsUnreadable() {
+			n++
+		}
+	}
+	return n
 }
 
 // shownLines are the line numbers of d's batch, in order.
@@ -81,11 +118,6 @@ func shownLines(d triage.Decision) []int {
 	}
 	sort.Ints(out)
 	return out
-}
-
-// refusalReason is the hub's message without the prefixes every one of them has.
-func refusalReason(err error) string {
-	return model.RefusalReason(err)
 }
 
 // RefusalOutcome is the outcome in words, for the report and the health page.

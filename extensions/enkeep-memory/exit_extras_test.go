@@ -191,7 +191,7 @@ func TestOfflineExitExtrasCarriesEverySidecar(t *testing.T) {
 	setApplicabilityMerge(t, overview.ApplicabilityMergeOff)
 	dir := writeOfflineExitFixture(t)
 	st, src := loadOfflineExitFixture(t, dir)
-	persons := offlinePersonPortraits(st, nil, offlineExitToday, "en")
+	persons := offlinePersonPortraitsWithClaims(st, nil, offlineExitToday, "en", sharedClaimsInput{}, nil)
 	extras := offlineExitExtras(st, src, persons, offlineExitToday, ledger.DefaultPolicy())
 	if len(extras) != 4 {
 		t.Fatalf("extras: %d, want 3 overview exits and one carrier: %+v", len(extras), extras)
@@ -237,21 +237,21 @@ func TestOfflineExitExtrasCarrier(t *testing.T) {
 func TestOfflinePersonPortraits(t *testing.T) {
 	dir := writeOfflineExitFixture(t)
 	st, _ := loadOfflineExitFixture(t, dir)
-	built := offlinePersonPortraits(st, nil, offlineExitToday, "en")
+	built := offlinePersonPortraitsWithClaims(st, nil, offlineExitToday, "en", sharedClaimsInput{}, nil)
 	if len(built) != 1 || built[0].Person != "person:synth-gardener" {
 		t.Fatalf("on demand: %+v", built)
 	}
-	reused := offlinePersonPortraits(st, people.NewCardIndex(offlinePeopleInput(st, offlineExitToday)), offlineExitToday, "en")
+	reused := offlinePersonPortraitsWithClaims(st, people.NewCardIndex(offlinePeopleInputWithClaims(st, offlineExitToday, sharedClaimsInput{}, nil)), offlineExitToday, "en", sharedClaimsInput{}, nil)
 	if !reflect.DeepEqual(built, reused) {
 		t.Fatalf("prebuilt index differs:\n%+v\n%+v", built, reused)
 	}
 	st.Switches = map[string]entry.SwitchSetting{entry.K14People: {Value: "off"}}
-	if got := offlinePersonPortraits(st, nil, offlineExitToday, "en"); got != nil {
+	if got := offlinePersonPortraitsWithClaims(st, nil, offlineExitToday, "en", sharedClaimsInput{}, nil); got != nil {
 		t.Fatalf("people switch off: %+v", got)
 	}
 	st.Contacts = nil
 	st.Switches = map[string]entry.SwitchSetting{entry.K14People: {Value: "on"}}
-	if got := offlinePersonPortraits(st, nil, offlineExitToday, "en"); got != nil {
+	if got := offlinePersonPortraitsWithClaims(st, nil, offlineExitToday, "en", sharedClaimsInput{}, nil); got != nil {
 		t.Fatalf("no contacts: %+v", got)
 	}
 }
@@ -285,7 +285,7 @@ func TestExitGateCandidatesCarryEverySidecar(t *testing.T) {
 	dir := writeOfflineExitFixture(t)
 	st, src := loadOfflineExitFixture(t, dir)
 	var got []string
-	for _, c := range exitGateCandidates(st, src, offlineExitToday, "en") {
+	for _, c := range exitGateCandidatesWithClaims(st, src, offlineExitToday, "en", sharedClaimsInput{}) {
 		got = append(got, c.ID+" | "+c.Text)
 	}
 	want := []string{
@@ -295,7 +295,7 @@ func TestExitGateCandidatesCarryEverySidecar(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("gate candidates:\ngot  %q\nwant %q", got, want)
 	}
-	rep, err := runExitGate(dir, "en", offlineExitToday)
+	rep, err := runExitGateWithClaims(dir, "", "en", offlineExitToday)
 	if err != nil {
 		t.Fatal(err)
 	}

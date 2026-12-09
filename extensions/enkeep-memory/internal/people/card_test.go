@@ -403,10 +403,10 @@ func TestV05AliasAggregationReportedProvenanceAndDualExport(t *testing.T) {
 		t.Fatalf("RenderPage missing PortraitSummary section:\n%s", page.Summary)
 	}
 
-	// ExportPersonPortraits dual-channel check.
-	exports := ExportPersonPortraits(in, 1, "zh-Hans")
+	// ExportPersonPortraitsWithIndex dual-channel check.
+	exports := ExportPersonPortraitsWithIndex(NewCardIndex(in), 1, "zh-Hans")
 	if len(exports) != 1 || exports[0].Person != "person:p1" {
-		t.Fatalf("ExportPersonPortraits = %+v, want 1 Focus export for person:p1", exports)
+		t.Fatalf("ExportPersonPortraitsWithIndex = %+v, want 1 Focus export for person:p1", exports)
 	}
 	exp := exports[0]
 	for _, wantSub := range []string{"person-alpha", "AliasAlpha", "甲代号"} {

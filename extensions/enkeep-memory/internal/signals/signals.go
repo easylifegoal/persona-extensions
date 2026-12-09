@@ -84,7 +84,8 @@ type Result struct {
 	Missing        []string        `json:"missing,omitempty"`
 	RefusedBatches int             `json:"refused_batches,omitempty"` // correction-judge batches refused by the model (split + skipped)
 	RefusedSkipped int             `json:"refused_skipped,omitempty"` // single correction candidates still refused after splitting
-	Refusals       []store.Refusal `json:"refusals,omitempty"`        // content-free refusal records for run.Refusals
+	SplitCalls     int             `json:"split_calls,omitempty"`     // total model calls made inside split trees on refusal/unreadable batches
+	Refusals       []store.Refusal `json:"refusals,omitempty"`        // content-free refusal/unreadable records for run.Refusals
 }
 
 // Run does a day: gather, ledger, screen, dig. Call it with the store's lock held.
@@ -161,6 +162,7 @@ type RefusedCandidate struct {
 	At         string   `json:"at"`
 	Models     []string `json:"models,omitempty"`
 	Reason     string   `json:"reason,omitempty"`
+	Cause      string   `json:"cause,omitempty"` // "" = refused; "unreadable" = truncated/unparseable reply
 	RecordedAt string   `json:"recorded_at"`
 }
 

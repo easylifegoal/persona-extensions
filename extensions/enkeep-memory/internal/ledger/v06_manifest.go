@@ -49,6 +49,7 @@ func lastUserVerdictRight(e *entry.Entry) bool {
 	return false
 }
 
+// Intentional raw-field heuristic for S6 backflow manifest classification, not applicability admission.
 func entryIsGlobal(e *entry.Entry) bool {
 	if len(e.Scopes) == 0 {
 		return true

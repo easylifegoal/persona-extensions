@@ -251,7 +251,7 @@ func TestExitAuditPerTurnApplicabilityMergeOffAndOn(t *testing.T) {
 	st, src := loadOfflineExitFixture(t, dir)
 
 	setApplicabilityMerge(t, overview.ApplicabilityMergeOff)
-	off := candidateLines(exitAuditCandidates(st, src, offlineExitToday, "en", memsrc.ResidentBytes, ""))
+	off := candidateLines(exitAuditCandidatesWithExtrasAndClaims(st, exitAuditExtrasWithClaims(st, src, offlineExitToday, "en", sharedClaimsInput{}, nil), offlineExitToday, memsrc.ResidentBytes, "", sharedClaimsInput{}))
 	wantOff := []string{
 		"lg-synth-frost | [界]Frost on the garden leaves is weather, not pests.",
 		"ov:guardrail:synthgh | [界]Do not mistake dormant greenhouse cuttings for dead twigs.",
@@ -270,7 +270,7 @@ func TestExitAuditPerTurnApplicabilityMergeOffAndOn(t *testing.T) {
 	}
 
 	setApplicabilityMerge(t, overview.ApplicabilityMergeOn)
-	on := candidateLines(exitAuditCandidates(st, src, offlineExitToday, "en", memsrc.ResidentBytes, ""))
+	on := candidateLines(exitAuditCandidatesWithExtrasAndClaims(st, exitAuditExtrasWithClaims(st, src, offlineExitToday, "en", sharedClaimsInput{}, nil), offlineExitToday, memsrc.ResidentBytes, "", sharedClaimsInput{}))
 	wantOn := []string{
 		"lg-synth-frost | [界]Frost on the garden leaves is weather, not pests.",
 		"ov:guardrail:synthgh | [界]Do not mistake dormant greenhouse cuttings for dead twigs.",

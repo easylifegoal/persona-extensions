@@ -34,6 +34,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
@@ -493,6 +494,68 @@ func EntryToSettleRecord(e *entry.Entry, res SlotResolution) settle.Record {
 	return rec
 }
 
+// EntryToSettleRecordWithClaimsSource projects e onto a settle.Record using a
+// pre-built ClaimsSource (carrying an O(1) ApplicabilityCorrectionIndex and
+// hot+cold entry lookup). When every claim group is excluded everywhere
+// (FoldForWire.NoSend), the on-mode record carries an exclusive end at today
+// so an excluded-everywhere entry never occupies a current core slot.
+func EntryToSettleRecordWithClaimsSource(
+	e *entry.Entry,
+	res SlotResolution,
+	today, claimsReadMode string,
+	src *exitline.ClaimsSource,
+) (rec settle.Record, vtMismatch bool) {
+	mode := NormalizeClaimsRead(claimsReadMode)
+	if mode == ClaimsReadOff || src == nil || !src.Active() {
+		return EntryToSettleRecord(e, res), false
+	}
+	legacy := EntryToSettleRecord(e, res)
+	reading, ownCorr := ReadStateEntryClaimsWithSource(src, e)
+	claimsVt, _, _ := settle.ClaimsEffectiveValidTime(reading, ownCorr, today)
+	noSend := settle.FoldForWire(reading, ownCorr, today, true).NoSend
+	if noSend && strings.TrimSpace(today) != "" {
+		claimsVt = &entry.ValidTime{T: strings.TrimSpace(today), P: entry.VTPrecDay}
+	}
+	vtMismatch = !validTimeBoundsEqual(e.Vt, claimsVt)
+	if mode == ClaimsReadShadow {
+		return legacy, vtMismatch
+	}
+	rec = legacy
+	rec.Vt = nil
+	if claimsVt != nil {
+		vt := *claimsVt
+		rec.Vt = &vt
+	}
+	if end := strings.TrimSpace(e.ValidTo); end != "" {
+		bound, prec := normalizeVTBound(end)
+		if bound == "" {
+			bound, prec = end, entry.VTPrecDay
+		}
+		if rec.Vt == nil {
+			rec.Vt = &entry.ValidTime{T: bound, P: prec}
+		} else if strings.TrimSpace(rec.Vt.T) == "" || bound < strings.TrimSpace(rec.Vt.T) {
+			rec.Vt.T = bound
+			if strings.TrimSpace(rec.Vt.P) == "" {
+				rec.Vt.P = prec
+			}
+		}
+	}
+	return rec, vtMismatch
+}
+
+func validTimeBoundsEqual(a, b *entry.ValidTime) bool {
+	var af, at, bf, bt string
+	if a != nil {
+		af = strings.TrimSpace(a.F)
+		at = strings.TrimSpace(a.T)
+	}
+	if b != nil {
+		bf = strings.TrimSpace(b.F)
+		bt = strings.TrimSpace(b.T)
+	}
+	return af == bf && at == bt
+}
+
 // SettleV2CurrentSnapshot is the legacy-pipeline incumbent used as the Old
 // side of the shadow diff. It is a deterministic proxy: the old pipeline has no
 // slot projection, so the incumbent is the highest-ranked live entry resolving
@@ -533,15 +596,17 @@ type SettleV2Totals struct {
 	W0Retired        int `json:"w0_retired,omitempty"`
 	SkippedUserOwned int `json:"skipped_user_owned,omitempty"`
 	CorrectionIssues int `json:"correction_issues,omitempty"`
+	ClaimsVtMismatch int `json:"claims_vt_mismatch,omitempty"`
 }
 
 // SettleV2Report is the structured ShadowReport for one daily pass.
 type SettleV2Report struct {
-	Mode   string               `json:"mode"`
-	AsOf   string               `json:"as_of"`
-	RanAt  string               `json:"ran_at"`
-	Slots  []SettleV2SlotReport `json:"slots"`
-	Totals SettleV2Totals       `json:"totals"`
+	Mode                string               `json:"mode"`
+	AsOf                string               `json:"as_of"`
+	RanAt               string               `json:"ran_at"`
+	Slots               []SettleV2SlotReport `json:"slots"`
+	Totals              SettleV2Totals       `json:"totals"`
+	ClaimsVtMismatchIDs []string             `json:"claims_vt_mismatch_ids,omitempty"`
 }
 
 type settleSlotGroup struct {
@@ -678,6 +743,20 @@ func (c *Curator) RunSettleV2(day string, run *store.Run) (*SettleV2Report, erro
 	}
 	rep.Totals.CorrectionIssues = corrIssues
 
+	claimsMode := c.Config().ClaimsReadMode()
+	var claimsSrc *exitline.ClaimsSource
+	if claimsMode != ClaimsReadOff {
+		loaded, issues, ok, lerr := store.LoadApplicabilityCorrectionsStrict(c.St.Dir)
+		if !ok {
+			cnt, stopped, reason := store.FormatApplicabilityLogIssues(issues, lerr)
+			c.logf("settle_v2: applicability-corrections.jsonl unreadable (issues=%d stopped=%t reason=%s); falling back to claims_read=off", cnt, stopped, reason)
+			claimsMode = ClaimsReadOff
+		} else {
+			corrIdx := settle.NewApplicabilityCorrectionIndex(loaded)
+			claimsSrc = BuildClaimsSource(c.St.S, ClaimsReadOn, loaded, corrIdx, true, nil, nil)
+		}
+	}
+
 	// Deterministic slot groups over the hot entry map (sorted IDs). Only
 	// currently-live entries are settlement candidates: Deleted entries,
 	// entries carrying a wrong verdict (pre-WP-1.4 counter-examples that may
@@ -712,7 +791,12 @@ func (c *Curator) RunSettleV2(day string, run *store.Run) (*SettleV2Report, erro
 			slotOrder = append(slotOrder, res.Slot)
 		}
 		g.entries = append(g.entries, e)
-		g.recs = append(g.recs, EntryToSettleRecord(e, res))
+		rec, vtMismatch := EntryToSettleRecordWithClaimsSource(e, res, day, claimsMode, claimsSrc)
+		if vtMismatch {
+			rep.Totals.ClaimsVtMismatch++
+			rep.ClaimsVtMismatchIDs = append(rep.ClaimsVtMismatchIDs, e.ID)
+		}
+		g.recs = append(g.recs, rec)
 	}
 	sort.Strings(slotOrder)
 
@@ -721,6 +805,7 @@ func (c *Curator) RunSettleV2(day string, run *store.Run) (*SettleV2Report, erro
 			run.Counts[key] += n
 		}
 	}
+	addCount("claims_read_settle_v2_vt_mismatch", rep.Totals.ClaimsVtMismatch)
 
 	for _, slot := range slotOrder {
 		g := groups[slot]

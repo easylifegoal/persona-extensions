@@ -654,6 +654,7 @@ func evidenceCount(es []*entry.Entry) int {
 const fewEvidence = 3
 
 // peopleCardInput builds a read-only people.Input from the current snapshot state.
+// Extension UI intentionally leaves ClaimsSource nil so the user always views all of their own data.
 func (a *app) peopleCardInput(st *store.State, today string) people.Input {
 	in := people.Input{
 		Entries:     st.Entries,
@@ -802,6 +803,7 @@ func (a *app) peopleTab(t tr, st *store.State, s page) ([]wire.Section, *wire.Se
 		}
 	}
 
+	// Intentionally unfiltered under claims_read=on: extension UI displays the user's own data.
 	in := a.peopleCardInput(st, today)
 	if loader := st.NewColdPersonLoader(); loader != nil {
 		defer loader.Close()
@@ -1176,6 +1178,7 @@ func (a *app) cardPage(t tr, st *store.State, s page, who string) *wire.View {
 	if today == "" && a.c != nil {
 		today = a.localDay()
 	}
+	// Intentionally unfiltered under claims_read=on: extension UI displays the user's own data.
 	in := a.peopleCardInput(st, today)
 	card := people.BuildCard(in, who)
 	persons := []string{who}

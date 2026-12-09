@@ -20,12 +20,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitaudit"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
 	exits "github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/export"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/people"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/profile"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
@@ -38,10 +41,6 @@ var ErrExitAuditFailed = errors.New("exit audit checks failed")
 // files are named by their path.
 const exitAuditPerTurn = "per_turn"
 
-// exitAuditGroupOf maps an entry id to its same-text group key: the one the
-// applicability import uses, so the audit reads the log as it was written.
-var exitAuditGroupOf = applicabilityImportGroupOf
-
 // exitAuditDefaultWireHubCaps is the default comma-separated Hub capability
 // list assumed by offline exit-audit wire evaluation.
 const exitAuditDefaultWireHubCaps = memsrc.HubCapMemoryApplicability + "," + memsrc.HubCapMemoryApplicabilityReincluded
@@ -49,6 +48,7 @@ const exitAuditDefaultWireHubCaps = memsrc.HubCapMemoryApplicability + "," + mem
 // exitAuditOpts are the command's options.
 type exitAuditOpts struct {
 	State         string
+	ClaimsRead    string
 	Today         string
 	Lang          string
 	ResidentBytes int
@@ -57,12 +57,13 @@ type exitAuditOpts struct {
 	WireHubCaps   string
 }
 
-// exitAuditCmd: enkeep-memory exit-audit -state <state dir|state.json> [-today YYYY-MM-DD] [-lang zh-Hans|en]
-// [-resident-bytes N] [-list legacy|core15] [-line-stats <file>] [-wire-hub-caps <caps|none>]
+// exitAuditCmd: enkeep-memory exit-audit -state <state dir|state.json> [-claims-read off|shadow|on] [-today YYYY-MM-DD]
+// [-lang zh-Hans|en] [-resident-bytes N] [-list legacy|core15] [-line-stats <file>] [-wire-hub-caps <caps|none>]
 func exitAuditCmd(args []string) error {
 	fs := flag.NewFlagSet("exit-audit", flag.ContinueOnError)
 	var o exitAuditOpts
 	fs.StringVar(&o.State, "state", "", "state directory containing state.json, or a state.json file (read only)")
+	fs.StringVar(&o.ClaimsRead, "claims-read", "", "claims reading mode: off, shadow, or on (default: on; overrides ENKEEP_CLAIMS_READ)")
 	fs.StringVar(&o.Today, "today", "", "as-of day YYYY-MM-DD (default: latest active day)")
 	fs.StringVar(&o.Lang, "lang", "zh-Hans", "language of the generated lines: zh-Hans or en")
 	fs.IntVar(&o.ResidentBytes, "resident-bytes", 0, "per-turn budget in bytes as configured on the hub (required with -list legacy; core15 defaults to its own total budget)")
@@ -86,6 +87,7 @@ func exitAuditCmd(args []string) error {
 	if err != nil {
 		return err
 	}
+	fmt.Fprintf(os.Stderr, "audited with claims_read=%s (source: %s)\n", rep.ClaimsRead, rep.ClaimsReadSource)
 	fmt.Println(string(b))
 	if !rep.Pass {
 		return ErrExitAuditFailed
@@ -126,9 +128,11 @@ var exitAuditNotSeen = []string{
 	"live_delta: the hub's in-session additions to the per-turn set",
 	"rulebook_dedupe: the hub's rulebook de-duplication",
 	"shared_tombstones: entries deleted through the hub's shared tombstones",
-	"main_space_names: the main conversation's configured space names",
+	"main_space_names: the main conversation's configured space names (live and offline share the default [\"main\"] until the hub advertises custom names)",
 	"todo_closed: to-do close days, for lines that end with a to-do",
 	"worker_handoff: what the hub hands a worker",
+	"history_lane_projection: history-lane entries carry no post-hoc applicability corrections and use legacy valid-time projection (tracked separately)",
+	"snapshot_memory_entries_path: offline audit reads state.json and compiles per-turn candidates via CompileResidentWithOptions (which keeps EvidenceIDs/CoveredIDs for backing-entry checks) rather than paging app.memoryPageCtx/HubPageWith on a live snapshot, so it does not cover HubPageWith wire filters (Pageable/idRe/non-active withholding/HubPoolMost), live profile summary, selfcard_atlas W2 surface, or overview_standing=single",
 }
 
 // exitAuditNotSeenLineStats is listed when the line formatter's counts are
@@ -147,22 +151,18 @@ func exitAuditNotSeenFor(stats *exitline.AuditStats, unifiedLine bool) []string 
 	return out
 }
 
-// exitAuditExtras assembles the shared offline per-turn extras once so both
-// per-turn candidate auditing and offline wire-applicability auditing read the
-// exact same projection.
-func exitAuditExtras(st *store.State, src offlineExitSources, today, lang string) []memsrc.Extra {
-	return offlineExitExtras(st, src, offlinePersonPortraits(st, nil, today, lang), today, ledger.DefaultPolicy())
+// exitAuditExtrasWithClaims assembles the shared offline per-turn extras once
+// so both per-turn candidate auditing and offline wire-applicability auditing
+// read the exact same projection.
+func exitAuditExtrasWithClaims(st *store.State, src offlineExitSources, today, lang string, claimsIn sharedClaimsInput, personAudit *people.ClaimsFilterAudit) []memsrc.Extra {
+	return offlineExitExtras(st, src, offlinePersonPortraitsWithClaims(st, nil, today, lang, claimsIn, personAudit), today, ledger.DefaultPolicy())
 }
 
-func exitAuditCandidatesWithExtras(st *store.State, extras []memsrc.Extra, today string, room int, mode string) []memsrc.Candidate {
-	cands, _ := memsrc.CompileResidentWithOptions(st, extras, room, memsrc.CompileOptions{AsOfDay: today, AllocMode: mode})
+// exitAuditCandidatesWithExtrasAndClaims compiles the per-turn list the audit
+// reads from the shared offline extras at the given room and list.
+func exitAuditCandidatesWithExtrasAndClaims(st *store.State, extras []memsrc.Extra, today string, room int, mode string, claimsIn sharedClaimsInput) []memsrc.Candidate {
+	cands, _ := memsrc.CompileResidentWithOptions(st, extras, room, newResidentCompileOptions(today, mode, claimsIn))
 	return cands
-}
-
-// exitAuditCandidates compiles the per-turn list the audit reads: the
-// extras every offline command shares, at the given room and list.
-func exitAuditCandidates(st *store.State, src offlineExitSources, today, lang string, room int, mode string) []memsrc.Candidate {
-	return exitAuditCandidatesWithExtras(st, exitAuditExtras(st, src, today, lang), today, room, mode)
 }
 
 // parseExitAuditWireHubCaps parses -wire-hub-caps into a canonical capability
@@ -210,67 +210,79 @@ var exitAuditWireHubPage = func(st *store.State, extras []memsrc.Extra, p memsrc
 // exitAuditWireApplicability recomputes wire-applicability omission, degradation,
 // and fold self-check violation counts offline through the exact same
 // memsrc.HubPageWith wire-boundary function used on the service path, reusing
-// the shared offline extras, the applicability correction log, and the assumed
-// Hub capability list.
-func exitAuditWireApplicability(st *store.State, extras []memsrc.Extra, today string, room int, mode string, log []settle.ApplicabilityLogEvent, groupOf func(string) string, hubCaps []string) (*exitaudit.WireAssumptions, *memsrc.WireApplicabilityAudit) {
+// the shared offline extras, the shared claims input constructor, and the
+// assumed Hub capability list.
+func exitAuditWireApplicability(st *store.State, extras []memsrc.Extra, today string, room int, mode string, claimsIn sharedClaimsInput, hubCaps []string) (*exitaudit.WireAssumptions, *memsrc.WireApplicabilityAudit) {
 	if !memsrc.HubSupportsWireApplicability(hubCaps) {
 		assumptions, audit, _ := exitaudit.ResolveWireEvaluation(hubCaps, nil, nil)
 		return assumptions, audit
 	}
 	hubReincluded := memsrc.HubSupportsWireReincluded(hubCaps)
-	selectCorrs := func(id string) []settle.ClaimsCorrection {
-		sel, _ := settle.SelectApplicabilityCorrections(log, id, groupOf)
-		if len(sel) == 0 {
-			return nil
-		}
-		out := make([]settle.ClaimsCorrection, 0, len(sel))
-		for _, c := range sel {
-			out = append(out, settle.ClaimsCorrection{Event: c, Reading: !c.DirectUser})
-		}
-		return out
+	wireBase := memsrc.WireReadingBase{
+		KnownProjects:  claimsIn.Base.KnownProjects,
+		MainSpaceNames: claimsIn.Base.MainSpaceNames,
+		TodoClosed:     claimsIn.Base.TodoClosed,
 	}
-	reader := func(_ *exitline.ClaimsSource, id string, backing []*entry.Entry, base settle.ClaimsContext) exitline.ResolvedReading {
-		var corrs []settle.ClaimsCorrection
-		if len(backing) == 1 && backing[0] != nil {
-			corrs = selectCorrs(backing[0].ID)
-			if id != "" && id != backing[0].ID {
-				seen := make(map[string]bool, len(corrs))
-				for _, c := range corrs {
-					if c.Event.ID != "" {
-						seen[c.Event.ID] = true
-					}
-				}
-				for _, c := range selectCorrs(id) {
-					if c.Event.ID != "" && seen[c.Event.ID] {
-						continue
-					}
-					corrs = append(corrs, c)
-				}
-			}
-		} else {
-			corrs = selectCorrs(id)
-		}
-		ctx := base
-		ctx.Corrections = corrs
-		return exitline.ResolvedReading{
-			Reading:             exitline.ReadingFromEntries(id, backing, ctx),
-			Corrections:         corrs,
-			PerEntryCorrections: true,
-		}
-	}
-	_, counts, err := exitAuditWireHubPage(st, extras, memsrc.Params{
+	params := memsrc.Params{
 		Contribution:      memorySourceID,
 		Limit:             1,
 		ResidentBytes:     room,
 		AsOfDay:           today,
 		StandingProfile:   mode,
+		ClaimsSource:      claimsIn.Source,
 		WireApplicability: true,
 		WireHubReincluded: hubReincluded,
-		WireBase: memsrc.WireReadingBase{
-			KnownProjects: exitAuditKnownProjects(st),
-		},
-		WireReader: reader,
-	})
+		WireBase:          wireBase,
+		WireSource:        claimsIn.Source,
+	}
+	if claimsIn.Mode != curate.ClaimsReadOn && !claimsIn.CorrectionsUnreadable {
+		// When claims_read is off or shadow and the correction log read
+		// cleanly, ReadingFromEntriesResolved keeps PerEntryCorrections=false
+		// on the live path; the offline wire audit still exercises the fold
+		// boundary using the loaded correction log. When the correction log is
+		// unreadable/incomplete, fail closed and withhold wire triples.
+		corrIdx := claimsIn.CorrectionsIndex
+		if corrIdx == nil && len(claimsIn.Corrections) > 0 {
+			corrIdx = settle.NewApplicabilityCorrectionIndex(claimsIn.Corrections)
+		}
+		groupOf := settle.DefaultCorrectionGroupID
+		if claimsIn.Source != nil && claimsIn.Source.GroupOf != nil {
+			groupOf = claimsIn.Source.GroupOf
+		}
+		selectCorrs := func(id string) []settle.ClaimsCorrection {
+			return corrIdx.Select(id, groupOf)
+		}
+		params.WireReader = func(_ *exitline.ClaimsSource, id string, backing []*entry.Entry, base settle.ClaimsContext) exitline.ResolvedReading {
+			var corrs []settle.ClaimsCorrection
+			if len(backing) == 1 && backing[0] != nil {
+				corrs = selectCorrs(backing[0].ID)
+				if id != "" && id != backing[0].ID {
+					seen := make(map[string]bool, len(corrs))
+					for _, c := range corrs {
+						if c.Event.ID != "" {
+							seen[c.Event.ID] = true
+						}
+					}
+					for _, c := range selectCorrs(id) {
+						if c.Event.ID != "" && seen[c.Event.ID] {
+							continue
+						}
+						corrs = append(corrs, c)
+					}
+				}
+			} else {
+				corrs = selectCorrs(id)
+			}
+			ctx := base
+			ctx.Corrections = corrs
+			return exitline.ResolvedReading{
+				Reading:             exitline.ReadingFromEntries(id, backing, ctx),
+				Corrections:         corrs,
+				PerEntryCorrections: true,
+			}
+		}
+	}
+	_, counts, err := exitAuditWireHubPage(st, extras, params)
 	assumptions, audit, _ := exitaudit.ResolveWireEvaluation(hubCaps, counts.WireAudit, err)
 	return assumptions, audit
 }
@@ -287,6 +299,10 @@ func runExitAudit(o exitAuditOpts) (*exitaudit.Report, error) {
 		return nil, err
 	}
 	wireHubCaps, err := parseExitAuditWireHubCaps(o.WireHubCaps)
+	if err != nil {
+		return nil, err
+	}
+	claimsRead, claimsReadSource, err := resolveOfflineClaimsReadFlag(o.ClaimsRead, curate.ClaimsReadOn)
 	if err != nil {
 		return nil, err
 	}
@@ -322,53 +338,160 @@ func runExitAudit(o exitAuditOpts) (*exitaudit.Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	extras := exitAuditExtras(st, src, today, lang)
-	cands := exitAuditCandidatesWithExtras(st, extras, today, room, mode)
-
-	log, issues, err := store.LoadApplicabilityCorrections(dir)
-	if err != nil {
-		return nil, fmt.Errorf("read applicability corrections: %w", err)
+	claimsIn := buildSharedClaimsInput(st, dir, claimsRead, nil, nil, true)
+	if claimsIn.CorrectionsErr != nil {
+		return nil, fmt.Errorf("read applicability corrections: %w", claimsIn.CorrectionsErr)
 	}
-	files, skipped, err := exitAuditFiles(st, today, lang)
+	log, issues := claimsIn.Corrections, claimsIn.CorrectionsIssues
+	var personAudit people.ClaimsFilterAudit
+	extras := exitAuditExtrasWithClaims(st, src, today, lang, claimsIn, &personAudit)
+	cands := exitAuditCandidatesWithExtrasAndClaims(st, extras, today, room, mode, claimsIn)
+	files, skipped, err := exitAuditFilesWithClaims(st, today, lang, claimsIn)
 	if err != nil {
 		return nil, err
 	}
 	entries := exitAuditEntries(st, cands, files, log)
-	wireAssumptions, wireAudit := exitAuditWireApplicability(st, extras, today, room, mode, log, exitAuditGroupOf, wireHubCaps)
+	wireAssumptions, wireAudit := exitAuditWireApplicability(st, extras, today, room, mode, claimsIn, wireHubCaps)
 	facts := settle.SessionFacts{
 		Place:            settle.Place{System: settle.SystemPersona},
 		MainConversation: true,
 		Actor:            settle.ActorMain,
 		Now:              today,
 	}
-	perTurn := exitaudit.Exit{Name: exitAuditPerTurn, Facts: facts, Room: room, Lines: exitAuditLines(cands, entries)}
+	perTurn := exitaudit.Exit{Name: exitAuditPerTurn, Facts: facts, Room: room, Lines: exitAuditLinesWithSources(cands, entries, src)}
 	list := mode
 	if list == "" {
 		list = memsrc.StandingProfileLegacy
 	}
+	var claimsAudit *exitaudit.ClaimsAuditReport
+	switch {
+	case claimsRead == curate.ClaimsReadOff:
+		claimsAudit = &exitaudit.ClaimsAuditReport{
+			Status: exitaudit.ClaimsAuditStatusNotApplicable,
+			Reason: "claims_read=" + curate.ClaimsReadOff,
+		}
+	case claimsIn.CorrectionsUnreadable:
+		if claimsRead == curate.ClaimsReadShadow {
+			claimsAudit = &exitaudit.ClaimsAuditReport{
+				Status: exitaudit.ClaimsAuditStatusNotApplicable,
+				Reason: "claims_read=" + curate.ClaimsReadShadow,
+			}
+		} else {
+			claimsAudit = &exitaudit.ClaimsAuditReport{
+				Status: exitaudit.ClaimsAuditStatusError,
+				Reason: exitaudit.CheckLogUnreadable,
+			}
+		}
+	default:
+		sum := curate.AuditClaimsState(st, log, curate.ClaimsAuditOptions{
+			Now:            today,
+			MainSpaceNames: claimsIn.Base.MainSpaceNames,
+			GroupOf:        claimsIn.Source.GroupOf,
+		})
+		auditSrc := claimsIn.Source
+		auditClaimsIn := claimsIn
+		status := exitaudit.ClaimsAuditStatusEvaluated
+		reason := ""
+		if claimsRead == curate.ClaimsReadShadow {
+			status = exitaudit.ClaimsAuditStatusNotApplicable
+			reason = "claims_read=" + curate.ClaimsReadShadow
+			// Under shadow, evaluate wire-unavailable, synthesis, and person-card
+			// exclusion counts read-only against an on-mode ClaimsSource without
+			// altering the byte-identical shadow exits above.
+			shadowOn := buildSharedClaimsInputFromLog(st, curate.ClaimsReadOn, log, claimsIn.Base.MainSpaceNames, claimsIn.Base.TodoClosed)
+			auditSrc = shadowOn.Source
+			auditClaimsIn = shadowOn
+			var shadowPersonAudit people.ClaimsFilterAudit
+			_ = offlinePersonPortraitsWithClaims(st, nil, today, lang, shadowOn, &shadowPersonAudit)
+			personAudit = shadowPersonAudit
+		}
+		wuTotal, wuByReason, wuIDs := memsrc.AuditWireUnavailableDrops(st, extras, today, auditSrc)
+		prof, err := profile.Load(dir)
+		if err != nil {
+			return nil, fmt.Errorf("load profile: %w", err)
+		}
+		synthAudit := memsrc.AuditSynthesisDrops(st, prof, extras, today, auditSrc)
+		var selfCardSynthAudit exitline.SynthesisFilterAudit
+		_ = w2SlotInputsFromStateWithSharedClaims(st, dir, today, auditClaimsIn, &selfCardSynthAudit)
+		synthAudit.Merge(&selfCardSynthAudit)
+		synthAudit.Merge(&exitline.SynthesisFilterAudit{
+			Total:       personAudit.Total,
+			ByReason:    personAudit.ByReason,
+			ExcludedIDs: personAudit.ExcludedIDs,
+		})
+		claimsAudit = &exitaudit.ClaimsAuditReport{
+			Status:                              status,
+			Reason:                              reason,
+			TotalLiveEntries:                    sum.TotalLiveEntries,
+			HubSystemMismatch:                   sum.HubSystemMismatch,
+			FoldInexactCount:                    sum.FoldInexactCount,
+			FoldInexactByReason:                 sum.FoldInexactByReason,
+			UserExclusionsOver32Count:           sum.UserExclusionsOver32Count,
+			UserExclusionsOver32IDs:             sum.UserExclusionsOver32IDs,
+			NoSendCount:                         sum.NoSendCount,
+			NoSendIDs:                           sum.NoSendIDs,
+			GroupsOver16Count:                   sum.GroupsOver16Count,
+			GroupsOver16IDs:                     sum.GroupsOver16IDs,
+			VersionOrSeenMismatchCount:          sum.VersionOrSeenMismatchCount,
+			VersionOrSeenMismatchIDs:            sum.VersionOrSeenMismatchIDs,
+			RejectedClaimsCount:                 sum.RejectedClaimsCount,
+			RejectedClaimsIDs:                   sum.RejectedClaimsIDs,
+			MalformedGroupsCount:                sum.MalformedGroupsCount,
+			MalformedGroupsIDs:                  sum.MalformedGroupsIDs,
+			FallbackByReason:                    sum.FallbackByReason,
+			MemberExclusionFoldDiffCount:        sum.MemberExclusionFoldDiffCount,
+			MemberExclusionFoldDiffIDs:          sum.MemberExclusionFoldDiffIDs,
+			MemberWidensDropped:                 sum.MemberWidensDropped,
+			LegacyMainSpaceExclusionMissedCount: sum.LegacyMainSpaceExclusionMissedCount,
+			LegacyMainSpaceExclusionMissedIDs:   sum.LegacyMainSpaceExclusionMissedIDs,
+			ShownDiffCount:                      sum.ShownDiffCount,
+			ShownDiffIDs:                        sum.ShownDiffIDs,
+			CiteDiffCount:                       sum.CiteDiffCount,
+			CiteDiffIDs:                         sum.CiteDiffIDs,
+			SettleV2VtMismatchCount:             sum.SettleV2VtMismatchCount,
+			SettleV2VtMismatchIDs:               sum.SettleV2VtMismatchIDs,
+			UserPartialExclusionCount:           sum.UserPartialExclusionCount,
+			UserPartialExclusionByReason:        sum.UserPartialExclusionByReason,
+			UserPartialExclusionIDs:             sum.UserPartialExclusionIDs,
+			PersonCardFilteredCount:             personAudit.Total,
+			PersonCardFilteredByReason:          personAudit.ByReason,
+			PersonCardFilteredIDs:               personAudit.ExcludedIDs,
+			SynthesisFilteredCount:              synthAudit.Total,
+			SynthesisFilteredByReason:           synthAudit.ByReason,
+			SynthesisFilteredIDs:                synthAudit.ExcludedIDs,
+			WireUnavailableFilteredCount:        wuTotal,
+			WireUnavailableFilteredByReason:     wuByReason,
+			WireUnavailableFilteredIDs:          wuIDs,
+		}
+	}
 	rep := exitaudit.Run(exitaudit.Input{
-		Today:           today,
-		Exits:           append([]exitaudit.Exit{perTurn}, files...),
-		Entries:         entries,
-		Base:            settle.ClaimsContext{KnownProjects: exitAuditKnownProjects(st)},
-		Log:             log,
-		LogIssues:       issues,
-		GroupOf:         exitAuditGroupOf,
-		LineStats:       stats,
-		Skipped:         skipped,
-		PerTurn:         exitaudit.PerTurn{List: list, Room: room},
-		NotSeen:         exitAuditNotSeenFor(stats, false),
-		WireAssumptions: wireAssumptions,
-		WireAudit:       wireAudit,
+		Today:            today,
+		Exits:            append([]exitaudit.Exit{perTurn}, files...),
+		Entries:          entries,
+		Base:             claimsIn.Base,
+		Log:              log,
+		LogIssues:        issues,
+		GroupOf:          claimsIn.Source.GroupOf,
+		LineStats:        stats,
+		Skipped:          skipped,
+		PerTurn:          exitaudit.PerTurn{List: list, Room: room},
+		NotSeen:          exitAuditNotSeenFor(stats, false),
+		ClaimsRead:       claimsIn.Mode,
+		ClaimsReadSource: claimsReadSource,
+		ClaimsAudit:      claimsAudit,
+		WireAssumptions:  wireAssumptions,
+		WireAudit:        wireAudit,
 	})
+	rep.ClaimsRead = claimsRead
+	rep.ClaimsReadSource = claimsReadSource
 	return &rep, nil
 }
 
-// exitAuditFiles are the exit files a compile would write now (Preview:
-// nothing is written and no model is called), each with the session it
-// serves: the assistant's instructions and context in the main conversation,
+// exitAuditFilesWithClaims are the exit files a compile would write now
+// (Preview: nothing is written and no model is called), each with the session
+// it serves: the assistant's instructions and context in the main conversation,
 // a project's block in that project, the skills at no known place.
-func exitAuditFiles(st *store.State, today, lang string) ([]exitaudit.Exit, []exitaudit.Skipped, error) {
+func exitAuditFilesWithClaims(st *store.State, today, lang string, claimsIn sharedClaimsInput) ([]exitaudit.Exit, []exitaudit.Skipped, error) {
 	var projects []entry.KBProject
 	if st.Exits != nil {
 		projects = st.Exits.Projects
@@ -378,7 +501,14 @@ func exitAuditFiles(st *store.State, today, lang string) ([]exitaudit.Exit, []ex
 		return nil, nil, fmt.Errorf("-today %q: %w", today, err)
 	}
 	at = at.Add(12 * time.Hour)
-	files, err := exits.Preview(context.Background(), st, exits.Options{Lang: lang, Loc: time.Local, Now: func() time.Time { return at }, Projects: projects})
+	files, err := exits.Preview(context.Background(), st, exits.Options{
+		Lang:         lang,
+		Loc:          time.Local,
+		Now:          func() time.Time { return at },
+		Projects:     projects,
+		ClaimsSource: claimsIn.Source,
+		ClaimsBase:   claimsIn.Base,
+	})
 	if errors.Is(err, exits.ErrPreviewPending) {
 		return nil, []exitaudit.Skipped{{Name: "exit_files", Why: err.Error()}}, nil
 	}
@@ -464,37 +594,80 @@ func exitAuditEntries(st *store.State, cands []memsrc.Candidate, files []exitaud
 }
 
 // exitAuditKnownProjects are the knowledge-base projects' ids, names and
-// aliases: the project names an entry's scope may resolve to.
+// aliases: the project names an entry's scope may resolve to, delegated to the
+// single shared stateKnownProjects projection used by live production paths too.
 func exitAuditKnownProjects(st *store.State) []string {
-	if st.Exits == nil {
-		return nil
-	}
-	var out []string
-	for _, p := range st.Exits.Projects {
-		for _, n := range append([]string{p.ID, p.Name}, p.Aliases...) {
-			if n = strings.TrimSpace(n); n != "" {
-				out = append(out, n)
-			}
-		}
-	}
-	return out
+	return stateKnownProjects(st)
 }
 
-// exitAuditLines turns the compiled candidates into exit lines: a candidate
-// that is a curated entry rests on itself, any other on the entries it
-// names as evidence or covers.
-func exitAuditLines(cands []memsrc.Candidate, entries map[string]*entry.Entry) []exitaudit.Line {
+// exitAuditLinesWithSources derives each line's contract-side Entries
+// independently from the overview/ledger/portrait state sidecars (without
+// flattening class members) and records what the exit itself carried in
+// ExitEntries so members_contract_mismatch genuinely tests exit vs contract.
+func exitAuditLinesWithSources(cands []memsrc.Candidate, entries map[string]*entry.Entry, src offlineExitSources) []exitaudit.Line {
 	lines := make([]exitaudit.Line, 0, len(cands))
 	for _, c := range cands {
+		id := strings.TrimSpace(c.ID)
 		l := exitaudit.Line{ID: c.ID, Text: c.Text}
-		if entries[strings.TrimSpace(c.ID)] != nil {
-			l.Entries = []string{strings.TrimSpace(c.ID)}
+		if entries[id] != nil {
+			l.Entries = []string{id}
 		} else {
-			l.Entries = append(append([]string{}, c.EvidenceIDs...), c.CoveredIDs...)
+			ind := independentLineEntries(id, src)
+			if len(ind) > 0 {
+				l.Entries = ind
+			} else if len(c.ReadingIDs) > 0 {
+				l.Entries = append([]string{}, c.ReadingIDs...)
+			} else {
+				l.Entries = append(append([]string{}, c.EvidenceIDs...), c.CoveredIDs...)
+			}
+			if len(c.ReadingIDs) > 0 {
+				l.ExitEntries = append([]string{}, c.ReadingIDs...)
+			} else {
+				l.ExitEntries = append(append([]string{}, c.EvidenceIDs...), c.CoveredIDs...)
+			}
 		}
 		lines = append(lines, l)
 	}
 	return lines
+}
+
+func independentLineEntries(id string, src offlineExitSources) []string {
+	if src.Overview != nil {
+		if p := src.Overview.Patterns[id]; p != nil {
+			out := make([]string, 0, len(p.EvidenceIDs)+len(p.CoveredIDs))
+			seen := map[string]bool{}
+			for _, list := range [][]string{p.EvidenceIDs, p.CoveredIDs} {
+				for _, eid := range list {
+					eid = strings.TrimSpace(eid)
+					if eid == "" || seen[eid] {
+						continue
+					}
+					seen[eid] = true
+					out = append(out, eid)
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+	if src.Ledger != nil {
+		if r := src.Ledger.Rules[id]; r != nil {
+			if base := r.BaseEvidenceIDs(); len(base) > 0 {
+				return base
+			}
+		}
+	}
+	if src.Portrait != nil {
+		for _, sec := range src.Portrait.Sections {
+			for _, cl := range sec.Claims {
+				if strings.TrimSpace(cl.ID) == id && len(cl.EvidenceIDs) > 0 {
+					return append([]string{}, cl.EvidenceIDs...)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // loadExitAuditLineStats reads the line formatter's counts. A bare null,

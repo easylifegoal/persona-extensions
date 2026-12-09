@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 )
@@ -38,7 +39,7 @@ func TestApplicabilityMergeOnWeeklyPromotesNewPatternThatPassesTheGate(t *testin
 	if p == nil {
 		t.Fatal("pilot pattern not synthesized")
 	}
-	if sg, _, _ := evaluateScopedGate(st, p, ""); sg != "" {
+	if sg, _, _ := evaluateScopedGateWithClaims(st, p, "", curate.ClaimsReadOff, nil); sg != "" {
 		t.Fatalf("fixture pilot does not pass the tightened gate: %s", sg)
 	}
 	if !p.Used() {
@@ -93,7 +94,7 @@ func TestApplicabilityMergeSameTextSiblingSourcesAreTheUnionOfKeys(t *testing.T)
 		t.Fatalf("one evidence line on two siblings: sources = %d, want 1", n)
 	}
 	p := &Pattern{ID: "ov:sib", Facet: string(entry.Interaction), Kind: KindContract, EvidenceIDs: []string{"cx", "cx-ap1"}}
-	if g, _, _ := evaluateScopedGate(st, p, ""); g != "" {
+	if g, _, _ := evaluateScopedGateWithClaims(st, p, "", curate.ClaimsReadOff, nil); g != "" {
 		t.Fatalf("cross-scene sibling contract gate = %q, want pass (splitting must not decide the gate)", g)
 	}
 }
@@ -383,7 +384,7 @@ func TestApplicabilityMergeMarkWrongRoundTripLegacyOnlyPattern(t *testing.T) {
 		if p.Lifecycle != Core {
 			t.Fatalf("%s: legacy gate does not keep the user-owned contract: %+v", mode, p)
 		}
-		if sg, _, _ := evaluateScopedGate(st, p, ""); sg == "" {
+		if sg, _, _ := evaluateScopedGateWithClaims(st, p, "", curate.ClaimsReadOff, nil); sg == "" {
 			t.Fatalf("%s: fixture passes the tightened gate; it must be a legacy-only pattern", mode)
 		}
 		u.Verdicts = append(u.Verdicts, entry.Verdict{Mark: "wrong", By: "user"})

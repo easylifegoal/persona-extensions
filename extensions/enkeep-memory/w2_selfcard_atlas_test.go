@@ -81,7 +81,7 @@ func w2CheckByName(rep *memsrc.ExitGateReport, id string) *memsrc.GateCheck {
 
 func TestExitGateCLIHappyPath(t *testing.T) {
 	dir := w2CLIStateDir(t, true)
-	rep, err := runExitGate(dir, "en", "2026-12-05")
+	rep, err := runExitGateWithClaims(dir, "", "en", "2026-12-05")
 	if err != nil {
 		t.Fatalf("runExitGate: %v", err)
 	}
@@ -111,7 +111,7 @@ func TestExitGateCLIHappyPath(t *testing.T) {
 		t.Fatalf("exitGateCmd happy path: %v", err)
 	}
 	// A direct state.json file path is accepted as well.
-	if _, err := runExitGate(filepath.Join(dir, "state.json"), "en", "2026-12-05"); err != nil {
+	if _, err := runExitGateWithClaims(filepath.Join(dir, "state.json"), "", "en", "2026-12-05"); err != nil {
 		t.Fatalf("runExitGate on state.json file: %v", err)
 	}
 }
@@ -124,7 +124,7 @@ func TestExitGateCLIHappyPath(t *testing.T) {
 // memsrc package TestExitGateFailureChecks.
 func TestExitGateCLIEmptyQualGetsFallback(t *testing.T) {
 	dir := w2CLIStateDir(t, false)
-	rep, err := runExitGate(dir, "en", "2026-12-05")
+	rep, err := runExitGateWithClaims(dir, "", "en", "2026-12-05")
 	if err != nil {
 		t.Fatalf("runExitGate: %v", err)
 	}
@@ -343,7 +343,7 @@ func TestSelfcardAtlasOnFreezeReuseAndCorrectionBreak(t *testing.T) {
 	nameLine3 := w23["w2:selfcard:identity.name"]
 	if !strings.Contains(nameLine3, "Theta Fixturely-Stubbe") {
 		day := a.serviceAsOfDay()
-		for _, in := range w2SlotInputsFromState(st.S, st.Dir, day) {
+		for _, in := range w2SlotInputsFromStateWithSharedClaims(st.S, st.Dir, day, sharedClaimsInput{Mode: curate.ClaimsReadOff}, nil) {
 			if in.Spec.Slot == "identity.name" {
 				t.Logf("identity.name decision: current=%+v dropped=%+v disputed=%+v",
 					in.Decision.Current, in.Decision.Dropped, in.Decision.Disputed)
@@ -404,7 +404,7 @@ func TestW2SlotProjectionCorrectionReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	inputs := w2SlotInputsFromState(st.S, dir, "2026-12-05")
+	inputs := w2SlotInputsFromStateWithSharedClaims(st.S, dir, "2026-12-05", sharedClaimsInput{Mode: curate.ClaimsReadOff}, nil)
 	var nameIn memsrc.SelfCardSlotInput
 	found := false
 	for _, in := range inputs {

@@ -5,12 +5,15 @@ import (
 	"sort"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
-// RefreshOptions controls applicability_merge handling during RefreshWithOptions.
+// RefreshOptions controls applicability_merge and claims_read handling during
+// RefreshWithOptions.
 type RefreshOptions struct {
 	ApplicabilityMerge string
+	ClaimsRead         string
 	// StateDir receives the periodic sidecars (on) and the shadow snapshot
 	// (shadow); empty writes nothing.
 	StateDir string
@@ -36,6 +39,7 @@ func Refresh(st *store.State, s *State, now time.Time) bool {
 // environment runs as shadow; on is reached only by passing the constant.
 func RefreshWithOptions(st *store.State, s *State, now time.Time, opts RefreshOptions) bool {
 	mode := resolveApplicabilityMerge(opts.ApplicabilityMerge)
+	claimsMode := resolveClaimsRead(opts.ClaimsRead)
 	if mode == ApplicabilityMergeOn {
 		return refreshScoped(st, s, now, opts)
 	}
@@ -43,6 +47,8 @@ func RefreshWithOptions(st *store.State, s *State, now time.Time, opts RefreshOp
 	var sx *overviewShadow
 	if mode == ApplicabilityMergeShadow {
 		startUsed, sx = usedSet(s), newOverviewShadow(s)
+	} else if claimsMode != curate.ClaimsReadOff {
+		startUsed = usedSet(s)
 	}
 	changed := false
 	var dead []string
@@ -82,10 +88,13 @@ func RefreshWithOptions(st *store.State, s *State, now time.Time, opts RefreshOp
 	if changed {
 		s.Refreshed = stamp(now)
 	}
-	if sx != nil {
-		snap := shadowSnapshot(st, s, startUsed, sx, "overview_refresh", "", stamp(now), "")
-		if err := writeOverviewShadow(opts.StateDir, snap, true); err != nil && opts.Logf != nil {
-			opts.Logf("enkeep-memory: overview: shadow snapshot: %v", err)
+	if sx != nil || claimsMode != curate.ClaimsReadOff {
+		effClaims, claimsSrc := loadOverviewClaimsSource(st, opts.StateDir, claimsMode, opts.Logf)
+		if sx != nil || effClaims != curate.ClaimsReadOff {
+			snap := shadowSnapshotWithClaims(st, s, startUsed, sx, "overview_refresh", "", stamp(now), "", mode, effClaims, claimsSrc)
+			if err := writeOverviewShadow(opts.StateDir, snap, true); err != nil && opts.Logf != nil {
+				opts.Logf("enkeep-memory: overview: shadow snapshot: %v", err)
+			}
 		}
 	}
 	return changed
@@ -98,7 +107,12 @@ func RefreshWithOptions(st *store.State, s *State, now time.Time, opts RefreshOp
 // before gone; they are never promoted here (the weekly and monthly
 // counter-example review does that) and get no suggestion.
 func refreshScoped(st *store.State, s *State, now time.Time, opts RefreshOptions) bool {
-	r := &Runner{StateDir: opts.StateDir, Logf: opts.Logf, ApplicabilityMerge: ApplicabilityMergeOn}
+	r := &Runner{StateDir: opts.StateDir, Logf: opts.Logf, ApplicabilityMerge: ApplicabilityMergeOn, ClaimsRead: opts.ClaimsRead}
+	claimsMode, claimsSrc := loadOverviewClaimsSource(st, opts.StateDir, r.claimsReadMode(), opts.Logf)
+	var startUsed map[string]bool
+	if claimsMode != curate.ClaimsReadOff {
+		startUsed = usedSet(s)
+	}
 	day := stampDay(now)
 	changed := false
 	var dead []string
@@ -128,7 +142,7 @@ func refreshScoped(st *store.State, s *State, now time.Time, opts RefreshOptions
 				p.Lifecycle, p.Withdrawn, p.Reason = p.Withdrawn, "", "evidence restored"
 			}
 			if p.Lifecycle != Retired {
-				sg, t, live := evaluateScopedGate(st, p, "")
+				sg, t, live := evaluateScopedGateWithClaims(st, p, "", claimsMode, claimsSrc)
 				switch {
 				case p.Used() && sg != "":
 					r.emit(nil, "refresh", st, periodicEmit{Pass: "overview_refresh", Period: day, Day: day, TargetID: p.ID,
@@ -151,7 +165,7 @@ func refreshScoped(st *store.State, s *State, now time.Time, opts RefreshOptions
 			// A candidate is only recounted and retired here: as in the legacy
 			// refresh, promotion is left to the counter-example review of the
 			// weekly and monthly passes.
-			recountScoped(st, p, "")
+			recountScopedWithClaims(st, p, "", claimsMode, claimsSrc)
 			if gone(st, p) {
 				p.Lifecycle, p.Reason = Retired, "its evidence is gone"
 			}
@@ -167,6 +181,12 @@ func refreshScoped(st *store.State, s *State, now time.Time, opts RefreshOptions
 	}
 	if changed {
 		s.Refreshed = stamp(now)
+	}
+	if claimsMode != curate.ClaimsReadOff {
+		snap := shadowSnapshotWithClaims(st, s, startUsed, nil, "overview_refresh", "", stamp(now), "", ApplicabilityMergeOn, claimsMode, claimsSrc)
+		if err := writeOverviewShadow(opts.StateDir, snap, true); err != nil && opts.Logf != nil {
+			opts.Logf("enkeep-memory: overview: shadow snapshot: %v", err)
+		}
 	}
 	return changed
 }

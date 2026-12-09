@@ -35,6 +35,21 @@ const ApplicabilityLogIDPrefix = "ac-"
 // a short why, never a copy of anyone's words.
 const MaxApplicabilityReasonRunes = 120
 
+// MaxApplicabilityLogLineBytes is the shared upper bound enforced by both the
+// writer (EncodeApplicabilityLogEvent) and the reader (DecodeApplicabilityLog)
+// so every line the writer admits can be read back without hitting a scanner
+// limit.
+const MaxApplicabilityLogLineBytes = 1 << 20
+
+// DefaultCorrectionGroupID is the single canonical group-key mapping shared by
+// applicability-correction writers and readers across exits, offline CLIs,
+// retirement, slot settlement, overview promotion, and offline audits. It trims
+// outer whitespace and keeps each entry's own ID intact (split siblings such as
+// "<id>-ap2" keep their own group ID).
+func DefaultCorrectionGroupID(id string) string {
+	return strings.TrimSpace(id)
+}
+
 // ApplicabilityLogBy is the grade of who recorded an event.
 type ApplicabilityLogBy string
 
@@ -407,12 +422,17 @@ func ValidateApplicabilityLogAppend(ev ApplicabilityLogEvent) string {
 
 // EncodeApplicabilityLogEvent writes one event as a single compact JSON line
 // followed by '\n'. Encoding the same event twice yields identical bytes.
+// Lines exceeding MaxApplicabilityLogLineBytes are rejected so every written
+// line stays within DecodeApplicabilityLog's line limit.
 func EncodeApplicabilityLogEvent(w io.Writer, ev ApplicabilityLogEvent) error {
 	b, err := json.Marshal(ev)
 	if err != nil {
 		return fmt.Errorf("encode applicability correction %q: %w", ev.ID, err)
 	}
 	b = append(b, '\n')
+	if len(b) > MaxApplicabilityLogLineBytes {
+		return fmt.Errorf("encode applicability correction %q: line exceeds %d bytes (got %d)", ev.ID, MaxApplicabilityLogLineBytes, len(b))
+	}
 	if _, err := w.Write(b); err != nil {
 		return fmt.Errorf("write applicability correction %q: %w", ev.ID, err)
 	}
@@ -427,7 +447,7 @@ func DecodeApplicabilityLog(r io.Reader) ([]ApplicabilityLogEvent, []Applicabili
 	events := make([]ApplicabilityLogEvent, 0)
 	issues := make([]ApplicabilityLogIssue, 0)
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	scanner.Buffer(make([]byte, 0, 64*1024), MaxApplicabilityLogLineBytes)
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++
@@ -520,6 +540,111 @@ func SelectApplicabilityCorrections(events []ApplicabilityLogEvent, entryID stri
 	out = append(out, user...)
 	stats.Selected = len(out)
 	return out, stats
+}
+
+// SelectClaimsCorrections returns the corrections of the group of entryID with
+// their grade preserved (Reading=true for reading-grade lines, false for
+// user-grade lines), ready for ReadClaims, ReadEntryClaims, ReadClaimsMembers,
+// and FoldForWire. Periodic lines and reading revokes pointing at user lines
+// are skipped and counted; the remaining events keep their log order so
+// claims-side revocation resolution and timestamp merging see the exact log
+// order before grade precedence is applied.
+func SelectClaimsCorrections(events []ApplicabilityLogEvent, entryID string, groupOf func(string) string) ([]ClaimsCorrection, ApplicabilitySelectStats) {
+	group := ApplicabilityGroupOf(entryID, groupOf)
+	stats := ApplicabilitySelectStats{Group: group}
+	out := make([]ClaimsCorrection, 0)
+	if group == "" {
+		return out, stats
+	}
+	byID := make(map[string]ApplicabilityLogBy, len(events))
+	for _, ev := range events {
+		id := strings.TrimSpace(ev.ID)
+		if _, seen := byID[id]; !seen {
+			byID[id] = ev.By
+		}
+	}
+	for _, ev := range events {
+		if strings.TrimSpace(ev.Group) != group {
+			continue
+		}
+		switch ev.By {
+		case ApplicabilityByPeriodic:
+			stats.Periodic++
+			continue
+		case ApplicabilityByReading:
+			if ev.Type == ApplicabilityRevoke && byID[strings.TrimSpace(ev.Revokes)] == ApplicabilityByUser {
+				stats.ReadingRevokesUser++
+				continue
+			}
+			out = append(out, ClaimsCorrection{Event: toApplicabilityCorrection(ev), Reading: true})
+		case ApplicabilityByUser:
+			out = append(out, ClaimsCorrection{Event: toApplicabilityCorrection(ev), Reading: false})
+		}
+	}
+	stats.Selected = len(out)
+	return out, stats
+}
+
+// ApplicabilityCorrectionIndex pre-indexes an applicability-corrections log by
+// group key once per pass or request snapshot so per-entry correction lookup is
+// O(1) instead of scanning the full log for every entry. Periodic lines and
+// reading revokes targeting user lines are filtered out once during indexing,
+// preserving exact file order per group and returning the identical slice as
+// SelectClaimsCorrections. The index is immutable after construction and safe
+// for concurrent reads.
+type ApplicabilityCorrectionIndex struct {
+	byGroup map[string][]ClaimsCorrection
+}
+
+// NewApplicabilityCorrectionIndex builds an immutable group-keyed index in a
+// single O(len(events)) pass over events.
+func NewApplicabilityCorrectionIndex(events []ApplicabilityLogEvent) *ApplicabilityCorrectionIndex {
+	idx := &ApplicabilityCorrectionIndex{}
+	if len(events) == 0 {
+		return idx
+	}
+	byID := make(map[string]ApplicabilityLogBy, len(events))
+	for _, ev := range events {
+		id := strings.TrimSpace(ev.ID)
+		if _, seen := byID[id]; !seen {
+			byID[id] = ev.By
+		}
+	}
+	byGroup := make(map[string][]ClaimsCorrection)
+	for _, ev := range events {
+		group := strings.TrimSpace(ev.Group)
+		if group == "" {
+			continue
+		}
+		switch ev.By {
+		case ApplicabilityByPeriodic:
+			continue
+		case ApplicabilityByReading:
+			if ev.Type == ApplicabilityRevoke && byID[strings.TrimSpace(ev.Revokes)] == ApplicabilityByUser {
+				continue
+			}
+			byGroup[group] = append(byGroup[group], ClaimsCorrection{Event: toApplicabilityCorrection(ev), Reading: true})
+		case ApplicabilityByUser:
+			byGroup[group] = append(byGroup[group], ClaimsCorrection{Event: toApplicabilityCorrection(ev), Reading: false})
+		}
+	}
+	if len(byGroup) > 0 {
+		idx.byGroup = byGroup
+	}
+	return idx
+}
+
+// Select returns the pre-indexed two-grade corrections for entryID's group in
+// O(1) time. Callers must treat the returned slice as read-only.
+func (idx *ApplicabilityCorrectionIndex) Select(entryID string, groupOf func(string) string) []ClaimsCorrection {
+	if idx == nil || len(idx.byGroup) == 0 {
+		return nil
+	}
+	group := ApplicabilityGroupOf(entryID, groupOf)
+	if group == "" {
+		return nil
+	}
+	return idx.byGroup[group]
 }
 
 func toApplicabilityCorrection(ev ApplicabilityLogEvent) ApplicabilityCorrection {

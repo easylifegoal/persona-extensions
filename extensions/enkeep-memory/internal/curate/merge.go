@@ -6,7 +6,6 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -436,8 +435,10 @@ func (c *Curator) runMergeClasses(ctx context.Context, m model.Model, today stri
 		var sigKeysToUpdate []string
 		for i, b := range wave {
 			res := results[i]
-			if errors.Is(res.err, model.ErrRefused) {
-				run.Counts["merge_refused"]++
+			if cause, ok := model.SplitCauseOf(res.err); ok {
+				if cause == model.SplitCauseRefused {
+					run.Counts["merge_refused"]++
+				}
 				markIncomplete(b.groupKeys)
 				if cp != nil {
 					for _, gk := range b.finalOf {

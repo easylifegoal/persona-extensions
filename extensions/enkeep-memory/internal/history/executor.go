@@ -535,6 +535,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		}
 
 		// 2. Fresh contract extraction through the dual rate gate.
+		var prov *schema.Provenance
 		if raw == "" {
 			if cfg.Model == nil {
 				oc.Status = "error"
@@ -551,7 +552,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			}
 			// One shared provenance value feeds BOTH the model input and the
 			// archive row below (same source as the live evidence stamping).
-			prov := archiveProvenance(ctx, deps, it, day)
+			prov = archiveProvenance(ctx, deps, it, day)
 			in := BuildDailyInput(it, day, "", cfg.Language, prov)
 			req, rerr := RenderContractRequest(it, in)
 			if rerr != nil {
@@ -574,7 +575,23 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			}
 			raw = answer
 			modelCalls.Add(1)
-			// Raw answer goes straight into the existing monthly archive.
+		}
+		oc.Replayed = replayed
+		if replayed {
+			oc.ModelCalls = 0
+		} else {
+			oc.ModelCalls = 1
+		}
+
+		// 3. Project (era stamping + entry/record build) before archiving fresh answers so
+		// unparseable or type-mismatched replies never land in history/raw/*.jsonl.gz.
+		p, perr := ProjectUnit(it, raw, nowRFCUnit)
+		if perr != nil {
+			oc.Status = "error"
+			oc.Error = "project answer: " + perr.Error()
+			return oc
+		}
+		if !replayed {
 			arch, aerr := deps.Store.RawArchive()
 			if aerr != nil {
 				oc.Status = "error"
@@ -590,20 +607,6 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				return oc
 			}
 			archived.Add(1)
-		}
-		oc.Replayed = replayed
-		if replayed {
-			oc.ModelCalls = 0
-		} else {
-			oc.ModelCalls = 1
-		}
-
-		// 3. Project (era stamping + entry/record build).
-		p, perr := ProjectUnit(it, raw, nowRFCUnit)
-		if perr != nil {
-			oc.Status = "error"
-			oc.Error = "project answer: " + perr.Error()
-			return oc
 		}
 
 		// 4-6. State-touching tail serialized across workers: population read,

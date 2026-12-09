@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "enkeep-memory",
   "name": "enkeep 记忆",
-  "version": "0.7.19",
+  "version": "0.7.21",
   "icon": "assets/icon.png",
   "description": "从你在 Persona 里的对话、Agent 会话、卡片问答和消息来源里，整理你和 AI 怎么打交道、AI 怎么用工具、你的默认判断和做事方式、你的人和事、你自己，以及和你有来往的人；每条都带出处，你可以改、删、点对错。",
   "publisher": "nwverse",
@@ -452,6 +452,17 @@
         "enum": [
           "off",
           "shadow"
+        ]
+      },
+      "claims_read": {
+        "type": "string",
+        "title": "按组读取适用范围",
+        "description": "off（默认）：沿用原来的适用范围读取方式，所有输出完全不变，切回即可恢复。shadow：现网输出与自我卡冻结键完全不变，只在后台按每轮一次索引比对按组读取与旧读法的差异并记录计数与编号（不含记忆正文）。on：所有出口（记忆条目、静态导出文件、人物卡、总账、总览、画像）、退场、槽位结算和晋升判定改按分组适用范围读取，并生效适用范围纠正日志；建议与 wire_applicability 同时开启，未开启或平台不支持时带本人部分排除的条目将从记忆条目和人物卡整条省略并记审计编号，纠正日志不可读时自动安全回退为 off。环境变量 ENKEEP_CLAIMS_READ=off|shadow|on 优先于本设置。 / Per-group applicability reading (transitional): off (default, byte-identical legacy behavior) | shadow (exits and self-card freeze keys unchanged; records count- and ID-only comparison telemetry without entry text) | on (reads persisted per-group applicability and corrections across all exits, static files, person cards, retirement, slot settlement, and promotion; recommended with wire_applicability—when wire triples are unavailable, entries carrying user-grade partial exclusions are omitted from memory.entries and person cards and counted by ID in audit, and an unreadable correction log falls back fail-closed to off). ENKEEP_CLAIMS_READ overrides this setting.",
+        "default": "off",
+        "enum": [
+          "off",
+          "shadow",
+          "on"
         ]
       },
       "selfcard_atlas": {

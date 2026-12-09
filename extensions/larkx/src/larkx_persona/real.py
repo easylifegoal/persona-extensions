@@ -1097,6 +1097,55 @@ class RealBackend:
             scope = "group"
         return {"scope": scope, "name": info.get("name") or ""}
 
+    def outbound_user_dm(self, user):
+        """Read-only lookup of the existing P2P chat for an exact user id.
+
+        CheckP2PChatsExistByUser must not create a chat. The caller verifies the
+        returned conversation independently through outbound_chat before use.
+        """
+        if not isinstance(user, str) or not re.fullmatch(r"[1-9][0-9]*", user):
+            return ""
+        resp = self._client.api("chats.CheckP2PChatsExistByUserRequest", {"chatterIds": [user]}) or {}
+        mapping = resp.get("chatterChatMap") or {}
+        if not isinstance(mapping, dict):
+            return ""
+        chat = str(mapping.get(user) or mapping.get(int(user)) or "")
+        return chat if re.fullmatch(r"[1-9][0-9]*", chat) else ""
+
+    def outbound_dm_matches(self, chat, user):
+        """Fail closed unless a user-resolved P2P chat has exactly the owner and recipient.
+
+        PullChatChatters is read-only. A self-chat contains only the owner; a DM
+        with another person must contain exactly those two human accounts.
+        """
+        me = str((self._auth and self._auth.user_id) or "")
+        if not re.fullmatch(r"[1-9][0-9]*", me) or not re.fullmatch(r"[1-9][0-9]*", user):
+            return False
+        try:
+            resp = self._client.api("chats.PullChatChattersRequest",
+                                    {"chatId": str(chat), "needChatters": True, "limit": 100}) or {}
+            raw = resp.get("chatters") or {}
+            try:
+                next_cursor = int(resp.get("nextCursor") or 0)
+            except (TypeError, ValueError):
+                return False
+            if not isinstance(raw, dict) or not raw or next_cursor:
+                return False
+            members = set()
+            for key, value in raw.items():
+                if not isinstance(value, dict):
+                    value = {}
+                uid = str(value.get("id") or key or "")
+                if not re.fullmatch(r"[1-9][0-9]*", uid):
+                    return False
+                if value.get("type") in (2, 3, "BOT", "AI") or value.get("botConfig"):
+                    return False
+                members.add(uid)
+            expected = {me} if user == me else {me, user}
+            return members == expected
+        except Exception:
+            return False
+
     def is_thread_chat(self, chat):
         """Whether chat is a topic group, from LarkAgentX's per-chat cached mode (send asks the same)."""
         return bool(self._client.is_thread_chat(chat))

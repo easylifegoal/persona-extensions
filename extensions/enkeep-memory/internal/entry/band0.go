@@ -18,6 +18,7 @@ const (
 
 // IsOneOffEntry reports whether e is explicitly marked or scoped as a one-off instruction
 // (Leverage.Reach == "one_off", flag "one_off", or type "one_off") that must not occupy Band 0 hot slots.
+// Intentional raw-field heuristic for Band 0 ranking/classification, not applicability admission.
 func IsOneOffEntry(e *Entry) bool {
 	if e == nil {
 		return false

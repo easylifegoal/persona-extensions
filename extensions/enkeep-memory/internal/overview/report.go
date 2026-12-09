@@ -28,6 +28,19 @@ var facetLabelEN = map[string]string{
 
 func (z tr) facet(f string) string { return z.s(facetLabel[f], facetLabelEN[f]) }
 
+// unreadableSkipped totals every overview batch or facet skipped due to unreadable model replies in run.
+func unreadableSkipped(run *Run) int {
+	if run == nil {
+		return 0
+	}
+	return run.Counts["synth_unreadable"] +
+		run.Counts["counter_unreadable"] +
+		run.Counts["contracts_unreadable"] +
+		run.Counts["profile_core_unreadable"] +
+		run.Counts["reconcile_unreadable"] +
+		run.Counts["merge_unreadable"]
+}
+
 // SummaryMost bounds the pushed summary (design 2.2: the notification is a short summary, the full text a page). The
 // hub refuses a body over 1000 characters ("body is too long"); the summary stays well under it.
 const SummaryMost = 300
@@ -81,6 +94,10 @@ func Section(s *State, run *Run, lang string) string {
 	if run != nil {
 		line("")
 		line(z.f("本次调用模型 %d 次。", "%d model call(s) this time.", run.Calls))
+		if skipped := unreadableSkipped(run); skipped > 0 {
+			line(z.f("本次有 %d 个批次／分面因回复不可解析已跳过，可手动重跑该周期总览补齐。",
+				"%d batch(es)/facet(s) were skipped due to unreadable model replies; run the periodic overview manually to retry.", skipped))
+		}
 		if run.Error != "" {
 			line(z.s("这次没跑完：", "Not finished this time: ") + run.Error)
 		}

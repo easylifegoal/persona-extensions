@@ -273,6 +273,9 @@ func clipRunes(s string, n int) string {
 // reachOf and horizonOf are the labels, or an estimate from the other fields for an entry read before daily/17 (and a
 // seed): a global scope reaches further than a project's, a class or an abstract entry further than one action, and
 // what the user said holds from now on lasts.
+// Intentional raw-field heuristics below (reachOf, horizonOf, global, Score,
+// ColdStartEligible, IsUnreliableOneOff) compute ranking/classification scores,
+// not applicability admission.
 func reachOf(e *Entry) int {
 	if e.Leverage != nil {
 		if i := slices.Index(Reaches, e.Leverage.Reach); i >= 0 {

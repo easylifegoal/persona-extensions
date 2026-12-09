@@ -1,6 +1,7 @@
 package curate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -251,7 +252,7 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 		run.Counts["focus_first"] = n // first-run replay: units about the user's focus (first-run question 3) first
 	}
 	live.progress(func(p *Progress) {
-		p.Stage, p.Done, p.Total, p.Unit, p.Refused = "摘要", 0, len(admitted), "", len(run.Refusals)
+		p.Stage, p.Done, p.Total, p.Unit, p.Refused = "摘要", 0, len(admitted), "", countRefusalsOnly(run.Refusals)
 	})
 
 	tTriage := time.Now()
@@ -333,22 +334,26 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 			recTrack = c.beginRecordingDigest(ctx, u)
 		}
 		digestedBefore := run.Counts["digested"] + run.Counts["digest_replayed"]
-		refusedBefore := run.Counts["daily_refused_skipped"]
+		skippedBefore := countDailySkipped(run.Refusals)
 		wasMarkedBefore := c.claimsReread != nil && claimsRereadHas(c.St.S, c.claimsReread.roundKey, u.Ref, u.Day)
 		if !dry {
 			c.setActiveClaimsRereadUnit(u.Ref, u.Day)
 		}
 		var cachedParts []dailyCachedPart
-		// A unit over the batch size is read in parts (dailyParts); a part the model refuses is split further.
-		// On a forced rerun, dailyForcedPlan walks the shared split tree to replay already-answered sub-parts
-		// (including from earlier prompt versions) and send only never-answered leaves to the model.
+		// A unit over the batch size is read in parts (dailyParts); a part the model refuses or answers unreadably
+		// is split further. On a forced rerun, dailyForcedPlan walks the shared split tree to replay already-answered
+		// sub-parts (including from earlier prompt versions) and send only never-answered or unparseable leaves.
 		for _, p := range dailyParts(u, d) {
 			for _, wp := range dailyForcedPlanWithLang(stageLang, u, p.d, p.part, known, priorDone) {
 				if wp.missingRaw {
 					run.Counts["digest_raw_missing"]++
 				}
+				if wp.unparsedRaw {
+					run.Counts["digest_unparsed_requeued"]++
+				}
+				wpSkippedBefore := countDailySkipped(run.Refusals)
 				err = c.batch("daily", u, wp.d, wp.part, wp.depth, run, func(d triage.Decision, part string) error {
-					return c.digestWithTrackLexiconAndKey(ctx, m, b, u, d, part, owner, known, run, recTrack, sharedRecordingLexicon, stageLedger, wp.matchedKey, wp.missingRaw, &cachedParts)
+					return c.digestWithTrackLexiconAndKey(ctx, m, b, u, d, part, owner, known, run, recTrack, sharedRecordingLexicon, stageLedger, wp.matchedKey, wp.missingRaw, wp.unparsedRaw, &cachedParts)
 				})
 				if pw != nil {
 					pw.Advance(partSeq)
@@ -356,6 +361,9 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 				partSeq++
 				if err != nil {
 					break
+				}
+				if len(wp.staleKeys) > 0 && countDailySkipped(run.Refusals) == wpSkippedBefore {
+					c.clearUnparsedRejectionsForKeys(wp.staleKeys)
 				}
 			}
 			if err != nil {
@@ -389,15 +397,15 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 			continue
 		}
 		if !dry {
-			hadRefusal := run.Counts["daily_refused_skipped"] > refusedBefore
-			if !hadRefusal && !wasMarkedBefore && len(cachedParts) > 0 && c.claimsReread != nil && claimsRereadHas(c.St.S, c.claimsReread.roundKey, u.Ref, u.Day) {
+			hadSkipped := countDailySkipped(run.Refusals) > skippedBefore
+			if !hadSkipped && !wasMarkedBefore && len(cachedParts) > 0 && c.claimsReread != nil && claimsRereadHas(c.St.S, c.claimsReread.roundKey, u.Ref, u.Day) {
 				for _, cp := range cachedParts {
 					if raw, rerr := c.St.Raw(cp.done.Raw); rerr == nil {
 						c.ingestWithTrack(b, u, cp.d, owner, known, string(raw), cp.done, run, c.storedRewrite(cp.done), recTrack)
 					}
 				}
 			}
-			c.finishUnitClaimsReread(u.Ref, u.Day, hadRefusal)
+			c.finishUnitClaimsReread(u.Ref, u.Day, hadSkipped)
 		}
 		if recTrack != nil {
 			if run.Counts["digested"]+run.Counts["digest_replayed"] > digestedBefore {
@@ -409,7 +417,7 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 		if pw != nil {
 			pw.noteUnitProgress(ui + 1)
 		}
-		live.progress(func(p *Progress) { p.Refused = len(run.Refusals) })
+		live.progress(func(p *Progress) { p.Refused = countRefusalsOnly(run.Refusals) })
 		if !dry {
 			if c.BackgroundPaused() {
 				closePrefetch()
@@ -450,6 +458,10 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 				rec.RecordMissingRaw(n)
 			}
 		}
+	}
+	if n := run.Counts["digest_unparsed_requeued"]; n > 0 {
+		run.Notes = append(run.Notes, fmt.Sprintf("强制重跑有 %d 个历史已读块的原始答复不可解析，已按未读重新送模型", n))
+		c.logf("daily %s forced rerun: %d done part(s) had unparseable raw answer, re-sent to model", day, n)
 	}
 	// Release digest-only sidecars (Items + Done) and the key-only forced-rerun index immediately
 	// after Stage 2 digestion so their heap never overlaps with Stage 3 streaming consolidation (PR-X1b).
@@ -618,12 +630,16 @@ func (c *Curator) aiTriage(ctx context.Context, m model.Model, u *Unit, d *triag
 		if errors.Is(err, model.ErrUnavailable) {
 			*down, *why = true, err
 		}
-		if errors.Is(err, model.ErrRefused) { // only a decision about the unit: no need to split it, the week reads it
-			r := c.refusal("triage", u, lineNumbers(head), err)
+		if cause, ok := model.SplitCauseOf(err); ok { // only a decision about the unit: no need to split it, the week reads it
+			r := c.batchFailure("triage", u, lineNumbers(head), cause, err)
 			r.Outcome = store.RefusalWeekly
 			run.Refusals = append(run.Refusals, r)
-			run.Counts["triage_refused"]++
-			d.Action, d.Reason = triage.DigestOnly, d.Reason+"；模型拒答，先只进周级"
+			if cause == model.SplitCauseRefused {
+				run.Counts["triage_refused"]++
+				d.Action, d.Reason = triage.DigestOnly, d.Reason+"；模型拒答，先只进周级"
+			} else {
+				d.Action, d.Reason = triage.DigestOnly, d.Reason+"；模型回复不可解析，先只进周级"
+			}
 			return
 		}
 		d.Action, d.Reason = triage.DigestOnly, d.Reason+"；模型没答上，先只进周级"
@@ -930,18 +946,53 @@ func dailyDoneKeyWithLang(lang string, u *Unit, d triage.Decision, k *known) str
 // forcedDayDone indexes only the stored daily Done keys and prior prompt versions for one forced-rerun day
 // (never raw answer bodies or full Done structs) so heap stays minimal and is freed after Stage 2.
 type forcedDayDone struct {
-	prompts        []string        // distinct prior daily prompt versions found on day, newest first
-	keys           map[string]bool // Done.Key set for day's daily records whose raw answer file is present
-	missingRawKeys map[string]bool // Done.Key set for day's daily records (current or prior prompt) whose raw file is missing
-	ledgerDigest   string          // pre-Stage-2 ledger digest snapshot shared by prefetch and sequential pass
+	prompts         []string        // distinct prior daily prompt versions found on day, newest first
+	keys            map[string]bool // Done.Key set for day's daily records whose raw answer file is present and readable
+	missingRawKeys  map[string]bool // Done.Key set for day's daily records (current or prior prompt) whose raw file is missing
+	unparsedRawKeys map[string]bool // Done.Key set for day's daily records (current or prior prompt) whose raw file fails parseDailyOutput
+	ledgerDigest    string          // pre-Stage-2 ledger digest snapshot shared by prefetch and sequential pass
 }
 
 type dailyWorkPart struct {
-	d          triage.Decision
-	part       string
-	depth      int
-	matchedKey string // non-empty when an existing Done key (current or prior prompt, with raw present) matches this part
-	missingRaw bool   // true when a Done key (current or prior prompt) existed for this part but its raw answer file was missing
+	d           triage.Decision
+	part        string
+	depth       int
+	matchedKey  string   // non-empty when an existing Done key (current or prior prompt, with readable raw) matches this part
+	missingRaw  bool     // true when a Done key (current or prior prompt) existed for this part but its raw answer file was missing
+	unparsedRaw bool     // true when a Done key (current or prior prompt) existed for this part but its raw answer failed parseDailyOutput
+	staleKeys   []string // Done keys whose unparseable raw caused re-send, so their hot Rejections are cleared upon recovery
+}
+
+// parseDailyOutput is the single daily JSON object parser shared by live digestion, forced-rerun raw
+// inspection, and forced-rerun replay fallback.
+func parseDailyOutput(raw []byte) (schema.DailyOutput, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return schema.DailyOutput{}, errors.New("daily output is not a JSON object")
+	}
+	var out schema.DailyOutput
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return schema.DailyOutput{}, err
+	}
+	return out, nil
+}
+
+func (c *Curator) clearRejectionsForKeys(keys []string) {
+	if len(keys) == 0 || c == nil || c.St == nil || c.St.S == nil || len(c.St.S.Rejections) == 0 {
+		return
+	}
+	c.St.S.Rejections = slices.DeleteFunc(c.St.S.Rejections, func(r store.Rejection) bool {
+		return slices.Contains(keys, r.Key)
+	})
+}
+
+func (c *Curator) clearUnparsedRejectionsForKeys(keys []string) {
+	if len(keys) == 0 || c == nil || c.St == nil || c.St.S == nil || len(c.St.S.Rejections) == 0 {
+		return
+	}
+	c.St.S.Rejections = slices.DeleteFunc(c.St.S.Rejections, func(r store.Rejection) bool {
+		return r.Class == "answer" && r.Code == verify.Schema && slices.Contains(keys, r.Key)
+	})
 }
 
 func dailyPromptVersion(prompt string) int {
@@ -961,32 +1012,43 @@ func (c *Curator) hasRawFile(name string) bool {
 }
 
 // buildForcedDayDone scans the store's Done set once for day, recording only key strings and distinct
-// prior prompt versions for Step=="daily". Done records whose raw answer file is missing on disk are
-// excluded from keys and recorded in missingRawKeys (for both current and prior prompts) so forced reruns
-// re-send them to the model and count them instead of silently skipping. Used exclusively when day is in
-// State.ForceReruns.
+// prior prompt versions for Step=="daily". Records whose raw file is missing go to missingRawKeys;
+// zero-count records whose raw file fails parseDailyOutput are streamed one file at a time (immediately
+// releasing the bytes) and recorded in unparsedRawKeys instead of keys so forced reruns re-send them.
+// Used exclusively for State.ForceReruns.
 func (c *Curator) buildForcedDayDone(day string) (*forcedDayDone, error) {
 	fd := &forcedDayDone{
-		keys:           map[string]bool{},
-		missingRawKeys: map[string]bool{},
-		ledgerDigest:   c.ledgerDigest(),
+		keys:            map[string]bool{},
+		missingRawKeys:  map[string]bool{},
+		unparsedRawKeys: map[string]bool{},
+		ledgerDigest:    c.ledgerDigest(),
 	}
 	promptSet := map[string]bool{}
 	err := c.St.RangeDone(func(d *store.Done) error {
 		if d == nil || d.Step != "daily" || d.Day != day || d.Key == "" {
 			return nil
 		}
-		if c.hasRawFile(d.Raw) {
-			fd.keys[d.Key] = true
-			if d.Prompt != "" && d.Prompt != schema.DailyPrompt {
-				promptSet[d.Prompt] = true
-			}
-			return nil
-		}
-		fd.missingRawKeys[d.Key] = true
 		if d.Prompt != "" && d.Prompt != schema.DailyPrompt {
 			promptSet[d.Prompt] = true
 		}
+		if d.Passed == 0 && d.Flagged == 0 && d.Reject == 0 {
+			raw, rerr := c.St.Raw(d.Raw)
+			if rerr != nil {
+				fd.missingRawKeys[d.Key] = true
+				return nil
+			}
+			if _, perr := parseDailyOutput(raw); perr != nil {
+				fd.unparsedRawKeys[d.Key] = true
+				return nil
+			}
+			fd.keys[d.Key] = true
+			return nil
+		}
+		if c.hasRawFile(d.Raw) {
+			fd.keys[d.Key] = true
+			return nil
+		}
+		fd.missingRawKeys[d.Key] = true
 		return nil
 	})
 	if err != nil {
@@ -1006,12 +1068,12 @@ func (c *Curator) buildForcedDayDone(day string) (*forcedDayDone, error) {
 }
 
 // dailyForcedPlanWithLang resolves one dailyParts chunk against a forced-rerun day's key-only Done
-// index using the exact binary split tree shared with SplitOnRefusal (model.ResolveSplit). It
+// index using the exact binary split tree shared with SplitOn (model.ResolveSplit). It
 // resolves coverage under schema.DailyPrompt across the whole split tree first, then resolves any
 // still-unmatched subtrees against prior prompts (newest first). When prior is nil (normal daily
 // runs, non-forced reruns, rerun_range) it returns the single chunk unchanged.
 func dailyForcedPlanWithLang(lang string, u *Unit, d triage.Decision, part string, k *known, prior *forcedDayDone) []dailyWorkPart {
-	if prior == nil || (len(prior.keys) == 0 && len(prior.missingRawKeys) == 0) {
+	if prior == nil || (len(prior.keys) == 0 && len(prior.missingRawKeys) == 0 && len(prior.unparsedRawKeys) == 0) {
 		return []dailyWorkPart{{d: d, part: part}}
 	}
 	lines := shownLines(d)
@@ -1092,16 +1154,21 @@ func dailyForcedPlanWithLang(lang string, u *Unit, d triage.Decision, part strin
 			}
 		}
 		missingRaw := false
-		if w.matchedKey == "" && len(prior.missingRawKeys) > 0 {
+		unparsedRaw := false
+		var staleKeys []string
+		if w.matchedKey == "" && (len(prior.missingRawKeys) > 0 || len(prior.unparsedRawKeys) > 0) {
 			s := sigFor(w.items)
 			for _, prompt := range searchPrompts {
-				if prior.missingRawKeys[hash("daily", u.Ref, u.Day, s, prompt, lang)[:20]] {
+				key := hash("daily", u.Ref, u.Day, s, prompt, lang)[:20]
+				if prior.unparsedRawKeys[key] {
+					unparsedRaw = true
+					staleKeys = append(staleKeys, key)
+				} else if prior.missingRawKeys[key] && !unparsedRaw {
 					missingRaw = true
-					break
 				}
 			}
 		}
-		out = append(out, dailyWorkPart{d: pd, part: p, depth: w.depth, matchedKey: w.matchedKey, missingRaw: missingRaw})
+		out = append(out, dailyWorkPart{d: pd, part: p, depth: w.depth, matchedKey: w.matchedKey, missingRaw: missingRaw, unparsedRaw: unparsedRaw, staleKeys: staleKeys})
 	}
 	return out
 }
@@ -1163,24 +1230,32 @@ func (c *Curator) digestWithTrack(ctx context.Context, m model.Model, b *graph.B
 }
 
 func (c *Curator) digestWithTrackAndLexicon(ctx context.Context, m model.Model, b *graph.Builder, u *Unit, d triage.Decision, part string, owner []string, k *known, run *store.Run, recTrack *recordingDigestTrack, sharedLexicon *string) error {
-	return c.digestWithTrackLexiconAndKey(ctx, m, b, u, d, part, owner, k, run, recTrack, sharedLexicon, nil, "", false, nil)
+	return c.digestWithTrackLexiconAndKey(ctx, m, b, u, d, part, owner, k, run, recTrack, sharedLexicon, nil, "", false, false, nil)
 }
 
-func (c *Curator) digestWithTrackLexiconAndKey(ctx context.Context, m model.Model, b *graph.Builder, u *Unit, d triage.Decision, part string, owner []string, k *known, run *store.Run, recTrack *recordingDigestTrack, sharedLexicon, sharedLedger *string, matchedKey string, missingAlreadyCounted bool, cachedOut *[]dailyCachedPart) error {
+func (c *Curator) digestWithTrackLexiconAndKey(ctx context.Context, m model.Model, b *graph.Builder, u *Unit, d triage.Decision, part string, owner []string, k *known, run *store.Run, recTrack *recordingDigestTrack, sharedLexicon, sharedLedger *string, matchedKey string, missingAlreadyCounted, unparsedAlreadyCounted bool, cachedOut *[]dailyCachedPart) error {
 	countedMissing := missingAlreadyCounted
+	countedUnparsed := unparsedAlreadyCounted
 	if matchedKey != "" {
 		cached, doneOK, doneErr := c.St.DoneGet(matchedKey)
 		if doneErr != nil {
 			return doneErr
 		}
 		if doneOK {
-			if c.replayForcedWithTrack(b, u, d, owner, k, cached, run, recTrack) {
+			switch c.replayForcedWithTrack(b, u, d, owner, k, cached, run, recTrack) {
+			case forcedReplayDone:
 				return nil
-			}
-			// Raw answer disappeared after index scan: treat as unmatched and fall through to the model.
-			if !countedMissing {
-				run.Counts["digest_raw_missing"]++
-				countedMissing = true
+			case forcedReplayUnparsed:
+				if !countedUnparsed {
+					run.Counts["digest_unparsed_requeued"]++
+					countedUnparsed = true
+				}
+			default:
+				// Raw answer disappeared after index scan: treat as unmatched and fall through to the model.
+				if !countedMissing {
+					run.Counts["digest_raw_missing"]++
+					countedMissing = true
+				}
 			}
 		}
 	}
@@ -1190,24 +1265,41 @@ func (c *Curator) digestWithTrackLexiconAndKey(ctx context.Context, m model.Mode
 		return doneErr
 	}
 	if doneOK {
-		if c.replayForcedWithTrack(b, u, d, owner, k, cached, run, recTrack) {
+		switch c.replayForcedWithTrack(b, u, d, owner, k, cached, run, recTrack) {
+		case forcedReplayDone:
 			return nil
-		}
-		if !slices.Contains(c.St.S.ForceReruns, u.Day) {
+		case forcedReplaySkipped:
 			if cachedOut != nil && cached != nil {
 				*cachedOut = append(*cachedOut, dailyCachedPart{d: d, done: cached})
 			}
 			run.Counts["digest_unchanged"]++
 			return nil
-		}
-		// Forced rerun hit a current-prompt Done record whose raw answer is missing: count once and re-send.
-		if !countedMissing {
-			run.Counts["digest_raw_missing"]++
+		case forcedReplayUnparsed:
+			if !countedUnparsed {
+				run.Counts["digest_unparsed_requeued"]++
+				countedUnparsed = true
+			}
+		case forcedReplayMissing:
+			// Forced rerun hit a current-prompt Done record whose raw answer is missing: count once and re-send.
+			if !countedMissing {
+				run.Counts["digest_raw_missing"]++
+				countedMissing = true
+			}
 		}
 	}
 	resp, err := m.Complete(ctx, req)
 	if err != nil {
 		return err
+	}
+	if _, perr := parseDailyOutput([]byte(resp.Text)); perr != nil {
+		var models []string
+		if resp.Model != "" {
+			models = []string{resp.Model}
+		}
+		return &model.UnreadableOutputError{
+			Message: "unparseable daily JSON: " + perr.Error(),
+			Models:  models,
+		}
 	}
 	raw, err := c.St.PutRaw(key, []byte(resp.Text))
 	if err != nil {
@@ -1233,30 +1325,45 @@ func (c *Curator) digestWithTrackLexiconAndKey(ctx context.Context, m model.Mode
 		}
 		return out, true
 	}
+	if slices.Contains(c.St.S.ForceReruns, u.Day) {
+		c.clearRejectionsForKeys([]string{key})
+	}
 	c.ingestWithTrack(b, u, d, owner, k, resp.Text, done, run, fix, recTrack)
 	c.St.PutDone(done)
 	run.Counts["digested"]++
 	return nil
 }
 
+type forcedReplayStatus uint8
+
+const (
+	forcedReplaySkipped forcedReplayStatus = iota
+	forcedReplayDone
+	forcedReplayMissing
+	forcedReplayUnparsed
+)
+
 // replayForced checks again, without a model call, an answer kept before for a day queued with force
 // (0.2.0-beta.41): the request is the same, so the answer is reused, but the checks may have changed since (a category
 // collected now that was refused then). The answer's earlier rejections go and ingest runs over it again; what it
 // kept before is found again and not counted twice (a sighting counts once per session and day). False when the day
-// is not forced or the stored answer is gone.
+// is not forced or the stored answer is gone or unparseable.
 func (c *Curator) replayForced(b *graph.Builder, u *Unit, d triage.Decision, owner []string, k *known, done *store.Done, run *store.Run) bool {
-	return c.replayForcedWithTrack(b, u, d, owner, k, done, run, nil)
+	return c.replayForcedWithTrack(b, u, d, owner, k, done, run, nil) == forcedReplayDone
 }
 
-func (c *Curator) replayForcedWithTrack(b *graph.Builder, u *Unit, d triage.Decision, owner []string, k *known, done *store.Done, run *store.Run, recTrack *recordingDigestTrack) bool {
+func (c *Curator) replayForcedWithTrack(b *graph.Builder, u *Unit, d triage.Decision, owner []string, k *known, done *store.Done, run *store.Run, recTrack *recordingDigestTrack) forcedReplayStatus {
 	if done.Step != "daily" || !slices.Contains(c.St.S.ForceReruns, u.Day) {
-		return false
+		return forcedReplaySkipped
 	}
 	raw, err := c.St.Raw(done.Raw)
 	if err != nil {
-		return false
+		return forcedReplayMissing
 	}
-	c.St.S.Rejections = slices.DeleteFunc(c.St.S.Rejections, func(r store.Rejection) bool { return r.Key == done.Key })
+	if _, perr := parseDailyOutput(raw); perr != nil {
+		return forcedReplayUnparsed
+	}
+	c.clearRejectionsForKeys([]string{done.Key})
 	c.ingestWithTrack(b, u, d, owner, k, string(raw), done, run, c.storedRewrite(done), recTrack)
 	if done.Ruleset != schema.Ruleset {
 		done.Ruleset = schema.Ruleset
@@ -1266,7 +1373,7 @@ func (c *Curator) replayForcedWithTrack(b *graph.Builder, u *Unit, d triage.Deci
 	if done.Prompt != "" && done.Prompt != schema.DailyPrompt {
 		run.Counts["digest_replayed_prior_prompt"]++
 	}
-	return true
+	return forcedReplayDone
 }
 
 // ingest checks an answer and keeps what passes. It is also what Revalidate replays over stored raw answers.
@@ -1275,8 +1382,8 @@ func (c *Curator) ingest(b *graph.Builder, u *Unit, d triage.Decision, owner []s
 }
 
 func (c *Curator) ingestWithTrack(b *graph.Builder, u *Unit, d triage.Decision, owner []string, k *known, text string, done *store.Done, run *store.Run, fix rewriter, recTrack *recordingDigestTrack) {
-	var out schema.DailyOutput
-	if err := json.Unmarshal([]byte(text), &out); err != nil {
+	out, err := parseDailyOutput([]byte(text))
+	if err != nil {
 		c.reject(done, "answer", verify.Schema, "", u.Day)
 		run.Counts["rejected"]++
 		run.Counts["answer_unparsed"]++

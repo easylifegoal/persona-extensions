@@ -3,7 +3,6 @@ package curate
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -234,13 +233,15 @@ func (c *Curator) runLiftAbstracts(ctx context.Context, m model.Model, today str
 
 		resp, err := m.Complete(ctx, model.Request{Step: "abstract", Tier: model.Medium, System: abstractPrompt, User: string(body),
 			MaxTokens: abstractMaxTokens, Schema: abstractSchema})
-		if errors.Is(err, model.ErrRefused) {
-			if lockStore {
-				c.St.Lock()
-			}
-			run.Counts["abstract_refused"]++
-			if lockStore {
-				c.St.Unlock()
+		if cause, ok := model.SplitCauseOf(err); ok {
+			if cause == model.SplitCauseRefused {
+				if lockStore {
+					c.St.Lock()
+				}
+				run.Counts["abstract_refused"]++
+				if lockStore {
+					c.St.Unlock()
+				}
 			}
 			continue
 		}
@@ -501,8 +502,11 @@ func (c *Curator) askAnyonePure(ctx context.Context, m model.Model, props []*ent
 func (c *Curator) reviewPure(ctx context.Context, m model.Model, reqBody string) (got map[string]reviewAnswer, calls, refused int, err error) {
 	resp, err := m.Complete(ctx, model.Request{Step: "review", Tier: model.Medium, System: reviewPrompt, User: reqBody,
 		MaxTokens: reviewMaxTokens, Schema: reviewSchema})
-	if errors.Is(err, model.ErrRefused) {
-		return map[string]reviewAnswer{}, 0, 1, nil
+	if cause, ok := model.SplitCauseOf(err); ok {
+		if cause == model.SplitCauseRefused {
+			return map[string]reviewAnswer{}, 0, 1, nil
+		}
+		return map[string]reviewAnswer{}, 0, 0, nil
 	}
 	if err != nil {
 		return nil, 0, 0, err

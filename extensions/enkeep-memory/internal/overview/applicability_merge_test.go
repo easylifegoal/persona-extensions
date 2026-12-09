@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	settlepkg "github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
@@ -217,7 +218,7 @@ func TestApplicabilityMergeTightenedGate(t *testing.T) {
 		{"ops runbook", &Pattern{ID: "ov:ops", Facet: string(entry.Tools), Kind: KindOpsRunbook, EvidenceIDs: []string{"sb1"}}, ""},
 	}
 	for _, c := range cases {
-		if g, _, _ := evaluateScopedGate(st, c.p, ""); g != c.want {
+		if g, _, _ := evaluateScopedGateWithClaims(st, c.p, "", curate.ClaimsReadOff, nil); g != c.want {
 			t.Errorf("%s: gateScoped = %q, want %q", c.name, g, c.want)
 		}
 	}
@@ -231,22 +232,22 @@ func TestApplicabilityMergeProfileCoreFactAndRuleClasses(t *testing.T) {
 	r1.Type = "habit"
 	st := state(f1, fw, r1)
 	fact := &Pattern{ID: "ov:pc-fact", Facet: string(entry.Persona), Kind: KindProfileCore, RuleType: "boundary", EvidenceIDs: []string{"pf1"}}
-	if g, _, _ := evaluateScopedGate(st, fact, ""); g != "" {
+	if g, _, _ := evaluateScopedGateWithClaims(st, fact, "", curate.ClaimsReadOff, nil); g != "" {
 		t.Fatalf("fact-class profile core gate = %q, want pass", g)
 	}
 	// A self fact with a workspace scope still follows the person.
-	if !entryPlaceUnlimited(st, fw) {
+	if !entryPlaceUnlimitedLegacy(st, fw) {
 		t.Fatal("a self fact with a project scope must stay unlimited in place")
 	}
 	rule := &Pattern{ID: "ov:pc-rule", Facet: string(entry.Persona), Kind: KindProfileCore, RuleType: "identity", EvidenceIDs: []string{"pr1"}}
-	if g, _, _ := evaluateScopedGate(st, rule, ""); g != GateScenes {
+	if g, _, _ := evaluateScopedGateWithClaims(st, rule, "", curate.ClaimsReadOff, nil); g != GateScenes {
 		t.Fatalf("rule-class profile core typed identity gate = %q, want %q", g, GateScenes)
 	}
 	mixed := &Pattern{ID: "ov:pc-mixed", Facet: string(entry.Persona), Kind: KindProfileCore, RuleType: "identity", EvidenceIDs: []string{"pf1", "pr1"}}
 	if profileCoreFactClass(st, mixed.EvidenceIDs) {
 		t.Fatal("a fact mixed with a rule-like entry is rule-class")
 	}
-	snap := shadowSnapshot(st, &State{Patterns: map[string]*Pattern{rule.ID: rule}}, nil, nil, "overview_weekly", "", "", "")
+	snap := shadowSnapshotWithClaims(st, &State{Patterns: map[string]*Pattern{rule.ID: rule}}, nil, nil, "overview_weekly", "", "", "", ApplicabilityMergeShadow, curate.ClaimsReadOff, nil)
 	if !slices.Equal(snap.ProfileCoreTypedAsRule, []string{rule.ID}) {
 		t.Fatalf("identity-typed rule-class item not listed: %+v", snap.ProfileCoreTypedAsRule)
 	}
@@ -265,7 +266,7 @@ func TestApplicabilityMergeHistoryEvidence(t *testing.T) {
 	if !count(st, mixed.EvidenceIDs, "").crossScene() {
 		t.Fatal("legacy tally must see the history project as a second scene")
 	}
-	if g, _, _ := evaluateScopedGate(st, mixed, ""); g != GateScenes {
+	if g, _, _ := evaluateScopedGateWithClaims(st, mixed, "", curate.ClaimsReadOff, nil); g != GateScenes {
 		t.Fatalf("mixed history gate = %q, want %q", g, GateScenes)
 	}
 	dir := t.TempDir()

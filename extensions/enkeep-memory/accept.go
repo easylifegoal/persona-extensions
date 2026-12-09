@@ -19,7 +19,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"math/rand"
@@ -605,8 +604,12 @@ func (j *judger) ask(ctx context.Context, step, system string, schema string, it
 		resp, err := j.m.Complete(ctx, model.Request{Step: "accept_" + step, Tier: model.Small, System: system, User: string(user),
 			MaxTokens: 4000, Schema: json.RawMessage(schema)})
 		if err != nil {
-			if errors.Is(err, model.ErrRefused) {
-				j.errs = append(j.errs, step+": the model declined a batch (stopped there, not resent)")
+			if cause, ok := model.SplitCauseOf(err); ok {
+				if cause == model.SplitCauseRefused {
+					j.errs = append(j.errs, step+": the model declined a batch (stopped there, not resent)")
+				} else {
+					j.errs = append(j.errs, step+": the model returned an unreadable reply (stopped there, not resent)")
+				}
 				return
 			}
 			j.errs = append(j.errs, fmt.Sprintf("%s batch %d: %v", step, i/judgeBatch, err))

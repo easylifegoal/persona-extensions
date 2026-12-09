@@ -878,7 +878,7 @@ func runMemprofProd(stateDir, promoteMode, outDir string, applyServeGuard, write
 		}
 	}
 	if len(proj.Contacts) > 0 {
-		carrier.PersonPortraits = exportPersonPortraitsFromState(proj, asOfDay, 0, "zh-Hans", true)
+		carrier.PersonPortraits = exportPersonPortraitsFromStateWithClaims(proj, asOfDay, 0, "zh-Hans", true, sharedClaimsInput{}, nil)
 	}
 	if len(carrier.LedgerItems) > 0 || carrier.Portrait != nil || len(carrier.PersonPortraits) > 0 {
 		extras = append(extras, carrier)
@@ -1291,7 +1291,7 @@ func runMemprofDaily(stateDir, promoteMode, outDir string, applyServeGuard, writ
 		}
 	}
 	if len(proj.Contacts) > 0 {
-		carrier.PersonPortraits = exportPersonPortraitsFromState(proj, asOfDay, 0, "zh-Hans", true)
+		carrier.PersonPortraits = exportPersonPortraitsFromStateWithClaims(proj, asOfDay, 0, "zh-Hans", true, sharedClaimsInput{}, nil)
 	}
 	if len(carrier.LedgerItems) > 0 || carrier.Portrait != nil || len(carrier.PersonPortraits) > 0 {
 		extras = append(extras, carrier)

@@ -5,6 +5,7 @@ import (
 	"unicode"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 )
 
@@ -173,7 +174,11 @@ func (a *auditor) checkLine(r *ExitReport, l Line, f settle.SessionFacts) {
 	tops := a.liveEntries(ids)
 	contract := settle.MatchClaims(a.membersReading(id, tops), f)
 	judge(r, l, ids, contract)
-	if exit := settle.MatchClaims(a.exitReading(id, self, tops), f); exit.Shown != contract.Shown || exit.Reason != contract.Reason {
+	exitTops := tops
+	if len(l.ExitEntries) > 0 {
+		exitTops = a.liveEntries(l.ExitEntries)
+	}
+	if exit := settle.MatchClaims(a.exitReading(id, self, exitTops), f); exit.Shown != contract.Shown || exit.Reason != contract.Reason {
 		r.ContractMismatch = append(r.ContractMismatch, LineFinding{Line: l.ID, Entries: ids, Detail: "contract=" + gotOf(contract) + " exit=" + gotOf(exit)})
 	}
 	if self != nil {
@@ -200,54 +205,94 @@ func (a *auditor) checkLine(r *ExitReport, l Line, f settle.SessionFacts) {
 	}
 }
 
-// membersReading reads a line from its live members as the contract reads
-// an entry with members (ContractMembers), with the line's own corrections
-// acting on every member.
+// membersReading reads a line independently from state according to the member
+// contract (without delegating to exitline or settle.ContractTopEntries):
+// under claims_read=on, any leaf member already reached inside a class/abstract
+// container in tops is evaluated only under its container with container
+// exclusions intact while containers and unreached entries stay top-level so
+// 3-level chains are never over-pruned. Under claims_read=off and shadow, raw
+// tops pass straight to ContractMembers identically to the pre-wiring baseline.
 func (a *auditor) membersReading(id string, tops []*entry.Entry) settle.ClaimsReading {
 	ctx := a.in.Base
 	ctx.ID = id
 	ctx.Corrections = a.corrections(id)
+	if a.useClaims {
+		ctx.MainSpaceNames = settle.NormalizeMainSpaceNames(ctx.MainSpaceNames)
+		raw := a.buildIndependentContractMembers(tops)
+		return settle.ReadClaimsMembers(pruneReachedTopLeaves(raw), ctx)
+	}
 	return settle.ReadClaimsMembers(ContractMembers(tops, a.live, a.corrections, entry.ClaimBirthChannel), ctx)
 }
 
-// memberDepth is how deep members are read, as settle reads them.
-const memberDepth = 2
+// pruneReachedTopLeaves drops top-level leaf members that are already present
+// as leaf descendants (child.Entry != nil) inside another top-level container
+// member, without calling settle.ContractTopEntries. Containers themselves are
+// never dropped, so an outer container whose sub-container is empty at depth 2
+// can never hide that sub-container's own leaves.
+func pruneReachedTopLeaves(members []settle.ClaimsMember) []settle.ClaimsMember {
+	if len(members) < 2 {
+		return members
+	}
+	reachedLeaves := make(map[string]bool)
+	var collect func(ms []settle.ClaimsMember)
+	collect = func(ms []settle.ClaimsMember) {
+		for _, m := range ms {
+			if m.Entry != nil {
+				if id := strings.TrimSpace(m.Entry.ID); id != "" {
+					reachedLeaves[id] = true
+				}
+			}
+			if len(m.Members) > 0 {
+				collect(m.Members)
+			}
+		}
+	}
+	for _, m := range members {
+		if m.Entry == nil && len(m.Members) > 0 {
+			collect(m.Members)
+		}
+	}
+	if len(reachedLeaves) == 0 {
+		return members
+	}
+	out := make([]settle.ClaimsMember, 0, len(members))
+	for _, m := range members {
+		if m.Entry != nil && reachedLeaves[strings.TrimSpace(m.Entry.ID)] {
+			continue
+		}
+		out = append(out, m)
+	}
+	if len(out) == 0 {
+		return members
+	}
+	return out
+}
 
-// ContractMembers builds the members settle.ReadClaimsMembers reads for a
-// line resting on the given live entries, as the claims contract has it: an
-// entry with members (a class or an abstract entry) is read only from its
-// live members, never from its own entry-level fields; members go two levels
-// deep; each member carries its own corrections, which settle replays on
-// that member alone before the line's own. A member without members carries
-// its entry and birth channel, so that settle reads its fields (and whether
-// it is a fact about the user's person) from the entry itself. live returns
-// a live entry by id (nil when it is gone); corrections an entry's own
-// corrections; born an entry's birth channel.
-//
-// This is the contract's one construction. The exits are to build their
-// members by calling it when they are wired to the readings; until then the
-// audit lists the lines where the exits' own reading differs
-// (ExitReport.ContractMismatch).
-func ContractMembers(tops []*entry.Entry, live func(string) *entry.Entry, corrections func(string) []settle.ClaimsCorrection, born func(*entry.Entry) string) []settle.ClaimsMember {
-	var member func(e *entry.Entry, depth int) settle.ClaimsMember
-	member = func(e *entry.Entry, depth int) settle.ClaimsMember {
-		m := settle.ClaimsMember{Corrections: corrections(e.ID)}
+// buildIndependentContractMembers builds the two-level contract member tree
+// independently from state entries for the audit's contract side (never sharing
+// exitline's reading path) so members_contract_mismatch genuinely checks the
+// exit against the state-derived member contract.
+func (a *auditor) buildIndependentContractMembers(tops []*entry.Entry) []settle.ClaimsMember {
+	const maxDepth = 2
+	var build func(e *entry.Entry, depth int) settle.ClaimsMember
+	build = func(e *entry.Entry, depth int) settle.ClaimsMember {
+		m := settle.ClaimsMember{Corrections: a.corrections(e.ID)}
 		if !hasMembers(e) {
-			m.Entry, m.Born = e, born(e)
+			m.Entry = e
+			m.Born = entry.ClaimBirthChannel(e)
+			m.Claims = e.Claims
 			return m
 		}
-		// A container's own fields are not read: below the last level it
-		// stands for its live members, at the last level for nothing.
-		if depth < memberDepth {
-			seen := map[string]bool{}
-			for _, sid := range e.Members {
-				sid = strings.TrimSpace(sid)
-				if seen[sid] {
+		if depth < maxDepth {
+			seen := map[string]bool{strings.TrimSpace(e.ID): true}
+			for _, mid := range e.Members {
+				mid = strings.TrimSpace(mid)
+				if mid == "" || seen[mid] {
 					continue
 				}
-				seen[sid] = true
-				if se := live(sid); se != nil {
-					m.Members = append(m.Members, member(se, depth+1))
+				seen[mid] = true
+				if child := a.live(mid); child != nil {
+					m.Members = append(m.Members, build(child, depth+1))
 				}
 			}
 		}
@@ -256,17 +301,42 @@ func ContractMembers(tops []*entry.Entry, live func(string) *entry.Entry, correc
 	out := make([]settle.ClaimsMember, 0, len(tops))
 	for _, e := range tops {
 		if e != nil {
-			out = append(out, member(e, 1))
+			out = append(out, build(e, 1))
 		}
 	}
 	return out
 }
 
-// exitReading is the line read as the exits build it before they are wired
-// to the contract: a curated entry line through its own fields, a line on
-// one entry through that entry, a line on several through their entries side
-// by side, with no member nesting and no member corrections.
+// ContractMembers builds the members settle.ReadClaimsMembers reads for a
+// line resting on the given live entries by delegating to the shared
+// settle.BuildContractMembers implementation (two-level member expansion,
+// container fields omitted, per-member corrections preserved).
+func ContractMembers(tops []*entry.Entry, live func(string) *entry.Entry, corrections func(string) []settle.ClaimsCorrection, born func(*entry.Entry) string) []settle.ClaimsMember {
+	return settle.BuildContractMembers(tops, live, corrections, born, false)
+}
+
+// exitReading is the line read as the exits read it: when claims_read is on,
+// exits resolve members through exitline.ReadingFromEntriesResolved using the
+// exit's own backing list (ExitEntries when supplied); when off, the
+// pre-wiring exit model is preserved byte-identically.
 func (a *auditor) exitReading(id string, self *entry.Entry, tops []*entry.Entry) settle.ClaimsReading {
+	if a.useClaims {
+		src := &exitline.ClaimsSource{
+			Mode:              exitline.ClaimsReadOn,
+			Lookup:            a.live,
+			Corrections:       a.in.Log,
+			CorrectionIndex:   a.corrIdx,
+			CorrectionsLoaded: true,
+			GroupOf:           a.in.GroupOf,
+			KnownProjects:     a.in.Base.KnownProjects,
+			MainSpaceNames:    a.in.Base.MainSpaceNames,
+			TodoClosed:        a.in.Base.TodoClosed,
+		}
+		if self != nil {
+			return exitline.ReadingFromEntriesResolved(src, id, []*entry.Entry{self}, a.in.Base).Reading
+		}
+		return exitline.ReadingFromEntriesResolved(src, id, tops, a.in.Base).Reading
+	}
 	if self != nil {
 		return a.reading(self)
 	}

@@ -238,6 +238,7 @@ func (a *app) overviewRefresh(st *store.State) {
 	err := a.ov.Update(func(s *overview.State) (bool, error) {
 		changed = overview.RefreshWithOptions(st, s, time.Now(), overview.RefreshOptions{
 			ApplicabilityMerge: a.applicabilityMergeMode(),
+			ClaimsRead:         a.claimsReadMode(),
 			StateDir:           stateDir,
 			Logf:               a.logf,
 		})
@@ -264,7 +265,7 @@ func (a *app) overviewRunner() *overview.Runner {
 	}
 	return &overview.Runner{M: a.c.Model, Long: claudeOr(cfg.ModelLong, overviewLong), Short: claudeOr(cfg.ModelShort, overviewShort),
 		Lang: lang, Now: a.c.Now, Logf: a.logf,
-		ApplicabilityMerge: a.applicabilityMergeMode(), StateDir: stateDir}
+		ApplicabilityMerge: a.applicabilityMergeMode(), ClaimsRead: a.claimsReadMode(), StateDir: stateDir}
 }
 
 // snapshotState is the last published state, read-only; an error before the first.

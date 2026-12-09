@@ -3,7 +3,6 @@ package overview
 import (
 	"context"
 	_ "embed"
-	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -26,7 +25,7 @@ var contractsScopedPrompt string
 // scoped contracts prompt, and applyContractProposalsScoped for the model's
 // proposals.
 func (r *Runner) syncContractsScoped(ctx context.Context, st *store.State, s *State, run *Run, cutoff, now string) ([]string, error) {
-	refusedBefore := run.Counts["contracts_refused"]
+	skippedBatches := 0
 	rules := contractCandidates(st, cutoff)
 	run.Counts["contract_candidates"] = len(rules)
 	if len(rules) == 0 {
@@ -100,9 +99,15 @@ func (r *Runner) syncContractsScoped(ctx context.Context, st *store.State, s *St
 
 		var out contractOutput
 		err := r.call(ctx, run, "contracts", model.Medium, contractsScopedPrompt, contractsSchema, in, contractMaxTokens, &out)
-		if errors.Is(err, model.ErrRefused) {
-			run.Counts["contracts_refused"]++
-			run.Notes = append(run.Notes, fmt.Sprintf("contracts: the model declined batch %d", run.Counts["contract_batches"]))
+		if cause, ok := model.SplitCauseOf(err); ok {
+			skippedBatches++
+			if cause == model.SplitCauseRefused {
+				run.Counts["contracts_refused"]++
+				run.Notes = append(run.Notes, fmt.Sprintf("contracts: the model declined batch %d", run.Counts["contract_batches"]))
+			} else {
+				run.Counts["contracts_unreadable"]++
+				run.Notes = append(run.Notes, fmt.Sprintf("contracts: the model reply was unreadable for batch %d", run.Counts["contract_batches"]))
+			}
 			continue
 		}
 		if err != nil {
@@ -113,8 +118,8 @@ func (r *Runner) syncContractsScoped(ctx context.Context, st *store.State, s *St
 		touched = union(touched, batchTouched...)
 	}
 
-	// Do not advance ContractsSig when any batch was skipped due to refusal in this run.
-	if cutoff == "" && run.Counts["contracts_refused"]-refusedBefore == 0 {
+	// Do not advance ContractsSig when any batch was skipped in this run.
+	if cutoff == "" && skippedBatches == 0 {
 		s.ContractsSig = sig
 	}
 	return touched, nil
@@ -220,7 +225,7 @@ func (r *Runner) applyContractProposalsScoped(st *store.State, s *State, local m
 			p.Hard = false
 			run.Counts["contracts_diverted_ops"]++
 		}
-		recountScoped(st, p, cutoff)
+		r.recountScopedFor(st, p, cutoff)
 		promoteScoped(p)
 		touched = union(touched, p.ID)
 		run.Counts["contracts_synced"]++

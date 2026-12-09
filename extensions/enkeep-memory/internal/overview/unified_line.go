@@ -25,11 +25,12 @@ func ExitStateFor(st *store.State, unifiedLine bool) *store.State {
 // ExitOptions configures optional unified exit-line behavior for overview
 // exits. Its zero value (UnifiedLine == false) runs the legacy path unchanged.
 type ExitOptions struct {
-	UnifiedLine bool
-	RecallOnly  bool
-	LineOptions exitline.Options
-	ClaimsCtx   settlepkg.ClaimsContext
-	Audit       *exitline.AuditStats
+	UnifiedLine  bool
+	RecallOnly   bool
+	LineOptions  exitline.Options
+	ClaimsCtx    settlepkg.ClaimsContext
+	ClaimsSource *exitline.ClaimsSource
+	Audit        *exitline.AuditStats
 }
 
 // FormattedPattern pairs one formatted exitline.LineResult with its winning
@@ -106,7 +107,7 @@ func FormatPatternLines(st *store.State, s *State, opts ExitOptions) []Formatted
 	byID := make(map[string]*Pattern, len(kept))
 	for _, p := range kept {
 		byID[p.ID] = p
-		items = append(items, patternToExitItem(st, p, patternPrefix(p, lineOpts.Lang), opts.ClaimsCtx))
+		items = append(items, patternToExitItemWithSource(st, p, patternPrefix(p, lineOpts.Lang), opts.ClaimsCtx, opts.ClaimsSource))
 	}
 	results, stats := exitline.FormatLines(items, lineOpts)
 	if opts.Audit != nil {
@@ -215,6 +216,10 @@ func patternExitPoles(ps []Pole) []exitline.Pole {
 }
 
 func patternToExitItem(st *store.State, p *Pattern, prefix string, ctx settlepkg.ClaimsContext) exitline.Item {
+	return patternToExitItemWithSource(st, p, prefix, ctx, nil)
+}
+
+func patternToExitItemWithSource(st *store.State, p *Pattern, prefix string, ctx settlepkg.ClaimsContext, src *exitline.ClaimsSource) exitline.Item {
 	item := exitline.Item{
 		ID:        p.ID,
 		Lane:      patternLane(st, p),
@@ -225,17 +230,48 @@ func patternToExitItem(st *store.State, p *Pattern, prefix string, ctx settlepkg
 		Exception: strings.TrimSpace(p.Exception),
 		Poles:     patternExitPoles(p.Poles),
 	}
-	if backing := overviewBackingEntries(st, expandedCoveredIDs(st, p)); len(backing) > 0 {
-		reading := exitline.ReadingFromEntries(p.ID, backing, ctx)
-		item.Reading = &reading
+	// Under claims_read=on, pass the pattern's unflattened backing IDs so
+	// class/abstract containers expand via the member contract with container
+	// exclusions intact instead of duplicating members bare at top level.
+	var backingIDs []string
+	if src != nil && src.Active() {
+		backingIDs = overviewDirectIDs(p)
+	} else {
+		backingIDs = expandedCoveredIDs(st, p)
+	}
+	if backing := overviewBackingEntries(st, backingIDs); len(backing) > 0 {
+		effSrc := src.WithLookup(store.EntryLookup(st))
+		res := exitline.ReadingFromEntriesResolved(effSrc, p.ID, backing, ctx)
+		item.Reading = &res.Reading
+		item.Corrections = res.Corrections
 	}
 	return item
+}
+
+func overviewDirectIDs(p *Pattern) []string {
+	if p == nil {
+		return nil
+	}
+	out := make([]string, 0, len(p.EvidenceIDs)+len(p.CoveredIDs))
+	seen := make(map[string]bool, len(p.EvidenceIDs)+len(p.CoveredIDs))
+	for _, list := range [][]string{p.EvidenceIDs, p.CoveredIDs} {
+		for _, id := range list {
+			id = strings.TrimSpace(id)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 func overviewBackingEntries(st *store.State, ids []string) []*entry.Entry {
 	if st == nil || len(ids) == 0 {
 		return nil
 	}
+	lookup := store.EntryLookup(st)
 	out := make([]*entry.Entry, 0, len(ids))
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
@@ -244,7 +280,7 @@ func overviewBackingEntries(st *store.State, ids []string) []*entry.Entry {
 			continue
 		}
 		seen[id] = true
-		if e := st.Entries[id]; e != nil && e.Live() {
+		if e := lookup(id); e != nil && e.Live() {
 			out = append(out, e)
 		}
 	}

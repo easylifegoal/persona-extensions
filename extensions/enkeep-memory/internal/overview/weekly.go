@@ -4,7 +4,6 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
@@ -61,10 +61,23 @@ type Runner struct {
 	Now   func() time.Time
 	Logf  func(format string, args ...any)
 	// ApplicabilityMerge is the configured applicability_merge switch (off,
-	// shadow, on); the environment overrides it. StateDir is where the periodic
-	// sidecars and the shadow snapshots go; empty writes none.
+	// shadow, on); the environment overrides it. ClaimsRead is the configured
+	// claims_read switch (off, shadow, on; ENKEEP_CLAIMS_READ overrides it).
+	// StateDir is where the periodic sidecars and the shadow snapshots go;
+	// empty writes none.
 	ApplicabilityMerge string
+	ClaimsRead         string
 	StateDir           string
+
+	// Pass-scoped cache populated lazily on first claims lookup within a
+	// weekly/monthly pass so applicability-corrections.jsonl is read and
+	// indexed at most once per pass.
+	passClaimsSt   *store.State
+	passClaimsDir  string
+	passClaimsRaw  string
+	passClaimsMode string
+	passClaimsSrc  *exitline.ClaimsSource
+	passClaimsOK   bool
 }
 
 func (r *Runner) now() time.Time {
@@ -103,7 +116,14 @@ func (r *Runner) call(ctx context.Context, run *Run, step string, tier model.Tie
 		return err
 	}
 	if err := json.Unmarshal([]byte(jsonOf(resp.Text)), out); err != nil {
-		return fmt.Errorf("%s: answer not readable: %w", step, err)
+		var models []string
+		if resp.Model != "" {
+			models = []string{resp.Model}
+		}
+		return &model.UnreadableOutputError{
+			Message: fmt.Sprintf("%s: answer not readable: %v", step, err),
+			Models:  models,
+		}
 	}
 	return nil
 }
@@ -484,9 +504,14 @@ func (r *Runner) synthesize(ctx context.Context, st *store.State, s *State, run 
 		}
 		var out synthOutput
 		err := r.call(ctx, run, "synth", model.Medium, synthPrompt, synthSchema, in, synthMaxTokens, &out)
-		if errors.Is(err, model.ErrRefused) {
-			run.Counts["synth_refused"]++
-			run.Notes = append(run.Notes, fmt.Sprintf("%s: the model declined a batch", f))
+		if cause, ok := model.SplitCauseOf(err); ok {
+			if cause == model.SplitCauseRefused {
+				run.Counts["synth_refused"]++
+				run.Notes = append(run.Notes, fmt.Sprintf("%s: the model declined a batch", f))
+			} else {
+				run.Counts["synth_unreadable"]++
+				run.Notes = append(run.Notes, fmt.Sprintf("%s: the model reply was unreadable", f))
+			}
 			continue
 		}
 		if err != nil {
@@ -823,8 +848,12 @@ func (r *Runner) counterBatch(ctx context.Context, st *store.State, run *Run, ps
 	var out counterOutput
 	if len(in.Patterns) > 0 && slices.ContainsFunc(in.Patterns, func(p counterPattern) bool { return len(p.Candidates) > 0 }) {
 		err := r.call(ctx, run, "counter", model.Small, counterPrompt, counterSchema, in, counterMaxTok, &out)
-		if errors.Is(err, model.ErrRefused) {
-			run.Counts["counter_refused"]++
+		if cause, ok := model.SplitCauseOf(err); ok {
+			if cause == model.SplitCauseRefused {
+				run.Counts["counter_refused"]++
+			} else {
+				run.Counts["counter_unreadable"]++
+			}
 			out = counterOutput{}
 		} else if err != nil {
 			return err

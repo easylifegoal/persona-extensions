@@ -162,6 +162,20 @@ type app struct {
 	histSeams *historyRunSeams
 	// dailyBackoff tracks per-day consecutive non-paused daily failure backoff under a.mu (0.7.8).
 	dailyBackoff map[string]dailyBackoffState
+	// claimsLogMu protects the latest sanitized applicability-corrections log
+	// readability status surfaced in enkeep_rerun_status when claims_read=on.
+	claimsLogMu     sync.Mutex
+	claimsLogHealth claimsLogHealthSnapshot
+	// Optional test hooks (nil in production).
+	statCorrectionLog     func(string) (os.FileInfo, error)
+	onAfterClaimsSnapshot func()
+}
+
+type claimsLogHealthSnapshot struct {
+	unreadable bool
+	stopped    bool
+	issueCount int
+	reason     string
 }
 
 const (
@@ -541,6 +555,7 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	standingProfileChanged := old.StandingProfile != cfg.StandingProfile
 	settleV2Changed := old.SettleV2 != cfg.SettleV2
 	applicabilityMergeChanged := old.ApplicabilityMerge != cfg.ApplicabilityMerge
+	claimsReadChanged := old.ClaimsReadMode() != cfg.ClaimsReadMode()
 	selfcardAtlasChanged := old.SelfcardAtlas != cfg.SelfcardAtlas
 	wireApplicabilityChanged := old.WireApplicability != cfg.WireApplicability
 	modelRouteChanged := old.ModelRoute != cfg.ModelRoute ||
@@ -564,6 +579,7 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		cf.SettleV2 = cfg.SettleV2
 		cf.ApplicabilityMerge = cfg.ApplicabilityMerge
 		cf.ApplicabilityMergeCoercedFromConfig = cfg.ApplicabilityMergeCoercedFromConfig
+		cf.ClaimsRead = cfg.ClaimsRead
 		cf.SelfcardAtlas = cfg.SelfcardAtlas
 		cf.WireApplicability = cfg.WireApplicability
 		cf.ModelRoute = cfg.ModelRoute
@@ -634,6 +650,14 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		a.portraitMu.Unlock()
 		a.invalidateMemoryCaches()
 		log.Printf("enkeep-memory: applicability_merge is now %s", a.applicabilityMergeMode())
+	}
+	if claimsReadChanged {
+		mode := cfg.ClaimsReadMode()
+		a.portraitMu.Lock()
+		a.portraitSnap = nil
+		a.portraitMu.Unlock()
+		a.invalidateMemoryCaches()
+		log.Printf("enkeep-memory: claims_read is now %s", mode)
 	}
 	if selfcardAtlasChanged {
 		log.Printf("enkeep-memory: selfcard_atlas is now %t", cfg.SelfcardAtlasOn())
@@ -2007,6 +2031,15 @@ func (a *app) applicabilityMergeMode() string {
 		return curate.ApplicabilityMergeShadow
 	}
 	return mode
+}
+
+// claimsReadMode resolves the effective claims_read mode ($ENKEEP_CLAIMS_READ >
+// saved configuration > "off") through the Config accessor guard.
+func (a *app) claimsReadMode() string {
+	if a == nil || a.c == nil {
+		return curate.NormalizeClaimsRead(os.Getenv(curate.ClaimsReadEnv))
+	}
+	return a.cfg().ClaimsReadMode()
 }
 
 // portraitSnapshot returns the cached portrait.json snapshot or builds a deterministic in-memory view without blocking.

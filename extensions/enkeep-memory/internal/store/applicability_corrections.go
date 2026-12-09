@@ -24,8 +24,28 @@ import (
 	"syscall"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 )
+
+// EntryLookup returns the single canonical hot+cold entry lookup for st,
+// shared across exits, retirement, slot settlement, overview promotion, and
+// offline audits so live member expansion always sees the same entries.
+func EntryLookup(st *State) func(string) *entry.Entry {
+	if st == nil {
+		return nil
+	}
+	return func(id string) *entry.Entry {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return nil
+		}
+		if e := st.Entries[id]; e != nil {
+			return e
+		}
+		return st.ColdEntryByID(id)
+	}
+}
 
 // ApplicabilityCorrectionsFile is the applicability correction log inside the
 // state directory.
@@ -90,6 +110,49 @@ func LoadApplicabilityCorrections(dir string) ([]settle.ApplicabilityLogEvent, [
 	defer f.Close()
 	events, issues := settle.DecodeApplicabilityLog(f)
 	return events, issues, nil
+}
+
+// LoadApplicabilityCorrectionsStrict reads the correction log fail-closed: a
+// missing file or a clean complete read to EOF returns (events, nil, true, nil);
+// any open/read error or any malformed, truncated, or stopped line returns
+// (nil, issues, false, err) and never exposes a partial prefix of the log.
+func LoadApplicabilityCorrectionsStrict(dir string) ([]settle.ApplicabilityLogEvent, []settle.ApplicabilityLogIssue, bool, error) {
+	events, issues, err := LoadApplicabilityCorrections(dir)
+	if err != nil {
+		return nil, []settle.ApplicabilityLogIssue{{Line: 0, Reason: err.Error(), Stopped: true}}, false, err
+	}
+	if len(issues) > 0 {
+		return nil, issues, false, nil
+	}
+	return events, nil, true, nil
+}
+
+// FormatApplicabilityLogIssues returns sanitized issue counts and a short first
+// reason suitable for status lines and reports (never carrying entry text).
+func FormatApplicabilityLogIssues(issues []settle.ApplicabilityLogIssue, err error) (count int, stopped bool, reason string) {
+	count = len(issues)
+	for _, is := range issues {
+		if is.Stopped {
+			stopped = true
+		}
+		if reason == "" {
+			if is.Line > 0 {
+				reason = fmt.Sprintf("line %d: %s", is.Line, strings.TrimSpace(is.Reason))
+			} else {
+				reason = strings.TrimSpace(is.Reason)
+			}
+		}
+	}
+	if err != nil {
+		stopped = true
+		if count == 0 {
+			count = 1
+		}
+		if reason == "" {
+			reason = err.Error()
+		}
+	}
+	return count, stopped, reason
 }
 
 // applicabilityCorrectionIndex maps every readable line's id to its grade. A
@@ -239,7 +302,7 @@ func DecodeApplicabilityPairs(r io.Reader) ([]ApplicabilityPairEvent, []settle.A
 	events := make([]ApplicabilityPairEvent, 0)
 	issues := make([]settle.ApplicabilityLogIssue, 0)
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	scanner.Buffer(make([]byte, 0, 64*1024), settle.MaxApplicabilityLogLineBytes)
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++
@@ -284,7 +347,11 @@ func AppendApplicabilityPairs(dir string, evs []ApplicabilityPairEvent) (written
 		if err != nil {
 			return written, skipped, fmt.Errorf("store: encode applicability pair %d: %w", i, err)
 		}
-		batch[i] = jsonlLine{id: ev.ID, by: ev.By, line: append(b, '\n')}
+		line := append(b, '\n')
+		if len(line) > settle.MaxApplicabilityLogLineBytes {
+			return written, skipped, fmt.Errorf("store: applicability pair %d line exceeds %d bytes (got %d)", i, settle.MaxApplicabilityLogLineBytes, len(line))
+		}
+		batch[i] = jsonlLine{id: ev.ID, by: ev.By, line: line}
 		if ev.Type == ApplicabilityPairRevokeType {
 			batch[i].revokes = ev.Revokes
 		}

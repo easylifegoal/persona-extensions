@@ -57,6 +57,9 @@ func (c *Curator) dailyReport(day string, run *store.Run, f store.Funnel) string
 	fmt.Fprintf(&b, "整理：待归档 %d 条，归到已有 %d、新的一类 %d、反例 %d、失效 %d、单独一条 %d、同样内容删过而丢掉 %d。\n",
 		run.Counts["consolidate_pending"], run.Counts["consolidate_filed"], run.Counts["consolidate_new_class"], run.Counts["consolidate_counter"],
 		run.Counts["consolidate_replaced"], run.Counts["consolidate_standalone"], run.Counts["consolidate_tombstoned"])
+	if n := run.Counts["consolidate_unreadable_pending"]; n > 0 {
+		fmt.Fprintf(&b, "整理留待下轮：%d 条因模型回复截断或不可解析未归档，将在下一轮重试。\n", n)
+	}
 	fmt.Fprintf(&b, "摘要 %d 个；事实 %d、做事方式 %d、知识 %d；通过 %d、标记 %d、拒绝 %d；图谱新关系 %d、补证据 %d、取代 %d、冲突 %d。模型调用 %d 次，约 %d token。\n",
 		run.Counts["digested"], run.Counts[store.Fact], run.Counts[store.Practice], run.Counts[store.Knowledge],
 		run.Counts["passed"], run.Counts["flagged"], run.Counts["rejected"],
@@ -79,24 +82,53 @@ func (c *Curator) dailyReport(day string, run *store.Run, f store.Funnel) string
 	return b.String()
 }
 
-// writeRefusals lists the batches the model declined: each with the hub's reason and what became of it, and the
-// lines that were not read in the end. One line each, naming the unit by its ref (forgetting a source scrubs it).
+// writeRefusals lists the batches the model declined or answered unreadably, separated into two sections:
+// each with the hub's reason and what became of it, and the lines that were not read in the end. One line each,
+// naming the unit by its ref (forgetting a source scrubs it).
 func writeRefusals(b *strings.Builder, run *store.Run) {
 	if len(run.Refusals) == 0 {
 		return
 	}
-	skipped := 0
+	var refused, unreadable []store.Refusal
 	for _, r := range run.Refusals {
-		if r.Outcome == store.RefusalSkipped {
-			skipped++
+		if r.IsUnreadable() {
+			unreadable = append(unreadable, r)
+		} else {
+			refused = append(refused, r)
 		}
 	}
-	fmt.Fprintf(b, "\n## 模型拒答\n\n拒答 %d 批，拆小以后仍被拒、跳过 %d 批（摘要没读 %d 行）。\n\n",
-		len(run.Refusals), skipped, run.Counts["daily_refused_lines"])
-	b.WriteString("| 来源 | 步骤 | 行 | 原因 | 结果 |\n| --- | --- | --- | --- | --- |\n")
-	for _, r := range run.Refusals {
-		fmt.Fprintf(b, "| 「%s」%s | %s | %d–%d（%d 行） | %s | %s |\n", cell(r.Name), r.Unit, StepLabel(r.Step), r.From, r.To, r.Lines,
-			cell(r.Reason), RefusalOutcome(r.Outcome))
+	if len(refused) > 0 {
+		skipped := 0
+		for _, r := range refused {
+			if r.Outcome == store.RefusalSkipped {
+				skipped++
+			}
+		}
+		fmt.Fprintf(b, "\n## 模型拒答\n\n拒答 %d 批，拆小以后仍被拒、跳过 %d 批（摘要没读 %d 行）。\n\n",
+			len(refused), skipped, run.Counts["daily_refused_lines"])
+		b.WriteString("| 来源 | 步骤 | 行 | 原因 | 结果 |\n| --- | --- | --- | --- | --- |\n")
+		for _, r := range refused {
+			fmt.Fprintf(b, "| 「%s」%s | %s | %d–%d（%d 行） | %s | %s |\n", cell(r.Name), r.Unit, StepLabel(r.Step), r.From, r.To, r.Lines,
+				cell(r.Reason), RefusalOutcome(r.Outcome))
+		}
+	}
+	if len(unreadable) > 0 {
+		skipped, lines := 0, 0
+		for _, r := range unreadable {
+			if r.Outcome == store.RefusalSkipped {
+				skipped++
+				if r.Step == "daily" {
+					lines += r.Lines
+				}
+			}
+		}
+		fmt.Fprintf(b, "\n## 回复截断或不可解析\n\n回复截断或不可解析 %d 批，拆小以后仍不可解析、跳过 %d 批（摘要没读 %d 行）。\n\n",
+			len(unreadable), skipped, lines)
+		b.WriteString("| 来源 | 步骤 | 行 | 原因 | 结果 |\n| --- | --- | --- | --- | --- |\n")
+		for _, r := range unreadable {
+			fmt.Fprintf(b, "| 「%s」%s | %s | %d–%d（%d 行） | %s | %s |\n", cell(r.Name), r.Unit, StepLabel(r.Step), r.From, r.To, r.Lines,
+				cell(r.Reason), RefusalOutcome(r.Outcome))
+		}
 	}
 }
 
@@ -212,6 +244,9 @@ func (c *Curator) entriesReport(b *strings.Builder, run *store.Run) {
 		run.Counts["abstract_proposed"], run.Counts["abstract_blocked"], run.Counts["abstract_blocked:"+gateGeneric], run.Counts["abstract_new"],
 		run.Counts["impact_reviewed"], run.Counts["impact_none"],
 		run.Counts["relation_retired:bot"]+run.Counts["relation_retired:courtesy"])
+	if n := run.Counts["consolidate_unreadable_pending"] + run.Counts["cards_unreadable_pending"]; n > 0 {
+		fmt.Fprintf(b, "留待下轮：%d 条因模型回复截断或不可解析未处理，将在下一轮重试。\n", n)
+	}
 	if len(asks) > 0 {
 		b.WriteString("\n你确认过、但很久没再出现的（还成立吗？不回答就照旧）：\n\n")
 		for i, t := range asks {

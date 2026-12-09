@@ -74,6 +74,11 @@ var ErrUnavailable = errors.New("model unavailable to extensions")
 // again: the curator does not resend it as it is but splits it into smaller batches (curate's inBatches).
 var ErrRefused = errors.New("model declined to answer")
 
+// ErrUnreadableOutput: the model returned an empty, truncated, or non-JSON reply that cannot be parsed into the
+// step's expected output structure. Like ErrRefused, batch steps split and retry rather than marking the batch done
+// or treating the model as unavailable.
+var ErrUnreadableOutput = errors.New("model reply was unreadable")
+
 // refused says whether a model_failed error is a refusal. The hub has no code of its own for it, only the message
 // of its ErrRefused ("ai: the model declined to answer"); the other words are other upstreams' refusals. Not
 // "refused": "connection refused" is a network failure, worth retrying as it is.
@@ -228,11 +233,12 @@ func (h Hub) legacy(ctx context.Context, r Request) (Response, error) {
 			}
 		case wire.ModelErrorCodeInvalidOutput:
 			// The reply did not match the schema after the hub's second try (a model that leaves a field out, say).
-			// The curator checks every item of an answer on its own: take the reply and let those checks keep
-			// what holds, rather than lose the whole unit.
+			// The curator checks every item of an answer on its own: take the reply when it is still a valid JSON
+			// object and let those checks keep what holds; empty, truncated, or non-JSON replies are unreadable.
 			if r, ok := fromInvalidOutput(e.Data); ok {
 				return r, nil
 			}
+			return Response{}, &UnreadableOutputError{Message: e.Message, Models: []string{"purpose"}}
 		}
 	}
 	if err != nil {
@@ -300,10 +306,17 @@ func (m *Metered) CallsCount() int {
 	return m.Calls
 }
 
-// fromInvalidOutput is the reply an invalid_output error carries (wire.ModelInvalidOutput), when it has one.
+// fromInvalidOutput is the reply an invalid_output error carries (wire.ModelInvalidOutput), only when
+// the text is a complete, valid JSON object (e.g. missing or extra schema fields, not empty/truncated prose).
+// Markdown-fenced JSON (```json ... ```) is also rejected here because the hub already decodes valid
+// JSON replies into ModelCompleteResult.JSON before falling back to invalid_output.
 func fromInvalidOutput(data json.RawMessage) (Response, bool) {
 	var bad wire.ModelInvalidOutput
-	if json.Unmarshal(data, &bad) != nil || strings.TrimSpace(bad.Text) == "" {
+	if json.Unmarshal(data, &bad) != nil {
+		return Response{}, false
+	}
+	trimmed := strings.TrimSpace(bad.Text)
+	if trimmed == "" || trimmed[0] != '{' || !json.Valid([]byte(trimmed)) {
 		return Response{}, false
 	}
 	u := bad.Usage

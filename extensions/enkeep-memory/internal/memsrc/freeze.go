@@ -9,7 +9,7 @@ package memsrc
 // inside the 12-minute correction-penetration budget (10-minute fast path +
 // 1-minute Hub cache).
 //
-// The decision logic is a pure state machine (FreezeLedger.Evaluate) so the
+// The decision logic is a pure state machine (FreezeLedger.EvaluateWithClaims) so the
 // cadence and the C0/C1 break are fully unit-testable; the ledger and the
 // frozen wire entries are persisted as small 0600 sidecars in the state
 // directory so a process restart keeps the same-day freeze. Missing sidecars
@@ -22,6 +22,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
 )
 
 const (
@@ -37,23 +39,38 @@ const (
 
 // Freeze decision reasons (structured output for telemetry/tests).
 const (
-	FreezeReasonInitial        = "initial"          // never published
-	FreezeReasonDailyRollover  = "daily_rollover"   // new natural day
-	FreezeReasonCoreCorrection = "core_correction"  // C0/C1 core correction event seq advanced
-	FreezeReasonCoreChange     = "core_slot_change" // core signature changed without a new log event
-	FreezeReasonFrozenSameDay  = "frozen_same_day"  // reuse the frozen snapshot
+	FreezeReasonInitial          = "initial"                  // never published
+	FreezeReasonDailyRollover    = "daily_rollover"           // new natural day
+	FreezeReasonCoreCorrection   = "core_correction"          // C0/C1 core correction event seq advanced
+	FreezeReasonCoreChange       = "core_slot_change"         // core signature changed without a new log event
+	FreezeReasonClaimsChange     = "claims_read_change"       // effective claims_read mode switched between off/shadow and on
+	FreezeReasonClaimsCorrection = "claims_correction_change" // applicability-corrections.jsonl version changed under claims_read=on
+	FreezeReasonFrozenSameDay    = "frozen_same_day"          // reuse the frozen snapshot
 )
 
 // FreezeLedger is the persisted freeze state.
 type FreezeLedger struct {
-	Schema              string `json:"schema"`
-	FrozenDay           string `json:"frozen_day"`            // YYYY-MM-DD of the frozen publication
-	FrozenCoreSig       string `json:"frozen_core_sig"`       // CoreSlotSignature at publish
-	FrozenCorrectionSeq int    `json:"frozen_correction_seq"` // core correction-log event count at publish
-	FrozenSurfaceHash   string `json:"frozen_surface_hash,omitempty"`
-	PublishedAt         string `json:"published_at"` // RFC3339 UTC
-	PublishCount        int    `json:"publish_count"`
-	LastReason          string `json:"last_reason,omitempty"`
+	Schema                  string `json:"schema"`
+	FrozenDay               string `json:"frozen_day"`            // YYYY-MM-DD of the frozen publication
+	FrozenCoreSig           string `json:"frozen_core_sig"`       // CoreSlotSignature at publish
+	FrozenCorrectionSeq     int    `json:"frozen_correction_seq"` // core correction-log event count at publish
+	FrozenClaimsMode        string `json:"frozen_claims_mode,omitempty"`
+	FrozenClaimsCorrVersion string `json:"frozen_claims_corr_version,omitempty"`
+	FrozenSurfaceHash       string `json:"frozen_surface_hash,omitempty"`
+	PublishedAt             string `json:"published_at"` // RFC3339 UTC
+	PublishCount            int    `json:"publish_count"`
+	LastReason              string `json:"last_reason,omitempty"`
+}
+
+// normalizeFreezeClaims canonicalizes claims_read inputs for the durable
+// same-day freeze key. Both "off" and "shadow" normalize to ("", "") so the
+// freeze key stays identical to pre-claims ledgers and upgrading triggers zero
+// spurious same-day re-freeze under off or shadow.
+func normalizeFreezeClaims(claimsMode, corrVersion string) (string, string) {
+	if exitline.NormalizeClaimsRead(claimsMode) != exitline.ClaimsReadOn {
+		return "", ""
+	}
+	return exitline.ClaimsReadOn, strings.TrimSpace(corrVersion)
 }
 
 // FreezeDecision is the pure gate result.
@@ -62,15 +79,16 @@ type FreezeDecision struct {
 	Reason  string `json:"reason"`
 }
 
-// Evaluate decides whether the resident surface must be (re)published now.
-//   - an empty/zero ledger always publishes (initial);
-//   - a different natural day publishes (daily rollover, after the daily run);
-//   - a larger core correction sequence (append-only C0/C1/correction events
-//     touching core self slots) publishes immediately (correction break);
-//   - a changed core signature also publishes (a C0 confirmation or any other
-//     core value change that did not append a counted event);
-//   - otherwise the same-day frozen snapshot is reused.
-func (l *FreezeLedger) Evaluate(day, coreSig string, correctionSeq int) FreezeDecision {
+// EvaluateWithClaims decides whether the resident surface must be (re)published
+// now, honoring effective claims_read mode and (when on) the applicability
+// correction log version:
+//   - under off and shadow, claims fields are normalized to empty so the freeze
+//     key is identical to pre-claims ledgers (upgrade never triggers re-freeze);
+//   - switching between off/shadow and on on the same day breaks the freeze
+//     immediately (FreezeReasonClaimsChange);
+//   - appending an applicability correction while on breaks the freeze
+//     immediately (FreezeReasonClaimsCorrection).
+func (l *FreezeLedger) EvaluateWithClaims(day, coreSig string, correctionSeq int, claimsMode, claimsCorrVersion string) FreezeDecision {
 	if l == nil || strings.TrimSpace(l.FrozenDay) == "" {
 		return FreezeDecision{Publish: true, Reason: FreezeReasonInitial}
 	}
@@ -83,16 +101,27 @@ func (l *FreezeLedger) Evaluate(day, coreSig string, correctionSeq int) FreezeDe
 	if coreSig != "" && coreSig != l.FrozenCoreSig {
 		return FreezeDecision{Publish: true, Reason: FreezeReasonCoreChange}
 	}
+	effMode, effVer := normalizeFreezeClaims(claimsMode, claimsCorrVersion)
+	prevMode, prevVer := normalizeFreezeClaims(l.FrozenClaimsMode, l.FrozenClaimsCorrVersion)
+	if effMode != prevMode {
+		return FreezeDecision{Publish: true, Reason: FreezeReasonClaimsChange}
+	}
+	if effMode == exitline.ClaimsReadOn && effVer != prevVer {
+		return FreezeDecision{Publish: true, Reason: FreezeReasonClaimsCorrection}
+	}
 	return FreezeDecision{Publish: false, Reason: FreezeReasonFrozenSameDay}
 }
 
-// Commit records a publication. It mutates the ledger in place; the caller
-// persists it with SaveFreezeLedger.
-func (l *FreezeLedger) Commit(day, coreSig, surfaceHash, nowRFC string, correctionSeq int, reason string) {
+// CommitWithClaims records a publication including normalized claims_read
+// metadata (empty under off/shadow so JSON output stays identical to main).
+func (l *FreezeLedger) CommitWithClaims(day, coreSig, surfaceHash, nowRFC string, correctionSeq int, reason, claimsMode, claimsCorrVersion string) {
+	effMode, effVer := normalizeFreezeClaims(claimsMode, claimsCorrVersion)
 	l.Schema = FreezeSchema
 	l.FrozenDay = day
 	l.FrozenCoreSig = coreSig
 	l.FrozenCorrectionSeq = correctionSeq
+	l.FrozenClaimsMode = effMode
+	l.FrozenClaimsCorrVersion = effVer
 	l.FrozenSurfaceHash = surfaceHash
 	l.PublishedAt = nowRFC
 	l.PublishCount++

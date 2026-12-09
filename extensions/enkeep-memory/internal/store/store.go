@@ -298,9 +298,13 @@ const (
 	RefusalWeekly  = "weekly"  // a triage call: the unit goes to the weekly pass only, as when the model is down
 )
 
-// Refusal is one batch of lines the model declined to answer.
+// RefusalCauseUnreadable marks a Refusal entry whose batch failed due to a truncated or unparseable reply
+// (empty Cause means model refusal so existing refusal records serialize unchanged).
+const RefusalCauseUnreadable = "unreadable"
+
+// Refusal is one batch of lines the model declined to answer or answered unreadably.
 type Refusal struct {
-	Step    string `json:"step"` // triage | daily | memory
+	Step    string `json:"step"` // triage | daily | memory | signals_correct
 	Unit    string `json:"unit"` // "<kind>/<id>"
 	Name    string `json:"name,omitempty"`
 	Day     string `json:"day"`
@@ -309,6 +313,12 @@ type Refusal struct {
 	Lines   int    `json:"lines"`
 	Reason  string `json:"reason"` // as the hub said
 	Outcome string `json:"outcome"`
+	Cause   string `json:"cause,omitempty"` // "" / "refused" = model refusal; "unreadable" = truncated/unparseable reply
+}
+
+// IsUnreadable reports whether r records an unreadable/truncated reply rather than a model refusal.
+func (r Refusal) IsUnreadable() bool {
+	return r.Cause == RefusalCauseUnreadable
 }
 
 // SeedImport is one seed import that was written: when, from where, and what became of the items (counts only).

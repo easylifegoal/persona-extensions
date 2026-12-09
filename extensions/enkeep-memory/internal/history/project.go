@@ -423,6 +423,10 @@ func asOfDay(nowRFC string) string {
 // HistoryEntryToRecord projects one persisted/produced entry into a settle
 // Record, copying the evidence and valid-time block so settlement never aliases
 // the entry. It is the history-package counterpart of curate.EntryToSettleRecord.
+//
+// Intentional legacy valid-time reading: history-lane entries carry no
+// post-hoc applicability corrections; claims wiring for history projection is
+// tracked separately (listed in exit-audit not_seen).
 func HistoryEntryToRecord(e *entry.Entry, slot string, spec settle.SlotSpec) settle.Record {
 	rec := settle.Record{
 		ID:    e.ID,

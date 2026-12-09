@@ -243,7 +243,7 @@ func heAsk(ctx context.Context, m model.Model, memory string, qs []heAsked) (map
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
-				if firstErr == nil && !errors.Is(err, model.ErrRefused) {
+				if _, ok := model.SplitCauseOf(err); !ok && firstErr == nil {
 					firstErr = err
 				}
 				return
@@ -1164,7 +1164,7 @@ func buildHeV05DayBundle(st *store.State, ov *overview.State, f heFilter, cutoff
 	}
 
 	if v05.IncludePeoplePortraits {
-		pp := exportPersonPortraitsFromState(daySt, asOf, v05.focusLimit(), v05.lang(), true)
+		pp := exportPersonPortraitsFromStateWithClaims(daySt, asOf, v05.focusLimit(), v05.lang(), true, sharedClaimsInput{}, nil)
 		if len(pp) > 0 {
 			carrier.PersonPortraits = pp
 			bundle.personPortraits = pp

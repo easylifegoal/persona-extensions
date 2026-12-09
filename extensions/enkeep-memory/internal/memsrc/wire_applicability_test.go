@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
@@ -767,7 +769,7 @@ func TestFoldReadingForWireNoSend(t *testing.T) {
 	var audit WireApplicabilityAudit
 
 	// 1. Empty reading produces NoSend.
-	resEmpty := FoldReadingForWire(settle.ClaimsReading{ID: "synth-empty"}, nil, WireFoldOptions{Now: now}, &audit)
+	resEmpty := FoldResolvedReadingForWire("synth-empty", exitline.ResolvedReading{Reading: settle.ClaimsReading{ID: "synth-empty"}, PerEntryCorrections: true}, WireFoldOptions{Now: now}, &audit)
 	if !resEmpty.NoSend {
 		t.Fatalf("expected NoSend for empty reading, got %+v", resEmpty)
 	}
@@ -1140,7 +1142,7 @@ func TestWireBoundaryPerDimensionDegradation(t *testing.T) {
 		reading.Groups[0].App.Time.TodoEnd = &settle.TodoEndRef{TodoID: longTodoRef}
 
 		var audit WireApplicabilityAudit
-		res := FoldReadingForWire(reading, nil, WireFoldOptions{Now: now}, &audit)
+		res := FoldResolvedReadingForWire(eLongWhen.ID, exitline.ResolvedReading{Reading: reading, PerEntryCorrections: true}, WireFoldOptions{Now: now}, &audit)
 		if res.NoSend || !res.Degraded {
 			t.Fatalf("expected degraded attached result, got %+v", res)
 		}
@@ -1920,7 +1922,7 @@ func TestWireEndDateInclusiveConversion(t *testing.T) {
 		reading := exitline.ReadingFromEntries(e.ID, []*entry.Entry{e}, settle.ClaimsContext{ID: e.ID})
 		reading.Groups[0].App.Time.TodoEnd = &settle.TodoEndRef{TodoID: "todo-frost-09"}
 		var audit WireApplicabilityAudit
-		res := FoldReadingForWire(reading, nil, WireFoldOptions{Now: "2026-02-01"}, &audit)
+		res := FoldResolvedReadingForWire(e.ID, exitline.ResolvedReading{Reading: reading, PerEntryCorrections: true}, WireFoldOptions{Now: "2026-02-01"}, &audit)
 		if res.NoSend || res.Degraded || res.When == nil || res.When.End == nil {
 			t.Fatalf("unexpected result: %+v", res)
 		}
@@ -2207,7 +2209,7 @@ func TestWireWhereExclusionSafetyAndViolationOmission(t *testing.T) {
 
 		// Boundary check for blank/NBSP-only node in Excluded directly via finalizeFoldedWire.
 		var blankAudit WireApplicabilityAudit
-		resBlank := finalizeFoldedWire("e-excl-blank", settle.WireApplicability{
+		resBlank := finalizeFoldedWire("e-excl-blank", settle.ClaimsReading{}, nil, settle.WireApplicability{
 			Where: settle.WireWhere{
 				Mode:     settle.WireModeAny,
 				Excluded: []settle.WirePlace{{Kind: settle.WirePlaceProject, ID: "  \u00a0  "}},
@@ -2395,7 +2397,7 @@ func TestWireWhereExclusionSafetyAndViolationOmission(t *testing.T) {
 			settle.FoldViolationCiteMismatch,
 		} {
 			id := "e-viol-" + v
-			res := finalizeFoldedWire(id, settle.WireApplicability{
+			res := finalizeFoldedWire(id, settle.ClaimsReading{}, nil, settle.WireApplicability{
 				Where:      settle.WireWhere{Mode: settle.WireModeAny},
 				Who:        settle.WireWho{Mode: settle.WireModeUnstated},
 				When:       settle.WireWhen{Mode: settle.WireModeUnstated},
@@ -2414,7 +2416,7 @@ func TestWireWhereExclusionSafetyAndViolationOmission(t *testing.T) {
 
 		// Negative control: pure non-exclusion Inexact (including distinct cite_node_without_space
 		// and same_name_project_in_two_spaces) still emits and counts each reason separately.
-		resInexact := finalizeFoldedWire("e-inexact-ok", settle.WireApplicability{
+		resInexact := finalizeFoldedWire("e-inexact-ok", settle.ClaimsReading{}, nil, settle.WireApplicability{
 			Where:   settle.WireWhere{Mode: settle.WireModeLimited, Places: []settle.WirePlace{{Kind: settle.WirePlaceSystem, ID: "legacy-platform"}}},
 			Who:     settle.WireWho{Mode: settle.WireModeUnstated},
 			When:    settle.WireWhen{Mode: settle.WireModeUnstated},
@@ -2435,7 +2437,7 @@ func TestWireWhereExclusionSafetyAndViolationOmission(t *testing.T) {
 	// 7. Invalid calendar end date omits whole entry rather than widening time window.
 	t.Run("invalid_calendar_end_date_omits_without_widening", func(t *testing.T) {
 		var audit WireApplicabilityAudit
-		res := finalizeFoldedWire("e-bad-end-date", settle.WireApplicability{
+		res := finalizeFoldedWire("e-bad-end-date", settle.ClaimsReading{}, nil, settle.WireApplicability{
 			Where: settle.WireWhere{Mode: settle.WireModeAny},
 			Who:   settle.WireWho{Mode: settle.WireModeUnstated},
 			When:  settle.WireWhen{Mode: settle.WireModeLimited, End: &settle.WireWhenEnd{Date: "2026-02-30"}},
@@ -2545,8 +2547,10 @@ func TestWireWhereExclusionSafetyAndViolationOmission(t *testing.T) {
 }
 
 // TestWireReaderReadinessAndSnapshotDeduplicatedAudit verifies that:
-//   - the default reader (exitline.ReadingFromEntriesResolved, PerEntryCorrections=false)
-//     keeps FoldEntriesForWire inert without attaching triples and leaves ClaimsSource unread;
+//   - the shared reader (exitline.ReadingFromEntriesResolved) keeps
+//     FoldEntriesForWire inert without attaching triples and leaves ClaimsSource
+//     callbacks unread when claims_read is off/shadow (PerEntryCorrections=false),
+//     and activates wire folding when claims_read is on with CorrectionsLoaded=true;
 //   - FoldResolvedReadingForWire directly accepts exitline.ResolvedReading, staying
 //     inert when PerEntryCorrections=false, emitting exclusions when true, and
 //     omitting whole entries when 33 user exclusions exceed the Hub limit;
@@ -2560,35 +2564,53 @@ func TestWireReaderReadinessAndSnapshotDeduplicatedAudit(t *testing.T) {
 	e0 := synthWireEntry("e-read-0", "Label dormant fig cuttings in sand trays", entry.ScopeProject, "orchard-alpha", []entry.Evidence{{
 		Source: entry.SrcAgent, Ref: "agent/orchard-alpha-0", Day: "2026-08-10", Workspace: "orchard-alpha", Space: "botanical",
 	}})
-	// Stub ReadingFromEntriesResolved leaves ClaimsSource unread and always returns
-	// PerEntryCorrections=false, Corrections=nil.
-	lookupCalled := false
-	groupCalled := false
-	stubSrc := &exitline.ClaimsSource{
-		Mode:              "on",
-		Lookup:            func(string) *entry.Entry { lookupCalled = true; return nil },
-		CorrectionsLoaded: true,
-		GroupOf:           func(id string) string { groupCalled = true; return id },
-		MainSpaceNames:    []string{"main"},
-		TodoClosed:        map[string]string{"todo-1": "2026-08-01"},
-	}
-	rrStub := exitline.ReadingFromEntriesResolved(stubSrc, e0.ID, []*entry.Entry{e0}, settle.ClaimsContext{
-		Corrections: []settle.ClaimsCorrection{{Event: settle.ApplicabilityCorrection{ID: "ignored", DirectUser: true}}},
-	})
-	if rrStub.PerEntryCorrections || len(rrStub.Corrections) != 0 {
-		t.Fatalf("stub ReadingFromEntriesResolved must return PerEntryCorrections=false and nil Corrections, got %+v", rrStub)
-	}
-	if lookupCalled || groupCalled {
-		t.Fatalf("stub ReadingFromEntriesResolved must not read ClaimsSource callbacks (lookup=%v group=%v)", lookupCalled, groupCalled)
+	// When claims_read is off or shadow (or CorrectionsLoaded is false),
+	// ReadingFromEntriesResolved leaves ClaimsSource callbacks unread, clears
+	// base.Corrections, and returns PerEntryCorrections=false, Corrections=nil.
+	for _, mode := range []string{exitline.ClaimsReadOff, exitline.ClaimsReadShadow} {
+		lookupCalled := false
+		groupCalled := false
+		inactiveSrc := &exitline.ClaimsSource{
+			Mode:              mode,
+			Lookup:            func(string) *entry.Entry { lookupCalled = true; return nil },
+			CorrectionsLoaded: true,
+			GroupOf:           func(id string) string { groupCalled = true; return id },
+			MainSpaceNames:    []string{"main"},
+			TodoClosed:        map[string]string{"todo-1": "2026-08-01"},
+		}
+		rrInactive := exitline.ReadingFromEntriesResolved(inactiveSrc, e0.ID, []*entry.Entry{e0}, settle.ClaimsContext{
+			Corrections: []settle.ClaimsCorrection{{Event: settle.ApplicabilityCorrection{ID: "ignored", DirectUser: true}}},
+		})
+		if rrInactive.PerEntryCorrections || len(rrInactive.Corrections) != 0 {
+			t.Fatalf("mode %s: ReadingFromEntriesResolved must return PerEntryCorrections=false and nil Corrections, got %+v", mode, rrInactive)
+		}
+		if lookupCalled || groupCalled {
+			t.Fatalf("mode %s: ReadingFromEntriesResolved must not read ClaimsSource callbacks (lookup=%v group=%v)", mode, lookupCalled, groupCalled)
+		}
+		var inertAudit WireApplicabilityAudit
+		resInert := FoldEntriesForWire(e0.ID, []*entry.Entry{e0}, WireFoldOptions{Now: now, Source: inactiveSrc}, &inertAudit)
+		if resInert.NoSend || resInert.Where != nil || resInert.Who != nil || resInert.When != nil {
+			t.Fatalf("mode %s: default nil reader (PerEntryCorrections=false) must stay inert, got %+v", mode, resInert)
+		}
+		if !inertAudit.InactiveNoCorrections || inertAudit.SkippedNoCorrections != 1 || inertAudit.Evaluated != 0 {
+			t.Fatalf("mode %s: unexpected inert audit: %+v", mode, inertAudit)
+		}
 	}
 
-	var inertAudit WireApplicabilityAudit
-	resInert := FoldEntriesForWire(e0.ID, []*entry.Entry{e0}, WireFoldOptions{Now: now, Source: stubSrc}, &inertAudit)
-	if resInert.NoSend || resInert.Where != nil || resInert.Who != nil || resInert.When != nil {
-		t.Fatalf("default nil reader (PerEntryCorrections=false) must stay inert, got %+v", resInert)
+	// When claims_read is on and CorrectionsLoaded is true, ReadingFromEntriesResolved
+	// reports PerEntryCorrections=true and activates FoldEntriesForWire.
+	activeSrc := &exitline.ClaimsSource{
+		Mode:              exitline.ClaimsReadOn,
+		CorrectionsLoaded: true,
+		MainSpaceNames:    []string{"main"},
 	}
-	if !inertAudit.InactiveNoCorrections || inertAudit.SkippedNoCorrections != 1 || inertAudit.Evaluated != 0 {
-		t.Fatalf("unexpected inert audit: %+v", inertAudit)
+	var activeAudit WireApplicabilityAudit
+	resActive := FoldEntriesForWire(e0.ID, []*entry.Entry{e0}, WireFoldOptions{Now: now, Source: activeSrc}, &activeAudit)
+	if resActive.NoSend || resActive.Where == nil || resActive.Who == nil || resActive.When == nil {
+		t.Fatalf("claims_read=on with CorrectionsLoaded=true must emit wire triple, got %+v", resActive)
+	}
+	if activeAudit.InactiveNoCorrections || activeAudit.Evaluated != 1 || activeAudit.Attached != 1 {
+		t.Fatalf("unexpected active audit: %+v", activeAudit)
 	}
 
 	// Direct FoldResolvedReadingForWire contract with constructed ResolvedReading values.
@@ -2842,5 +2864,232 @@ func TestWireApplicabilityHardcodedLiteralBaseline(t *testing.T) {
 	}
 	if ent := byID["e-base-01"]; ent.Where == nil || ent.Where.Mode != settle.WireModeUnstated {
 		t.Errorf("e-base-01 where = %+v, want unstated", ent.Where)
+	}
+}
+
+// TestWireFoldChecksAllPartialExclusionDimensions verifies that wire folding
+// inspects every user-grade partial exclusion dimension rather than stopping at
+// the first enforceable dimension: when an entry has BOTH an enforceable user
+// where-exclusion AND a user-grade when bound that degrades at the Hub boundary
+// (to-do ref > 128 runes), the whole entry MUST be omitted with the when reason.
+func TestWireFoldChecksAllPartialExclusionDimensions(t *testing.T) {
+	longTodo := "todo-" + strings.Repeat("x", 125) // 130 runes > wireWhenRefMax (128)
+	ev := []entry.Evidence{{
+		Source: entry.SrcAssistant, Ref: "chats/synth-multi-dim", Day: "2026-12-01",
+		SessionClass: entry.SessionDirectHuman, Authority: entry.AuthDirectSelfStatement,
+		Role: "user", Who: entry.WhoSelf,
+	}}
+	c := entry.NewClaims()
+	obs, err := entry.NewClaimObs(
+		entry.ClaimKey{
+			Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}},
+			Ss: entry.ClaimStated,
+			D:  true,
+			T:  &entry.ClaimTime{Todo: longTodo},
+		},
+		"", "", "chats/synth-multi-dim", "2026-12-01", false,
+		[]entry.ClaimCoord{{S: entry.SrcAssistant, RK: "chats", Cls: string(entry.SessionDirectHuman), Au: string(entry.AuthDirectSelfStatement), Ro: "user"}},
+	)
+	if err != nil {
+		t.Fatalf("NewClaimObs: %v", err)
+	}
+	if _, err := c.Observe(obs); err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	c.SetSeen(ev)
+
+	corrs := []settle.ClaimsCorrection{{
+		Event: settle.ApplicabilityCorrection{
+			ID: "u-multi-where", At: "2026-12-02T00:00:00Z", Type: settle.ApplicabilityNotHere,
+			Dimension: settle.CorrectionDimensionPlace, DirectUser: true,
+			Place: &settle.Place{System: settle.SystemPersona, Project: "project-compost"},
+		},
+	}}
+	r := settle.ReadClaims(c, settle.ClaimsContext{
+		ID:            "synth-multi-dim",
+		KnownProjects: []string{"project-compost"},
+		Corrections:   corrs,
+	})
+	var audit WireApplicabilityAudit
+	res := FoldResolvedReadingForWire("synth-multi-dim", exitline.ResolvedReading{
+		Reading:             r,
+		Corrections:         corrs,
+		PerEntryCorrections: true,
+	}, WireFoldOptions{Now: "2026-12-05"}, &audit)
+	if !res.NoSend {
+		t.Fatalf("expected NoSend=true when second user-grade dimension (when) degrades, got NoSend=false where=%+v when=%+v", res.Where, res.When)
+	}
+	if audit.NoSend != 1 || audit.NoSendReasons[settle.UserPartialExclusionWhen] != 1 || !slices.Contains(audit.NoSendIDs, "synth-multi-dim") {
+		t.Fatalf("audit = %+v, want NoSend=1 with reason %q and ID synth-multi-dim", audit, settle.UserPartialExclusionWhen)
+	}
+}
+
+// TestWireDifferingDeadlinesClauseNeverTruncatesAndOmitsOnOverflow verifies:
+//   - when body + deadlines clause exceeds MaxText, the body is shortened while
+//     the condition clause remains 100% intact within MaxText;
+//   - when the condition clause itself cannot fit within MaxText for user-grade
+//     differing deadlines, the entry is omitted whole (NoSend=true) with reason
+//     "deadlines_clause_over_max_text" rather than emitting the widest window bare.
+func TestWireDifferingDeadlinesClauseNeverTruncatesAndOmitsOnOverflow(t *testing.T) {
+	ClearPagePoolCache()
+	const asOf = "2026-12-05"
+
+	// Subcase A: 4085-rune body + 2 differing direct deadlines -> body shortened,
+	// full condition clause preserved intact, total <= MaxText (4096 runes).
+	evLong := []entry.Evidence{
+		{Source: entry.SrcAssistant, Ref: "chats/synth-dl-a1", Day: "2026-12-01", Workspace: "project-compost", SessionClass: entry.SessionDirectHuman, Role: "user", Who: entry.WhoSelf},
+		{Source: entry.SrcAssistant, Ref: "chats/synth-dl-a2", Day: "2026-12-02", Workspace: "project-garden", SessionClass: entry.SessionDirectHuman, Role: "user", Who: entry.WhoSelf},
+	}
+	cLong := entry.NewClaims()
+	for _, spec := range []struct {
+		proj string
+		end  string
+		unit string
+		day  string
+	}{
+		{"project-compost", "2026-12-10", "chats/synth-dl-a1", "2026-12-01"},
+		{"project-garden", "2026-12-25", "chats/synth-dl-a2", "2026-12-02"},
+	} {
+		o, err := entry.NewClaimObs(
+			entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeProject, N: spec.proj}}, Ss: entry.ClaimStated, D: true, T: &entry.ClaimTime{U: spec.end}},
+			"", "", spec.unit, spec.day, false,
+			[]entry.ClaimCoord{{S: entry.SrcAssistant, RK: "chats", Ws: spec.proj, Cls: string(entry.SessionDirectHuman), Ro: "user"}},
+		)
+		if err != nil {
+			t.Fatalf("NewClaimObs long: %v", err)
+		}
+		if _, err := cLong.Observe(o); err != nil {
+			t.Fatalf("Observe long: %v", err)
+		}
+	}
+	cLong.SetSeen(evLong)
+	eLong := &entry.Entry{
+		ID: "synth-dl-long", Facet: entry.Interaction, Kind: entry.KindRule, Status: entry.Stable, Origin: entry.SelfReport,
+		Text: strings.Repeat("a", 4085), Count: 3, First: "2026-12-01", Last: "2026-12-02",
+		Evidence: evLong, Claims: cLong,
+	}
+	stLong := &store.State{Entries: map[string]*entry.Entry{eLong.ID: eLong}}
+	srcLong := &exitline.ClaimsSource{
+		Mode:              exitline.ClaimsReadOn,
+		CorrectionsLoaded: true,
+		KnownProjects:     []string{"project-compost", "project-garden"},
+	}
+	resLong, _, err := HubPageWith(stLong, nil, nil, Params{
+		Contribution:      "memory",
+		Limit:             50,
+		ResidentBytes:     4096,
+		AsOfDay:           asOf,
+		ClaimsSource:      srcLong,
+		WireApplicability: true,
+		WireSource:        srcLong,
+		WireBase:          WireReadingBase{KnownProjects: []string{"project-compost", "project-garden"}},
+	})
+	if err != nil {
+		t.Fatalf("HubPageWith long: %v", err)
+	}
+	const wantClause = "（适用：project-compost：截至2026-12-10前）"
+	var gotLong *Entry
+	for i := range resLong.Entries {
+		if resLong.Entries[i].ID == eLong.ID {
+			gotLong = &resLong.Entries[i]
+			break
+		}
+	}
+	if gotLong == nil {
+		t.Fatalf("expected synth-dl-long to emit with shortened body + intact clause, entries=%+v", resLong.Entries)
+	}
+	if n := utf8.RuneCountInString(gotLong.Text); n > MaxText {
+		t.Fatalf("synth-dl-long text rune len = %d > MaxText (%d)", n, MaxText)
+	}
+	if !strings.HasSuffix(gotLong.Text, wantClause) {
+		t.Fatalf("synth-dl-long text missing intact suffix %q (tail=%q)", wantClause, gotLong.Text[max(0, len(gotLong.Text)-96):])
+	}
+
+	// Subcase B: 31 direct project deadlines (120-char valid project slugs <= 128)
+	// plus 1 open project (total 32 <= wirePlacesMax) so the condition clause
+	// itself exceeds MaxText (4096 runes). MUST omit whole (NoSend=true) with
+	// dedicated reason "deadlines_clause_over_max_text".
+	var evOver []entry.Evidence
+	var knownOver []string
+	cOver := entry.NewClaims()
+	for i := 1; i <= 31; i++ {
+		proj := fmt.Sprintf("project-dl-%02d-%s", i, strings.Repeat("p", 106)) // 120 chars <= 128
+		knownOver = append(knownOver, proj)
+		unit := fmt.Sprintf("chats/synth-dl-o-%02d", i)
+		evOver = append(evOver, entry.Evidence{
+			Source: entry.SrcAssistant, Ref: unit, Day: "2026-12-01",
+			Workspace: proj, SessionClass: entry.SessionDirectHuman, Role: "user", Who: entry.WhoSelf,
+		})
+		o, err := entry.NewClaimObs(
+			entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeProject, N: proj}}, Ss: entry.ClaimStated, D: true, T: &entry.ClaimTime{U: "2026-12-10"}},
+			"", "", unit, "2026-12-01", false,
+			[]entry.ClaimCoord{{S: entry.SrcAssistant, RK: "chats", Ws: proj, Cls: string(entry.SessionDirectHuman), Ro: "user"}},
+		)
+		if err != nil {
+			t.Fatalf("NewClaimObs over %d: %v", i, err)
+		}
+		if _, err := cOver.Observe(o); err != nil {
+			t.Fatalf("Observe over %d: %v", i, err)
+		}
+	}
+	knownOver = append(knownOver, "project-dl-wide")
+	evOver = append(evOver, entry.Evidence{
+		Source: entry.SrcAssistant, Ref: "chats/synth-dl-o-wide", Day: "2026-12-02",
+		Workspace: "project-dl-wide", SessionClass: entry.SessionDirectHuman, Role: "user", Who: entry.WhoSelf,
+	})
+	oWide, err := entry.NewClaimObs(
+		entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeProject, N: "project-dl-wide"}}, Ss: entry.ClaimStated, D: true},
+		"", "", "chats/synth-dl-o-wide", "2026-12-02", false,
+		[]entry.ClaimCoord{{S: entry.SrcAssistant, RK: "chats", Ws: "project-dl-wide", Cls: string(entry.SessionDirectHuman), Ro: "user"}},
+	)
+	if err != nil {
+		t.Fatalf("NewClaimObs wide: %v", err)
+	}
+	if _, err := cOver.Observe(oWide); err != nil {
+		t.Fatalf("Observe wide: %v", err)
+	}
+	cOver.SetSeen(evOver)
+
+	rOver := settle.ReadClaims(cOver, settle.ClaimsContext{ID: "synth-dl-over", KnownProjects: knownOver})
+	var overAudit WireApplicabilityAudit
+	foldRes := FoldResolvedReadingForWire("synth-dl-over", exitline.ResolvedReading{
+		Reading:             rOver,
+		PerEntryCorrections: true,
+	}, WireFoldOptions{Now: asOf}, &overAudit)
+	if !foldRes.NoSend {
+		t.Fatalf("expected NoSend=true when user-grade deadlines clause exceeds MaxText, got NoSend=false deadlines=%d", len(foldRes.Raw.Deadlines))
+	}
+	if overAudit.NoSend != 1 || overAudit.NoSendReasons["deadlines_clause_over_max_text"] != 1 || !slices.Contains(overAudit.NoSendIDs, "synth-dl-over") {
+		t.Fatalf("overflow audit = %+v, want NoSend=1 with reason deadlines_clause_over_max_text and ID synth-dl-over", overAudit)
+	}
+
+	eOver := &entry.Entry{
+		ID: "synth-dl-over", Facet: entry.Interaction, Kind: entry.KindRule, Status: entry.Stable, Origin: entry.SelfReport,
+		Text: "Synthetic overflow deadlines rule.", Count: 3, First: "2026-12-01", Last: "2026-12-02",
+		Evidence: evOver, Claims: cOver,
+	}
+	stOver := &store.State{Entries: map[string]*entry.Entry{eOver.ID: eOver}}
+	srcOver := &exitline.ClaimsSource{
+		Mode:              exitline.ClaimsReadOn,
+		CorrectionsLoaded: true,
+		KnownProjects:     knownOver,
+	}
+	resOver, _, err := HubPageWith(stOver, nil, nil, Params{
+		Contribution:      "memory",
+		Limit:             50,
+		ResidentBytes:     4096,
+		AsOfDay:           asOf,
+		ClaimsSource:      srcOver,
+		WireApplicability: true,
+		WireSource:        srcOver,
+		WireBase:          WireReadingBase{KnownProjects: knownOver},
+	})
+	if err != nil {
+		t.Fatalf("HubPageWith over: %v", err)
+	}
+	for _, ent := range resOver.Entries {
+		if ent.ID == eOver.ID {
+			t.Fatalf("HubPageWith must omit synth-dl-over when deadlines clause exceeds MaxText, got entry=%+v", ent)
+		}
 	}
 }

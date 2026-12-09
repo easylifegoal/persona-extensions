@@ -755,7 +755,7 @@ func (a *app) health(ctx context.Context, r *ext.UIRequest) (*wire.View, error) 
 			Columns: []wire.TableColumn{{Title: "结论"}, {Title: "约 token"}}, Rows: rows}}})
 	}
 	if snap != nil && snap.Daily != nil && len(snap.Daily.Refusals) > 0 {
-		v.Sections = append(v.Sections, refusalSection(snap.Daily))
+		v.Sections = append(v.Sections, refusalSections(snap.Daily)...)
 	}
 	if snap != nil && snap.State != nil {
 		if sec, ok := a.healthV05Section(snap.State); ok {
@@ -894,6 +894,28 @@ func progressText(p curate.Progress, now time.Time) string {
 	return t
 }
 
+// refusalSections splits the last daily run's refusal and unreadable-reply batches into separate health sections.
+func refusalSections(r *curate.RunBrief) []wire.Section {
+	var refused, unreadable []store.Refusal
+	for _, x := range r.Refusals {
+		if x.IsUnreadable() {
+			unreadable = append(unreadable, x)
+		} else {
+			refused = append(refused, x)
+		}
+	}
+	var out []wire.Section
+	if len(refused) > 0 {
+		brief := *r
+		brief.Refusals = refused
+		out = append(out, refusalSection(&brief))
+	}
+	if len(unreadable) > 0 {
+		out = append(out, unreadableSection(r.Period, unreadable))
+	}
+	return out
+}
+
 // refusalSection lists what the model declined in the last daily run, and what became of each batch.
 func refusalSection(r *curate.RunBrief) wire.Section {
 	const maxTableRows = 100
@@ -916,6 +938,34 @@ func refusalSection(r *curate.RunBrief) wire.Section {
 		footer = fmt.Sprintf("跳过 %d 批，摘要没读 %d 行。", skipped, r.Skipped) + footer
 	}
 	return wire.Section{Title: "模型拒答 " + r.Period, Footer: footer, Items: []wire.Component{{Type: wire.ComponentTable,
+		Columns: []wire.TableColumn{{Title: "来源"}, {Title: "步骤"}, {Title: "行"}, {Title: "原因"}, {Title: "结果"}}, Rows: rows}}}
+}
+
+// unreadableSection lists batches whose model replies were truncated or unparseable in the last daily run.
+func unreadableSection(period string, items []store.Refusal) wire.Section {
+	const maxTableRows = 100
+	var rows [][]string
+	skipped, lines := 0, 0
+	for _, x := range items {
+		if x.Outcome == store.RefusalSkipped {
+			skipped++
+			if x.Step == "daily" {
+				lines += x.Lines
+			}
+		}
+		if len(rows) < maxTableRows {
+			rows = append(rows, []string{short(x.Name, 20), curate.StepLabel(x.Step), fmt.Sprintf("%d–%d（%d 行）", x.From, x.To, x.Lines),
+				short(x.Reason, 60), curate.RefusalOutcome(x.Outcome)})
+		}
+	}
+	footer := "回复截断或不可解析的一批会拆成更小的批再试；拆到很小仍不可解析的才跳过，那几行没读。"
+	if len(items) > maxTableRows {
+		footer = fmt.Sprintf("共 %d 批，仅显示前 %d 批。", len(items), maxTableRows) + footer
+	}
+	if skipped > 0 {
+		footer = fmt.Sprintf("跳过 %d 批，摘要没读 %d 行。", skipped, lines) + footer
+	}
+	return wire.Section{Title: "回复截断或不可解析 " + period, Footer: footer, Items: []wire.Component{{Type: wire.ComponentTable,
 		Columns: []wire.TableColumn{{Title: "来源"}, {Title: "步骤"}, {Title: "行"}, {Title: "原因"}, {Title: "结果"}}, Rows: rows}}}
 }
 
