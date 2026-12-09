@@ -29,11 +29,11 @@ import (
 
 // Synthetic multi-session benchmark corpus for signals.Run:
 //   - 200 synthetic sessions served via local httptest.Server HTTP pagination:
-//       * 150 ordinary folded sessions (placed first so g.Sessions accumulates early)
-//       * 25 hit+fold sessions (6 error folds each -> 150 dig segments)
-//       * 20 medium multi-page tool sessions (6 pages x 500 raw work items)
-//       * 5 heavy multi-page tool sessions (25 pages x 500 raw work items,
-//         placed late so raw unfolded buffering overlaps retained g.Sessions)
+//   - 150 ordinary folded sessions (placed first so g.Sessions accumulates early)
+//   - 25 hit+fold sessions (6 error folds each -> 150 dig segments)
+//   - 20 medium multi-page tool sessions (6 pages x 500 raw work items)
+//   - 5 heavy multi-page tool sessions (25 pages x 500 raw work items,
+//     placed late so raw unfolded buffering overlaps retained g.Sessions)
 //   - 20 synthetic ask_user cards and 100 synthetic memory summaries.
 //
 // Uses only exported package APIs (package signals_test) so this file copies
