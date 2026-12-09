@@ -465,12 +465,15 @@ func TestExitAuditWireHubCapsAssumptionFlag(t *testing.T) {
 	if repNone.WireAudit != nil {
 		t.Fatalf("none WireAudit must be nil, got %+v", repNone.WireAudit)
 	}
+	if repNone.WireAssumptions.PlacesCacheStatus != "" || repNone.WireAssumptions.PlacesCacheReason != "" {
+		t.Fatalf("none WireAssumptions must leave places_cache fields empty, got %+v", repNone.WireAssumptions)
+	}
 	rawNone, err := json.Marshal(repNone)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(rawNone), `"status":"skipped"`) || strings.Contains(string(rawNone), `"wire_applicability"`) {
-		t.Fatalf("none report JSON must mark wire status=skipped and omit wire_applicability: %s", string(rawNone))
+	if !strings.Contains(string(rawNone), `"status":"skipped"`) || strings.Contains(string(rawNone), `"wire_applicability"`) || strings.Contains(string(rawNone), `"places_cache`) {
+		t.Fatalf("none report JSON must mark wire status=skipped and omit wire_applicability and places_cache fields: %s", string(rawNone))
 	}
 	if cmdNoneErr := exitAuditCmd([]string{"-state", dir, "-today", "2026-12-07", "-resident-bytes", fmt.Sprintf("%d", memsrc.ResidentBytes), "-wire-hub-caps", "none"}); !errors.Is(cmdNoneErr, ErrExitAuditFailed) {
 		t.Fatalf("exitAuditCmd -wire-hub-caps none = %v, want ErrExitAuditFailed", cmdNoneErr)

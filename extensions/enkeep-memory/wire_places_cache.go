@@ -134,6 +134,9 @@ type wirePlacesState struct {
 	sessionFetcher WireSessionPlacesFetcher
 	fetchConvs     func(ctx context.Context) ([]convsrc.ConversationPlace, error)
 	fetchProjects  func(ctx context.Context) ([]entry.KBProject, error)
+	// saveSidecar writes wire-places-cache.json; production leaves this nil
+	// (defaulting to saveWirePlacesSidecar) and only tests override it.
+	saveSidecar func(dir string, sc *wirePlacesSidecar) error
 }
 
 func emptyWirePlacesSidecar() *wirePlacesSidecar {
@@ -759,10 +762,14 @@ func (a *app) executeWirePlacesRefresh(
 		active, _ := a.wireApplicabilityFlags()
 		a.wirePlaces.mu.Lock()
 		stillValid := !a.wirePlaces.closed && a.wirePlaces.cancelGen == passCancelGen && ctx.Err() == nil
+		saveFn := a.wirePlaces.saveSidecar
 		a.wirePlaces.mu.Unlock()
 		if active && stillValid && !a.isClosed() {
 			if dir := a.wirePlacesDir(); dir != "" {
-				if err := saveWirePlacesSidecar(dir, sidecarToSave); err != nil {
+				if saveFn == nil {
+					saveFn = saveWirePlacesSidecar
+				}
+				if err := saveFn(dir, sidecarToSave); err != nil {
 					a.logf("enkeep-memory: save %s: %v", wirePlacesCacheFile, err)
 				}
 			}

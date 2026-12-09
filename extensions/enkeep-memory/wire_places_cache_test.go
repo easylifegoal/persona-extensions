@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -739,6 +740,58 @@ func TestWirePlacesSidecarConcurrentOfflineReadAndExitAudit(t *testing.T) {
 	if repCorrupt.WireAudit == nil || repCorrupt.WireAudit.AlignedDegraded != 1 || repCorrupt.WireAudit.DegradedReasons[memsrc.WireDegradeUnalignedProject] != 1 {
 		t.Fatalf("corrupt sidecar must be treated as unloaded (unaligned_project=1), got %+v", repCorrupt.WireAudit)
 	}
+
+	// Unreadable sidecar path (directory at sidecar filename): exit-audit reports
+	// places_cache_status="discarded" with filename-only reason (never leaking
+	// the state directory's absolute path), and -wire-hub-caps none omits
+	// places_cache_* altogether without reading the sidecar.
+	if err := os.Remove(sidecarPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(sidecarPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	repUnreadable, err := runExitAudit(exitAuditOpts{
+		State:         auditDir,
+		Today:         "2026-08-15",
+		Lang:          "en",
+		ResidentBytes: 8192,
+		List:          memsrc.StandingProfileLegacy,
+		WireHubCaps:   exitAuditDefaultWireHubCaps,
+	})
+	if err != nil {
+		t.Fatalf("runExitAudit unreadable sidecar: %v", err)
+	}
+	if repUnreadable.WireAssumptions == nil || repUnreadable.WireAssumptions.PlacesCacheStatus != exitaudit.WirePlacesCacheDiscarded {
+		t.Fatalf("unreadable sidecar PlacesCache = %+v, want status=discarded", repUnreadable.WireAssumptions)
+	}
+	if !strings.Contains(repUnreadable.WireAssumptions.PlacesCacheReason, wirePlacesCacheFile) {
+		t.Fatalf("unreadable sidecar reason %q must mention %q", repUnreadable.WireAssumptions.PlacesCacheReason, wirePlacesCacheFile)
+	}
+	if strings.Contains(repUnreadable.WireAssumptions.PlacesCacheReason, auditDir) {
+		t.Fatalf("unreadable sidecar reason %q must not leak state dir path %q", repUnreadable.WireAssumptions.PlacesCacheReason, auditDir)
+	}
+	repNoneUnreadable, err := runExitAudit(exitAuditOpts{
+		State:         auditDir,
+		Today:         "2026-08-15",
+		Lang:          "en",
+		ResidentBytes: 8192,
+		List:          memsrc.StandingProfileLegacy,
+		WireHubCaps:   "none",
+	})
+	if err != nil {
+		t.Fatalf("runExitAudit none with unreadable sidecar: %v", err)
+	}
+	if repNoneUnreadable.WireAssumptions == nil || repNoneUnreadable.WireAssumptions.PlacesCacheStatus != "" || repNoneUnreadable.WireAssumptions.PlacesCacheReason != "" {
+		t.Fatalf("none WireHubCaps must not read sidecar or set places_cache fields, got %+v", repNoneUnreadable.WireAssumptions)
+	}
+	rawNoneUnreadable, err := json.Marshal(repNoneUnreadable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawNoneUnreadable), `"places_cache`) {
+		t.Fatalf("none WireHubCaps JSON must omit places_cache fields: %s", string(rawNoneUnreadable))
+	}
 }
 
 type gatedWireSessionFetcher struct {
@@ -1299,4 +1352,176 @@ func TestWirePlacesZeroHubCallsWhenInactive(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWirePlacesCancelWaitsForInFlightSaveBarrier(t *testing.T) {
+	t.Setenv(curate.WireApplicabilityEnv, "")
+
+	runBarrierCase := func(t *testing.T, triggerCancel func(a *app) error) {
+		t.Helper()
+		dir := t.TempDir()
+		st, err := store.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := newApp()
+		a.pubDebounce = -1
+		a.setHubCapabilities([]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded})
+		t.Cleanup(a.Close)
+
+		cfg := curate.Defaults()
+		cfg.WireApplicability = true
+		a.c = &curate.Curator{
+			St:   st,
+			Cfg:  cfg,
+			Loc:  time.UTC,
+			Live: &curate.Live{},
+			Lang: "zh-Hans",
+		}
+		a.c.OnPublish = a.onPublish
+
+		a.wirePlaces.fetchConvs = func(context.Context) ([]convsrc.ConversationPlace, error) {
+			return []convsrc.ConversationPlace{
+				{ID: "conv-save-barrier-1", Space: "botanical"},
+			}, nil
+		}
+
+		saveEntered := make(chan struct{})
+		saveRelease := make(chan struct{})
+		var enterOnce, releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(saveRelease) }) }
+		t.Cleanup(unblock)
+
+		var cancelReturned atomic.Bool
+		var saveFinished atomic.Bool
+		var wroteAfterCancel atomic.Bool
+		a.wirePlaces.saveSidecar = func(d string, sc *wirePlacesSidecar) error {
+			enterOnce.Do(func() { close(saveEntered) })
+			<-saveRelease
+			if cancelReturned.Load() {
+				wroteAfterCancel.Store(true)
+			}
+			err := saveWirePlacesSidecar(d, sc)
+			if cancelReturned.Load() {
+				wroteAfterCancel.Store(true)
+			}
+			saveFinished.Store(true)
+			return err
+		}
+
+		st.Lock()
+		a.openWirePlaces(st.Dir, st.S)
+		a.wirePlaces.mu.Lock()
+		a.wirePlaces.lastRefresh = time.Now().UTC()
+		a.wirePlaces.mu.Unlock()
+		a.c.Publish()
+		st.Unlock()
+		a.DrainPublish()
+
+		a.scheduleWirePlacesRefresh("test-save-barrier", false)
+		select {
+		case <-saveEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("refresh did not reach saveSidecar")
+		}
+
+		a.wirePlaces.mu.Lock()
+		prevCancelGen := a.wirePlaces.cancelGen
+		a.wirePlaces.mu.Unlock()
+
+		cancelDone := make(chan error, 1)
+		go func() {
+			err := triggerCancel(a)
+			cancelReturned.Store(true)
+			cancelDone <- err
+		}()
+
+		// Wait structurally until cancel/close has advanced cancelGen under mu.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			a.wirePlaces.mu.Lock()
+			gen := a.wirePlaces.cancelGen
+			a.wirePlaces.mu.Unlock()
+			if gen > prevCancelGen {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("cancel did not advance cancelGen")
+			}
+			runtime.Gosched()
+		}
+
+		// Yield without sleeping: while saveSidecar is paused inside the save
+		// section, cancel/close must remain blocked at the saveMu barrier.
+		cancelReturnedEarly := false
+		for i := 0; i < 5000; i++ {
+			select {
+			case err := <-cancelDone:
+				if err != nil {
+					t.Fatalf("triggerCancel error: %v", err)
+				}
+				cancelReturnedEarly = true
+			default:
+				runtime.Gosched()
+			}
+			if cancelReturnedEarly {
+				break
+			}
+		}
+		if cancelReturnedEarly {
+			unblock()
+			a.waitWirePlaces()
+			t.Fatal("cancel returned while saveSidecar was still in flight; post-cancel disk write still possible")
+		}
+
+		unblock()
+		select {
+		case err := <-cancelDone:
+			if err != nil {
+				t.Fatalf("triggerCancel error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("cancel did not return after saveSidecar was released")
+		}
+		if !saveFinished.Load() {
+			t.Fatal("cancel returned before in-flight saveSidecar completed")
+		}
+		if wroteAfterCancel.Load() {
+			t.Fatal("saveSidecar executed after cancel returned")
+		}
+
+		// After cancel returns, removing the sidecar and letting the worker exit
+		// must never observe another disk write or published conversation entry.
+		sidecarPath := filepath.Join(dir, wirePlacesCacheFile)
+		if err := os.Remove(sidecarPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("remove sidecar after cancel: %v", err)
+		}
+		a.waitWirePlaces()
+		if _, err := os.Stat(sidecarPath); !os.IsNotExist(err) {
+			t.Fatalf("wire-places-cache.json reappeared after cancel returned, stat err=%v", err)
+		}
+		if _, exists := a.wirePlaceIndexSnapshot().Conversations["conv-save-barrier-1"]; exists {
+			t.Fatal("canceled refresh published conversation entry after cancel")
+		}
+	}
+
+	t.Run("update_config_off_waits_for_in_flight_save", func(t *testing.T) {
+		runBarrierCase(t, func(a *app) error {
+			return a.UpdateConfig(json.RawMessage(`{"wire_applicability":false}`))
+		})
+	})
+
+	t.Run("cancel_refresh_waits_for_in_flight_save", func(t *testing.T) {
+		runBarrierCase(t, func(a *app) error {
+			a.cancelWirePlacesRefresh()
+			return nil
+		})
+	})
+
+	t.Run("close_waits_for_in_flight_save", func(t *testing.T) {
+		runBarrierCase(t, func(a *app) error {
+			a.closeWirePlaces()
+			return nil
+		})
+	})
 }
