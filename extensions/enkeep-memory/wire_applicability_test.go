@@ -1132,10 +1132,12 @@ func TestAppWirePlaceIndexSwapAndOffModeByteIdentical(t *testing.T) {
 		t.Fatalf("off mode drifted when WirePlaceIndex populated:\nnil=%s\nidx=%s", string(bOffNil), string(bOffIdx))
 	}
 
-	// Enable wire_applicability: idx1 aligns orchard-wt -> orchard-alpha.
+	// Enable wire_applicability (syncs published state projects when turning on),
+	// then install idx1 and verify orchard-wt -> orchard-alpha alignment.
 	if err := a.UpdateConfig(json.RawMessage(`{"wire_applicability":true}`)); err != nil {
 		t.Fatalf("UpdateConfig(true): %v", err)
 	}
+	a.setWirePlaceIndex(idx1)
 	res1, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 20})
 	if err != nil {
 		t.Fatalf("on idx1: %v", err)
