@@ -110,10 +110,18 @@ func (sc *wirePlacesSidecar) isExpired(now time.Time) bool {
 }
 
 // wirePlacesState holds the app's in-memory sidecar copy and singleflight
-// async refresher state. mu is a leaf mutex and must never be held across
-// RPCs, disk I/O, store locks, or cache invalidation.
+// async refresher state.
+//
+// Lock order: saveMu -> mu (never reversed).
+//   - saveMu serializes the sidecar validity check + disk write in
+//     executeWirePlacesRefresh against cancelWirePlacesRefresh and
+//     closeWirePlaces barriers (which release mu before acquiring saveMu) so no
+//     sidecar write can occur after cancellation or close returns.
+//   - mu is a leaf mutex and must never be held across RPCs, disk I/O, store
+//     locks, saveMu, or cache invalidation.
 type wirePlacesState struct {
 	mu             sync.Mutex
+	saveMu         sync.Mutex
 	cache          *wirePlacesSidecar
 	stateProjects  []entry.KBProject
 	stateProjHash  string
@@ -208,7 +216,11 @@ func loadWirePlacesSidecarStatusAt(dir string, now time.Time) (*wirePlacesSideca
 		if errors.Is(err, os.ErrNotExist) {
 			return emptyWirePlacesSidecar(), exitaudit.WirePlacesCacheMissing, nil
 		}
-		return emptyWirePlacesSidecar(), exitaudit.WirePlacesCacheDiscarded, err
+		var pe *os.PathError
+		if errors.As(err, &pe) {
+			return emptyWirePlacesSidecar(), exitaudit.WirePlacesCacheDiscarded, fmt.Errorf("%s %s: %w", pe.Op, wirePlacesCacheFile, pe.Err)
+		}
+		return emptyWirePlacesSidecar(), exitaudit.WirePlacesCacheDiscarded, fmt.Errorf("read %s: %w", wirePlacesCacheFile, err)
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	var sc wirePlacesSidecar
@@ -759,6 +771,7 @@ func (a *app) executeWirePlacesRefresh(
 	a.wirePlaces.mu.Unlock()
 
 	if sidecarToSave != nil && !a.readOnly {
+		a.wirePlaces.saveMu.Lock()
 		active, _ := a.wireApplicabilityFlags()
 		a.wirePlaces.mu.Lock()
 		stillValid := !a.wirePlaces.closed && a.wirePlaces.cancelGen == passCancelGen && ctx.Err() == nil
@@ -774,6 +787,7 @@ func (a *app) executeWirePlacesRefresh(
 				}
 			}
 		}
+		a.wirePlaces.saveMu.Unlock()
 	}
 
 	idx := memsrc.BuildWirePlaceIndex(effectiveProjects, nil, sessions, convs)
@@ -853,7 +867,9 @@ func fetchKBProjectsFromSource(ctx context.Context, src kbsrc.Source) ([]entry.K
 
 // cancelWirePlacesRefresh cancels any in-flight or queued background
 // wire-place refresh (for example when wire_applicability is hot-reloaded off)
-// without closing the worker permanently.
+// without closing the worker permanently. After releasing mu, it acquires and
+// releases saveMu as a barrier so any sidecar write already in flight finishes
+// before returning and no subsequent write from the canceled pass can run.
 func (a *app) cancelWirePlacesRefresh() {
 	if a == nil {
 		return
@@ -869,6 +885,9 @@ func (a *app) cancelWirePlacesRefresh() {
 	}
 	a.notifyWirePlacesDoneLocked()
 	a.wirePlaces.mu.Unlock()
+
+	a.wirePlaces.saveMu.Lock()
+	a.wirePlaces.saveMu.Unlock()
 }
 
 func (a *app) closeWirePlaces() {
@@ -887,6 +906,9 @@ func (a *app) closeWirePlaces() {
 	}
 	a.notifyWirePlacesDoneLocked()
 	a.wirePlaces.mu.Unlock()
+
+	a.wirePlaces.saveMu.Lock()
+	a.wirePlaces.saveMu.Unlock()
 }
 
 func (a *app) waitWirePlaces() {

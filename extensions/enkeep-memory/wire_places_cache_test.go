@@ -362,7 +362,7 @@ func TestWirePlacesKBChangedSingleflightRefreshAndRaceSafety(t *testing.T) {
 	a.wirePlaces.fetchConvs = func(context.Context) ([]convsrc.ConversationPlace, error) {
 		convFetchCount.Add(1)
 		return []convsrc.ConversationPlace{
-			{ID: "conv-leader-9", Main: false, Space: "", Project: "orchard-alpha"},
+			{ID: "conv-leader-9", Space: "", Project: "orchard-alpha"},
 		}, nil
 	}
 
@@ -930,7 +930,7 @@ func TestWirePlacesRefreshDoesNotRevertNewerPublishProjects(t *testing.T) {
 	a.wirePlaces.sessionFetcher = gate
 	a.wirePlaces.fetchConvs = func(context.Context) ([]convsrc.ConversationPlace, error) {
 		return []convsrc.ConversationPlace{
-			{ID: "conv-race-1", Main: false, Space: "botanical", Project: ""},
+			{ID: "conv-race-1", Space: "botanical", Project: ""},
 		}, nil
 	}
 
@@ -1023,7 +1023,7 @@ func TestWirePlacesRefreshVsConfigHotReload(t *testing.T) {
 		a.wirePlaces.fetchConvs = func(context.Context) ([]convsrc.ConversationPlace, error) {
 			convCalls.Add(1)
 			return []convsrc.ConversationPlace{
-				{ID: "conv-hot-1", Main: false, Space: "", Project: "orchard-alpha"},
+				{ID: "conv-hot-1", Space: "", Project: "orchard-alpha"},
 			}, nil
 		}
 
@@ -1129,7 +1129,7 @@ func TestWirePlacesRefreshVsConfigHotReload(t *testing.T) {
 				return nil, ctx.Err()
 			case <-release:
 				return []convsrc.ConversationPlace{
-					{ID: "conv-should-not-write", Main: false, Space: "botanical"},
+					{ID: "conv-should-not-write", Space: "botanical"},
 				}, nil
 			}
 		}

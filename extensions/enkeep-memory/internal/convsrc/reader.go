@@ -21,9 +21,7 @@ type Conversation struct {
 	Title   string
 	Updated time.Time // its last activity
 	Origin  string    // hub conversation origin: user, channel, extension, spawned, task…
-	Main    bool      // true for the main conversation
-	Space   string    // non-main space slug ("": main conversation, main space, or direction leader)
-	Project string    // bound KB project slug of a direction-leader conversation ("" elsewhere)
+	Space   string    // assistant space slug ("": main space, "health", "finance"…)
 }
 
 // Reader is where the conversations come from: the hub (assistant.read, nwverse/persona#1292) or, offline, a copy of
@@ -143,7 +141,6 @@ type hubConversationsResult struct {
 // for one assistant conversation returned by assistant.conversations.
 type ConversationPlace struct {
 	ID      string
-	Main    bool
 	Space   string
 	Project string
 }
@@ -185,7 +182,6 @@ func (h Hub) Conversations(ctx context.Context, since, until time.Time) ([]Conve
 				continue
 			}
 			space := firstSpace(c.Space, c.OriginSpace, InferSpace(c.ID, c.Title))
-			project := strings.TrimSpace(c.Project)
 			switch {
 			case UserOrigin(c.Origin):
 				// User-opened main, channel, or space-extension conversation.
@@ -214,7 +210,7 @@ func (h Hub) Conversations(ctx context.Context, since, until time.Time) ([]Conve
 			default:
 				continue
 			}
-			out = append(out, Conversation{ID: c.ID, Title: c.Title, Updated: c.Updated, Origin: c.Origin, Main: c.Main, Space: space, Project: project})
+			out = append(out, Conversation{ID: c.ID, Title: c.Title, Updated: c.Updated, Origin: c.Origin, Space: space})
 		}
 		if r.NextOffset == nil || *r.NextOffset <= p.Offset {
 			return out, nil
@@ -263,7 +259,6 @@ func (h Hub) ConversationPlaces(ctx context.Context, since time.Time) ([]Convers
 			}
 			out = append(out, ConversationPlace{
 				ID:      id,
-				Main:    c.Main,
 				Space:   space,
 				Project: project,
 			})

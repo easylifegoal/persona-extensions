@@ -309,17 +309,18 @@ func TestHubConversationPlacesAndLeaderGeometry(t *testing.T) {
 	}
 
 	wantPlaces := []ConversationPlace{
-		{ID: "conv-main", Main: true, Space: "", Project: ""},
-		{ID: "conv-leader-1", Main: false, Space: "", Project: "Orchard-Alpha"},
-		{ID: "conv-space-1", Main: false, Space: "Botanical", Project: ""},
-		{ID: "conv-plain-1", Main: false, Space: "", Project: ""},
+		{ID: "conv-main", Space: "", Project: ""},
+		{ID: "conv-leader-1", Space: "", Project: "Orchard-Alpha"},
+		{ID: "conv-space-1", Space: "Botanical", Project: ""},
+		{ID: "conv-plain-1", Space: "", Project: ""},
 	}
 	if !slices.Equal(places, wantPlaces) {
 		t.Fatalf("places = %+v, want %+v", places, wantPlaces)
 	}
 
-	// Conversations preserves the main-branch space inference unchanged while
-	// additionally decoding Main and Project.
+	// Conversations preserves the main-branch Conversation struct and space
+	// inference unchanged; wire alignment reads coordinates solely via
+	// ConversationPlaces.
 	cs, err := (Hub{H: hub}).Conversations(context.Background(), time.Date(2026, 11, 12, 0, 0, 0, 0, time.UTC), time.Time{})
 	if err != nil {
 		t.Fatalf("Conversations: %v", err)
@@ -332,18 +333,18 @@ func TestHubConversationPlacesAndLeaderGeometry(t *testing.T) {
 	if !ok {
 		t.Fatalf("conv-leader-1 missing from Conversations: %+v", cs)
 	}
-	if leader.Space != "should-clear" || leader.Project != "Orchard-Alpha" {
-		t.Fatalf("leader conversation = %+v, want Space=\"should-clear\" Project=\"Orchard-Alpha\"", leader)
+	if leader.Space != "should-clear" {
+		t.Fatalf("leader conversation = %+v, want Space=\"should-clear\"", leader)
 	}
 	mainConv, ok := byID["conv-main"]
-	if !ok || !mainConv.Main || mainConv.Space != "should-clear" || mainConv.Project != "should-clear" {
-		t.Fatalf("main conversation = %+v, want Main=true Space=\"should-clear\" Project=\"should-clear\"", mainConv)
+	if !ok || mainConv.Space != "should-clear" {
+		t.Fatalf("main conversation = %+v, want Space=\"should-clear\"", mainConv)
 	}
 }
 
-// Parity regression: Hub.Conversations must preserve the main-branch space
-// inference and origin="task" admission rules regardless of wire_applicability,
-// while additionally decoding Main and Project.
+// Parity regression: Hub.Conversations must preserve the main-branch
+// Conversation shape, space inference, and origin="task" admission rules
+// regardless of wire_applicability.
 func TestHubConversationsSpaceInferenceMatchesMainBaseline(t *testing.T) {
 	at := func(h int) time.Time { return time.Date(2026, 11, 12, h, 0, 0, 0, time.UTC) }
 	hub := hubFor(t, map[string]func(json.RawMessage) (any, error){
@@ -376,16 +377,16 @@ func TestHubConversationsSpaceInferenceMatchesMainBaseline(t *testing.T) {
 	}
 
 	mainConv, ok := byID["conv-main-tagged"]
-	if !ok || !mainConv.Main || mainConv.Space != "health" || mainConv.Project != "" {
-		t.Fatalf("conv-main-tagged = %+v (ok=%v), want Main=true Space=\"health\" Project=\"\"", mainConv, ok)
+	if !ok || mainConv.Space != "health" || mainConv.Origin != "user" {
+		t.Fatalf("conv-main-tagged = %+v (ok=%v), want Space=\"health\" Origin=\"user\"", mainConv, ok)
 	}
 	leaderConv, ok := byID["conv-leader-tagged"]
-	if !ok || leaderConv.Space != "botanical" || leaderConv.Project != "Orchard-Alpha" {
-		t.Fatalf("conv-leader-tagged = %+v (ok=%v), want Space=\"botanical\" Project=\"Orchard-Alpha\"", leaderConv, ok)
+	if !ok || leaderConv.Space != "botanical" || leaderConv.Origin != "spawned" {
+		t.Fatalf("conv-leader-tagged = %+v (ok=%v), want Space=\"botanical\" Origin=\"spawned\"", leaderConv, ok)
 	}
 	taskConv, ok := byID["conv-task-tagged"]
-	if !ok || taskConv.Space != "health" || taskConv.Project != "Orchard-Alpha" {
-		t.Fatalf("conv-task-tagged = %+v (ok=%v), want admitted with Space=\"health\" Project=\"Orchard-Alpha\"", taskConv, ok)
+	if !ok || taskConv.Space != "health" || taskConv.Origin != "task" {
+		t.Fatalf("conv-task-tagged = %+v (ok=%v), want admitted with Space=\"health\" Origin=\"task\"", taskConv, ok)
 	}
 }
 
@@ -408,8 +409,8 @@ func TestHubConversationPlacesNoOriginSpaceFallbackAndPageLimitError(t *testing.
 			t.Fatalf("ConversationPlaces: %v", err)
 		}
 		want := []ConversationPlace{
-			{ID: "conv-origin-only", Main: false, Space: "", Project: ""},
-			{ID: "conv-explicit-space", Main: false, Space: "orchard", Project: ""},
+			{ID: "conv-origin-only", Space: "", Project: ""},
+			{ID: "conv-explicit-space", Space: "orchard", Project: ""},
 		}
 		if !slices.Equal(places, want) {
 			t.Fatalf("places = %+v, want %+v", places, want)

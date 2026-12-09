@@ -350,13 +350,18 @@ func runExitAudit(o exitAuditOpts) (*exitaudit.Report, error) {
 		return nil, err
 	}
 	entries := exitAuditEntries(st, cands, files, log)
-	auditRefTime := time.Now().UTC()
-	if parsedDay, perr := time.Parse("2006-01-02", today); perr == nil {
-		auditRefTime = parsedDay.Add(24 * time.Hour)
+	var wirePlaces *wirePlacesSidecar
+	var wirePlacesStatus string
+	var wirePlacesErr error
+	if memsrc.HubSupportsWireApplicability(wireHubCaps) {
+		auditRefTime := time.Now().UTC()
+		if parsedDay, perr := time.Parse("2006-01-02", today); perr == nil {
+			auditRefTime = parsedDay.Add(24 * time.Hour)
+		}
+		wirePlaces, wirePlacesStatus, wirePlacesErr = loadWirePlacesSidecarStatusAt(dir, auditRefTime)
 	}
-	wirePlaces, wirePlacesStatus, wirePlacesErr := loadWirePlacesSidecarStatusAt(dir, auditRefTime)
 	wireAssumptions, wireAudit := exitAuditWireApplicabilityWithPlaces(st, extras, today, room, mode, log, exitAuditGroupOf, wireHubCaps, wirePlaces)
-	if wireAssumptions != nil {
+	if wireAssumptions != nil && memsrc.HubSupportsWireApplicability(wireHubCaps) {
 		wireAssumptions.PlacesCacheStatus = wirePlacesStatus
 		if wirePlacesErr != nil {
 			wireAssumptions.PlacesCacheReason = strings.TrimSpace(wirePlacesErr.Error())

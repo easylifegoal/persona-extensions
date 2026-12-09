@@ -699,12 +699,6 @@ func droppedPlaceExclusionIsUserGrade(r settle.ClaimsReading, corrections []sett
 	return false
 }
 
-func finalizeFoldedWire(id string, w settle.WireApplicability, opts WireFoldOptions, audit *WireApplicabilityAudit) WireFoldResult {
-	// Direct callers without raw corrections conservatively treat
-	// FoldInexactExclusionDrop as user-grade.
-	return finalizeFoldedWireWithContext(id, w, nil, true, opts, audit)
-}
-
 func finalizeFoldedWireWithContext(id string, w settle.WireApplicability, backing []*entry.Entry, exclDropUserGrade bool, opts WireFoldOptions, audit *WireApplicabilityAudit) WireFoldResult {
 	if audit != nil {
 		for _, reason := range w.Inexact {

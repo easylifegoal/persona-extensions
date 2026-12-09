@@ -19,6 +19,12 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
+func finalizeFoldedWire(id string, w settle.WireApplicability, opts WireFoldOptions, audit *WireApplicabilityAudit) WireFoldResult {
+	// Direct callers without raw corrections conservatively treat
+	// FoldInexactExclusionDrop as user-grade.
+	return finalizeFoldedWireWithContext(id, w, nil, true, opts, audit)
+}
+
 // ValidateWireTripleForHub validates all three wire applicability blocks in
 // tests by delegating where checks to collectWireWhereBoundsIssues (plus the
 // Hub <= 32 caps on excluded and reincluded enforced by resolveWireWhereIssue)
