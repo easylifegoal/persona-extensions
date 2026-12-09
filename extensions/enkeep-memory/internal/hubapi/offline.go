@@ -485,8 +485,10 @@ func FoldWork(items []Item, known bool) []Item {
 	return w.finish()
 }
 
-// containsFoldASCII reports whether s contains the lowercase ASCII substring
-// lowerSub using ASCII case-folding without allocating a lowercased copy.
+var editWriteKeywords = [...]string{"edit", "write"}
+
+// containsFoldASCII reports whether pure-ASCII s contains the lowercase ASCII
+// substring lowerSub without allocating a lowercased copy.
 func containsFoldASCII(s, lowerSub string) bool {
 	n := len(lowerSub)
 	if len(s) < n {
@@ -508,10 +510,29 @@ func containsFoldASCII(s, lowerSub string) bool {
 }
 
 // isEditWriteTool reports whether tool is an edit/write tool whose input JSON
-// may carry a written file_path or notebook_path. Shared by editedFileBytes
-// and streaming HTTP folding so the predicate exists in one place.
+// may carry a written file_path or notebook_path. Shared by editedFileBytes,
+// workFolder.addItem, and streaming HTTP folding so the predicate exists in one
+// place. Pure-ASCII names use the zero-allocation fast path; any name with a
+// byte >= 0x80 falls back to strings.ToLower + strings.Contains over the same
+// keyword list for strict Unicode case-folding equivalence (e.g. U+0130 -> 'i').
 func isEditWriteTool(tool string) bool {
-	return containsFoldASCII(tool, "edit") || containsFoldASCII(tool, "write")
+	for i := 0; i < len(tool); i++ {
+		if tool[i] >= 0x80 {
+			low := strings.ToLower(tool)
+			for _, kw := range editWriteKeywords {
+				if strings.Contains(low, kw) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	for _, kw := range editWriteKeywords {
+		if containsFoldASCII(tool, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // editedFileBytes extracts the written file path from raw tool_input JSON bytes
