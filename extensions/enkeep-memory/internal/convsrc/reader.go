@@ -160,6 +160,12 @@ const ConversationPlacesDefaultSince = "2020-01-01T00:00:00Z"
 // coordinate-cache refreshes so an unexpected next_offset cannot loop forever.
 const maxConversationPlacePages = 200
 
+// ErrConversationPlacesTruncated is returned by Hub.ConversationPlaces when
+// pagination reaches maxConversationPlacePages while the hub still reports a
+// next_offset, so callers never silently treat a partial conversation table as
+// complete.
+var ErrConversationPlacesTruncated = errors.New("assistant.conversations exceeded page limit")
+
 // Hub reads the conversations with assistant.conversations and assistant.messages (scope assistant.read).
 type Hub struct{ H *ext.Hub }
 
@@ -180,18 +186,8 @@ func (h Hub) Conversations(ctx context.Context, since, until time.Time) ([]Conve
 			if c.Updated.Before(since) {
 				continue
 			}
+			space := firstSpace(c.Space, c.OriginSpace, InferSpace(c.ID, c.Title))
 			project := strings.TrimSpace(c.Project)
-			var space string
-			switch {
-			case c.Main:
-				space, project = "", ""
-			case project != "":
-				// Direction-leader conversations have an empty space coordinate even
-				// when they plan work for a space.
-				space = ""
-			default:
-				space = firstSpace(c.Space, c.OriginSpace, InferSpace(c.ID, c.Title))
-			}
 			switch {
 			case UserOrigin(c.Origin):
 				// User-opened main, channel, or space-extension conversation.
@@ -261,9 +257,6 @@ func (h Hub) ConversationPlaces(ctx context.Context, since time.Time) ([]Convers
 			seen[id] = true
 			project := c.Project
 			space := c.Space
-			if space == "" {
-				space = c.OriginSpace
-			}
 			if c.Main {
 				space, project = "", ""
 			} else if project != "" {
@@ -282,7 +275,7 @@ func (h Hub) ConversationPlaces(ctx context.Context, since time.Time) ([]Convers
 		}
 		p.Offset = *r.NextOffset
 	}
-	return out, nil
+	return out, fmt.Errorf("assistant.conversations exceeded %d pages: %w", maxConversationPlacePages, ErrConversationPlacesTruncated)
 }
 
 // maxPages bounds one conversation-day's reading: a page can be empty after a long stretch of tool work, so the
@@ -481,7 +474,7 @@ func (t *Transcripts) Conversations(_ context.Context, since, until time.Time) (
 			})
 		}
 	}
-	return out, nil
+	return out, fmt.Errorf("assistant.conversations exceeded %d pages: %w", maxConversationPlacePages, ErrConversationPlacesTruncated)
 }
 
 func (t *Transcripts) Messages(_ context.Context, id string, since, until time.Time) ([]Turn, error) {
@@ -499,5 +492,5 @@ func (t *Transcripts) Messages(_ context.Context, id string, since, until time.T
 			out = append(out, tu)
 		}
 	}
-	return out, nil
+	return out, fmt.Errorf("assistant.conversations exceeded %d pages: %w", maxConversationPlacePages, ErrConversationPlacesTruncated)
 }

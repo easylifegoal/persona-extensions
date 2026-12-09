@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/convsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitaudit"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
@@ -59,6 +60,14 @@ func (unavailableWireSessionPlacesFetcher) FetchSessionPlaces(context.Context, [
 	return nil, ErrWireSessionPlacesUnavailable
 }
 
+func isUnavailableWireSessionPlacesFetcher(f WireSessionPlacesFetcher) bool {
+	if f == nil {
+		return true
+	}
+	_, ok := f.(unavailableWireSessionPlacesFetcher)
+	return ok
+}
+
 // wirePlacesSidecar is the lightweight on-disk sidecar keeping resolved hub
 // conversation and session coordinates separate from state.json so
 // memory.entries reads only immutable snapshots with zero synchronous RPCs.
@@ -68,10 +77,13 @@ func (unavailableWireSessionPlacesFetcher) FetchSessionPlaces(context.Context, [
 //     Sync + Close + atomic os.Rename (never written by memory.entries,
 //     readOnly mode, or offline exit-audit).
 //   - Readers: online startup (openWirePlaces) and offline exit-audit
-//     (loadWirePlacesSidecarAt) read atomically via os.ReadFile.
+//     (loadWirePlacesSidecarStatusAt) read atomically via os.ReadFile.
 //   - Incomplete, corrupt, version-mismatched, or expired sidecars are
 //     discarded wholesale (never partially loaded) and treated as unloaded so
 //     resolveWireWhereIssue applies the conservative path.
+//   - Retention note: Conversations and Sessions merge monotonically across
+//     refreshes and UpdatedAt tracks whole-file freshness against
+//     wirePlacesSidecarMaxAge rather than per-entry expiration.
 type wirePlacesSidecar struct {
 	Version       int                                     `json:"version"`
 	UpdatedAt     string                                  `json:"updated_at,omitempty"`
@@ -103,11 +115,17 @@ func (sc *wirePlacesSidecar) isExpired(now time.Time) bool {
 type wirePlacesState struct {
 	mu             sync.Mutex
 	cache          *wirePlacesSidecar
-	liveProjects   []entry.KBProject
+	stateProjects  []entry.KBProject
 	stateProjHash  string
+	stateProjGen   uint64
+	liveProjects   []entry.KBProject
+	indexGen       uint64
+	publishedGen   uint64
+	cancelGen      uint64
 	lastRefresh    time.Time
 	dirty          bool
 	needKB         bool
+	needConvs      bool
 	running        bool
 	closed         bool
 	cancel         context.CancelFunc
@@ -169,39 +187,48 @@ func loadWirePlacesSidecar(dir string) (*wirePlacesSidecar, error) {
 // an empty sidecar alongside an error so callers fall back to the unloaded
 // conservative path rather than using partial or stale data.
 func loadWirePlacesSidecarAt(dir string, now time.Time) (*wirePlacesSidecar, error) {
+	sc, _, err := loadWirePlacesSidecarStatusAt(dir, now)
+	return sc, err
+}
+
+// loadWirePlacesSidecarStatusAt reads wire-places-cache.json read-only from dir
+// and returns the loaded sidecar alongside its explicit cache status
+// (loaded / missing / discarded) so offline exit-audit can distinguish a
+// missing sidecar from a discarded corrupt or expired sidecar.
+func loadWirePlacesSidecarStatusAt(dir string, now time.Time) (*wirePlacesSidecar, string, error) {
 	if strings.TrimSpace(dir) == "" {
-		return emptyWirePlacesSidecar(), nil
+		return emptyWirePlacesSidecar(), exitaudit.WirePlacesCacheMissing, nil
 	}
 	p := filepath.Join(dir, wirePlacesCacheFile)
 	raw, err := os.ReadFile(p)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return emptyWirePlacesSidecar(), nil
+			return emptyWirePlacesSidecar(), exitaudit.WirePlacesCacheMissing, nil
 		}
-		return emptyWirePlacesSidecar(), err
+		return emptyWirePlacesSidecar(), exitaudit.WirePlacesCacheDiscarded, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	var sc wirePlacesSidecar
 	if err := dec.Decode(&sc); err != nil {
-		return emptyWirePlacesSidecar(), fmt.Errorf("decode %s: %w", wirePlacesCacheFile, err)
+		return emptyWirePlacesSidecar(), exitaudit.WirePlacesCacheDiscarded, fmt.Errorf("decode %s: %w", wirePlacesCacheFile, err)
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return emptyWirePlacesSidecar(), fmt.Errorf("decode %s: trailing data", wirePlacesCacheFile)
+		return emptyWirePlacesSidecar(), exitaudit.WirePlacesCacheDiscarded, fmt.Errorf("decode %s: trailing data", wirePlacesCacheFile)
 	}
 	if sc.Version != wirePlacesCacheVersion {
-		return emptyWirePlacesSidecar(), fmt.Errorf("unsupported %s version %d", wirePlacesCacheFile, sc.Version)
+		return emptyWirePlacesSidecar(), exitaudit.WirePlacesCacheDiscarded, fmt.Errorf("unsupported %s version %d", wirePlacesCacheFile, sc.Version)
 	}
 	if sc.hasEntries() {
 		if sc.UpdatedAt == "" {
-			return emptyWirePlacesSidecar(), fmt.Errorf("%s missing updated_at", wirePlacesCacheFile)
+			return emptyWirePlacesSidecar(), exitaudit.WirePlacesCacheDiscarded, fmt.Errorf("%s missing updated_at", wirePlacesCacheFile)
 		}
 		ts, err := time.Parse(time.RFC3339, sc.UpdatedAt)
 		if err != nil {
-			return emptyWirePlacesSidecar(), fmt.Errorf("%s invalid updated_at: %w", wirePlacesCacheFile, err)
+			return emptyWirePlacesSidecar(), exitaudit.WirePlacesCacheDiscarded, fmt.Errorf("%s invalid updated_at: %w", wirePlacesCacheFile, err)
 		}
 		if !now.IsZero() && now.Sub(ts) > wirePlacesSidecarMaxAge {
-			return emptyWirePlacesSidecar(), fmt.Errorf("%s expired (updated %s)", wirePlacesCacheFile, sc.UpdatedAt)
+			return emptyWirePlacesSidecar(), exitaudit.WirePlacesCacheDiscarded, fmt.Errorf("%s expired (updated %s)", wirePlacesCacheFile, sc.UpdatedAt)
 		}
 	}
 	clean := emptyWirePlacesSidecar()
@@ -232,7 +259,7 @@ func loadWirePlacesSidecarAt(dir string, now time.Time) (*wirePlacesSidecar, err
 			}
 		}
 	}
-	return clean, nil
+	return clean, exitaudit.WirePlacesCacheLoaded, nil
 }
 
 // saveWirePlacesSidecar atomically writes wire-places-cache.json in dir via a
@@ -328,6 +355,46 @@ func (a *app) wireSessionPlacesFetcherLocked() WireSessionPlacesFetcher {
 	return unavailableWireSessionPlacesFetcher{}
 }
 
+// publishWirePlaceIndex stores idx atomically only if its monotonic build
+// generation is strictly newer than the last published generation and the app
+// has not closed. Uses leaf mutex wirePlaces.mu strictly around the generation
+// guard and lock-free atomic.Pointer store.
+func (a *app) publishWirePlaceIndex(gen uint64, idx *memsrc.WirePlaceIndex) bool {
+	if a == nil || idx == nil {
+		return false
+	}
+	a.wirePlaces.mu.Lock()
+	defer a.wirePlaces.mu.Unlock()
+	if a.wirePlaces.closed || gen <= a.wirePlaces.publishedGen {
+		return false
+	}
+	a.wirePlaces.publishedGen = gen
+	prev := a.wirePlaceIndexSnapshot()
+	if prev != nil && prev.Version == idx.Version {
+		return false
+	}
+	a.setWirePlaceIndex(idx)
+	return true
+}
+
+func (a *app) publishWirePlaceIndexForPass(gen, passCancelGen uint64, idx *memsrc.WirePlaceIndex) bool {
+	if a == nil || idx == nil {
+		return false
+	}
+	a.wirePlaces.mu.Lock()
+	defer a.wirePlaces.mu.Unlock()
+	if a.wirePlaces.closed || a.wirePlaces.cancelGen != passCancelGen || gen <= a.wirePlaces.publishedGen {
+		return false
+	}
+	a.wirePlaces.publishedGen = gen
+	prev := a.wirePlaceIndexSnapshot()
+	if prev != nil && prev.Version == idx.Version {
+		return false
+	}
+	a.setWirePlaceIndex(idx)
+	return true
+}
+
 // openWirePlaces loads wire-places-cache.json at startup and publishes the
 // initial immutable WirePlaceIndex without issuing any RPCs.
 func (a *app) openWirePlaces(dir string, st *store.State) {
@@ -345,12 +412,16 @@ func (a *app) openWirePlaces(dir string, st *store.State) {
 	stateHash := fingerprintKBProjects(stateProjects)
 	a.wirePlaces.mu.Lock()
 	a.wirePlaces.cache = cloneWirePlacesSidecar(sc)
+	a.wirePlaces.stateProjects = cloneKBProjects(stateProjects)
 	a.wirePlaces.stateProjHash = stateHash
+	a.wirePlaces.stateProjGen++
 	a.wirePlaces.liveProjects = nil
+	a.wirePlaces.indexGen++
+	gen := a.wirePlaces.indexGen
 	a.wirePlaces.mu.Unlock()
 
 	idx := memsrc.BuildWirePlaceIndex(stateProjects, nil, sc.Sessions, sc.Conversations)
-	a.setWirePlaceIndex(idx)
+	a.publishWirePlaceIndex(gen, idx)
 }
 
 // syncWirePlaceIndexProjectsSync synchronously updates the published immutable
@@ -374,43 +445,53 @@ func (a *app) syncWirePlaceIndexProjectsSync(st *store.State) bool {
 		a.wirePlaces.mu.Unlock()
 		return false
 	}
-	if a.wirePlaces.cache == nil || a.wirePlaces.cache.isExpired(now) {
+	cacheExpired := a.wirePlaces.cache == nil || a.wirePlaces.cache.isExpired(now)
+	if cacheExpired {
 		a.wirePlaces.cache = emptyWirePlacesSidecar()
 	}
-	if stateHash != a.wirePlaces.stateProjHash {
+	projChanged := a.wirePlaces.stateProjGen == 0 || stateHash != a.wirePlaces.stateProjHash
+	if projChanged {
+		a.wirePlaces.stateProjects = cloneKBProjects(stateProjects)
 		a.wirePlaces.stateProjHash = stateHash
+		a.wirePlaces.stateProjGen++
 		a.wirePlaces.liveProjects = nil
 	}
-	effectiveProjects := stateProjects
+	if !projChanged && !cacheExpired && a.wirePlaceIndexSnapshot() != nil {
+		a.wirePlaces.mu.Unlock()
+		return false
+	}
+	effectiveProjects := cloneKBProjects(a.wirePlaces.stateProjects)
 	if a.wirePlaces.liveProjects != nil {
 		effectiveProjects = cloneKBProjects(a.wirePlaces.liveProjects)
 	}
 	sc := cloneWirePlacesSidecar(a.wirePlaces.cache)
+	a.wirePlaces.indexGen++
+	gen := a.wirePlaces.indexGen
 	a.wirePlaces.mu.Unlock()
 
 	idx := memsrc.BuildWirePlaceIndex(effectiveProjects, nil, sc.Sessions, sc.Conversations)
-	if prev := a.wirePlaceIndexSnapshot(); prev == nil || prev.Version != idx.Version {
-		a.setWirePlaceIndex(idx)
-		return true
-	}
-	return false
+	return a.publishWirePlaceIndex(gen, idx)
 }
 
 // syncWirePlaceIndexForState updates the published immutable WirePlaceIndex
 // whenever st.Exits.Projects changes (such as after a daily compile), drops
 // any sidecar data that has crossed wirePlacesSidecarMaxAge, and schedules an
 // async sidecar refresh if the cached hub coordinates are due for refresh.
+// Skipped completely when wire_applicability is inactive.
 func (a *app) syncWirePlaceIndexForState(st *store.State) {
 	if a == nil || st == nil || a.isClosed() {
+		return
+	}
+	active, _ := a.wireApplicabilityFlags()
+	if !active {
 		return
 	}
 	if a.syncWirePlaceIndexProjectsSync(st) {
 		a.invalidateMemoryCaches()
 	}
 	now := time.Now().UTC()
-	active, _ := a.wireApplicabilityFlags()
 	a.wirePlaces.mu.Lock()
-	shouldRefresh := !a.wirePlaces.closed && active && !a.readOnly &&
+	shouldRefresh := !a.wirePlaces.closed && !a.readOnly &&
 		(a.hub != nil || a.wirePlaces.fetchConvs != nil || a.wirePlaces.sessionFetcher != nil) &&
 		(a.wirePlaces.lastRefresh.IsZero() || now.Sub(a.wirePlaces.lastRefresh) >= wirePlacesRefreshTTL)
 	a.wirePlaces.mu.Unlock()
@@ -421,7 +502,10 @@ func (a *app) syncWirePlaceIndexForState(st *store.State) {
 
 // scheduleWirePlacesRefresh coalesces background wire-place refreshes onto one
 // singleflight worker so kb.changed bursts and publishes never fan out RPCs or
-// block the memory.entries read path.
+// block the memory.entries read path. When refreshKB is true (kb.changed), only
+// KB projects are refreshed without re-paging assistant.conversations; scheduled
+// conversation/session refreshes pass refreshKB=false on startup, config
+// activation, and wirePlacesRefreshTTL expiry.
 func (a *app) scheduleWirePlacesRefresh(_ string, refreshKB bool) {
 	if a == nil || a.readOnly {
 		return
@@ -436,15 +520,18 @@ func (a *app) scheduleWirePlacesRefresh(_ string, refreshKB bool) {
 		a.wirePlaces.mu.Unlock()
 		return
 	}
-	hasWork := a.hub != nil || a.wirePlaces.fetchConvs != nil || a.wirePlaces.sessionFetcher != nil ||
-		(refreshKB && (a.wirePlaces.fetchProjects != nil || (a.c != nil && a.c.Src != nil)))
-	if !hasWork {
+	hasKBWork := refreshKB && (a.wirePlaces.fetchProjects != nil || (a.c != nil && a.c.Src != nil))
+	hasConvsWork := !refreshKB && (a.hub != nil || a.wirePlaces.fetchConvs != nil || a.wirePlaces.sessionFetcher != nil)
+	if !hasKBWork && !hasConvsWork {
 		a.wirePlaces.mu.Unlock()
 		return
 	}
 	a.wirePlaces.dirty = true
-	if refreshKB {
+	if hasKBWork {
 		a.wirePlaces.needKB = true
+	}
+	if hasConvsWork {
+		a.wirePlaces.needConvs = true
 	}
 	if a.wirePlaces.running {
 		a.wirePlaces.mu.Unlock()
@@ -476,8 +563,12 @@ func (a *app) runWirePlacesRefreshWorker() {
 			return
 		}
 		needKB := a.wirePlaces.needKB
+		needConvs := a.wirePlaces.needConvs
+		startProjGen := a.wirePlaces.stateProjGen
+		passCancelGen := a.wirePlaces.cancelGen
 		a.wirePlaces.dirty = false
 		a.wirePlaces.needKB = false
+		a.wirePlaces.needConvs = false
 		fetchConvs := a.wirePlaces.fetchConvs
 		fetchProjects := a.wirePlaces.fetchProjects
 		sessionFetcher := a.wireSessionPlacesFetcherLocked()
@@ -485,7 +576,7 @@ func (a *app) runWirePlacesRefreshWorker() {
 		a.wirePlaces.cancel = cancel
 		a.wirePlaces.mu.Unlock()
 
-		a.executeWirePlacesRefresh(ctx, needKB, fetchConvs, fetchProjects, sessionFetcher)
+		a.executeWirePlacesRefresh(ctx, needKB, needConvs, startProjGen, passCancelGen, fetchConvs, fetchProjects, sessionFetcher)
 		cancel()
 
 		a.wirePlaces.mu.Lock()
@@ -503,11 +594,14 @@ func (a *app) runWirePlacesRefreshWorker() {
 func (a *app) executeWirePlacesRefresh(
 	ctx context.Context,
 	needKB bool,
+	needConvs bool,
+	startProjGen uint64,
+	passCancelGen uint64,
 	fetchConvs func(context.Context) ([]convsrc.ConversationPlace, error),
 	fetchProjects func(context.Context) ([]entry.KBProject, error),
 	sessionFetcher WireSessionPlacesFetcher,
 ) {
-	if a.isClosed() {
+	if a.isClosed() || ctx.Err() != nil {
 		return
 	}
 
@@ -531,7 +625,7 @@ func (a *app) executeWirePlacesRefresh(
 
 	var convPlaces []convsrc.ConversationPlace
 	convsLoaded := false
-	if fetchConvs != nil || a.hub != nil {
+	if needConvs && (fetchConvs != nil || a.hub != nil) {
 		var err error
 		if fetchConvs != nil {
 			convPlaces, err = fetchConvs(ctx)
@@ -547,20 +641,23 @@ func (a *app) executeWirePlacesRefresh(
 		}
 	}
 
-	var stateProjects []entry.KBProject
+	var fallbackProjects []entry.KBProject
 	var sessionQueries []WireSessionPlacesQuery
-	if a.c != nil && a.c.Live != nil {
+	wantSessions := needConvs && !isUnavailableWireSessionPlacesFetcher(sessionFetcher)
+	if (wantSessions || startProjGen == 0) && a.c != nil && a.c.Live != nil {
 		if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
-			if snap.State.Exits != nil {
-				stateProjects = cloneKBProjects(snap.State.Exits.Projects)
+			if startProjGen == 0 && snap.State.Exits != nil {
+				fallbackProjects = cloneKBProjects(snap.State.Exits.Projects)
 			}
-			sessionQueries = collectAgentSessionQueriesFromState(snap.State)
+			if wantSessions {
+				sessionQueries = collectAgentSessionQueriesFromState(snap.State)
+			}
 		}
 	}
 
 	var sessionPlaces map[string]memsrc.WireSessionPlace
 	sessionsLoaded := false
-	if sessionFetcher != nil && len(sessionQueries) > 0 {
+	if wantSessions && len(sessionQueries) > 0 {
 		got, err := sessionFetcher.FetchSessionPlaces(ctx, sessionQueries)
 		if err != nil {
 			if ctx.Err() == nil && !errors.Is(err, ErrWireSessionPlacesUnavailable) {
@@ -572,27 +669,29 @@ func (a *app) executeWirePlacesRefresh(
 		}
 	}
 
-	if a.isClosed() {
+	if a.isClosed() || ctx.Err() != nil {
 		return
 	}
 
-	stateHash := fingerprintKBProjects(stateProjects)
 	now := time.Now().UTC()
 
 	var sidecarToSave *wirePlacesSidecar
 	var effectiveProjects []entry.KBProject
 	var sessions map[string]memsrc.WireSessionPlace
 	var convs map[string]memsrc.WireConversationPlace
+	var gen uint64
 
 	a.wirePlaces.mu.Lock()
-	if a.wirePlaces.closed {
+	if a.wirePlaces.closed || a.wirePlaces.cancelGen != passCancelGen || ctx.Err() != nil {
 		a.wirePlaces.mu.Unlock()
 		return
 	}
 	if a.wirePlaces.cache == nil || a.wirePlaces.cache.isExpired(now) {
 		a.wirePlaces.cache = emptyWirePlacesSidecar()
 	}
-	a.wirePlaces.lastRefresh = now
+	if needConvs {
+		a.wirePlaces.lastRefresh = now
+	}
 
 	sidecarChanged := false
 	if convsLoaded {
@@ -632,35 +731,46 @@ func (a *app) executeWirePlacesRefresh(
 		sidecarToSave = cloneWirePlacesSidecar(a.wirePlaces.cache)
 	}
 
-	if kbLoaded {
+	// Never overwrite authoritative published stateProjects from a stale
+	// snapshot read; only seed if startup/publish has not initialized it yet,
+	// and only apply kb.changed liveProjects when no newer publish intervened.
+	if a.wirePlaces.stateProjGen == 0 && len(fallbackProjects) > 0 {
+		a.wirePlaces.stateProjects = cloneKBProjects(fallbackProjects)
+		a.wirePlaces.stateProjHash = fingerprintKBProjects(fallbackProjects)
+		a.wirePlaces.stateProjGen = 1
+	}
+	if kbLoaded && a.wirePlaces.stateProjGen == startProjGen {
 		a.wirePlaces.liveProjects = cloneKBProjects(refreshedProjects)
-		a.wirePlaces.stateProjHash = stateHash
-	} else if stateHash != a.wirePlaces.stateProjHash {
-		a.wirePlaces.stateProjHash = stateHash
-		a.wirePlaces.liveProjects = nil
 	}
 
 	if a.wirePlaces.liveProjects != nil {
 		effectiveProjects = cloneKBProjects(a.wirePlaces.liveProjects)
 	} else {
-		effectiveProjects = stateProjects
+		effectiveProjects = cloneKBProjects(a.wirePlaces.stateProjects)
 	}
 	snapSidecar := cloneWirePlacesSidecar(a.wirePlaces.cache)
 	sessions = snapSidecar.Sessions
 	convs = snapSidecar.Conversations
+	a.wirePlaces.indexGen++
+	gen = a.wirePlaces.indexGen
 	a.wirePlaces.mu.Unlock()
 
 	if sidecarToSave != nil && !a.readOnly {
-		if dir := a.wirePlacesDir(); dir != "" {
-			if err := saveWirePlacesSidecar(dir, sidecarToSave); err != nil {
-				a.logf("enkeep-memory: save %s: %v", wirePlacesCacheFile, err)
+		active, _ := a.wireApplicabilityFlags()
+		a.wirePlaces.mu.Lock()
+		stillValid := !a.wirePlaces.closed && a.wirePlaces.cancelGen == passCancelGen && ctx.Err() == nil
+		a.wirePlaces.mu.Unlock()
+		if active && stillValid && !a.isClosed() {
+			if dir := a.wirePlacesDir(); dir != "" {
+				if err := saveWirePlacesSidecar(dir, sidecarToSave); err != nil {
+					a.logf("enkeep-memory: save %s: %v", wirePlacesCacheFile, err)
+				}
 			}
 		}
 	}
 
 	idx := memsrc.BuildWirePlaceIndex(effectiveProjects, nil, sessions, convs)
-	if prev := a.wirePlaceIndexSnapshot(); prev == nil || prev.Version != idx.Version {
-		a.setWirePlaceIndex(idx)
+	if a.publishWirePlaceIndexForPass(gen, passCancelGen, idx) {
 		a.invalidateMemoryCaches()
 	}
 }
@@ -734,6 +844,26 @@ func fetchKBProjectsFromSource(ctx context.Context, src kbsrc.Source) ([]entry.K
 	return out, nil
 }
 
+// cancelWirePlacesRefresh cancels any in-flight or queued background
+// wire-place refresh (for example when wire_applicability is hot-reloaded off)
+// without closing the worker permanently.
+func (a *app) cancelWirePlacesRefresh() {
+	if a == nil {
+		return
+	}
+	a.wirePlaces.mu.Lock()
+	a.wirePlaces.dirty = false
+	a.wirePlaces.needKB = false
+	a.wirePlaces.needConvs = false
+	a.wirePlaces.cancelGen++
+	if a.wirePlaces.cancel != nil {
+		a.wirePlaces.cancel()
+		a.wirePlaces.cancel = nil
+	}
+	a.notifyWirePlacesDoneLocked()
+	a.wirePlaces.mu.Unlock()
+}
+
 func (a *app) closeWirePlaces() {
 	if a == nil {
 		return
@@ -742,6 +872,8 @@ func (a *app) closeWirePlaces() {
 	a.wirePlaces.closed = true
 	a.wirePlaces.dirty = false
 	a.wirePlaces.needKB = false
+	a.wirePlaces.needConvs = false
+	a.wirePlaces.cancelGen++
 	if a.wirePlaces.cancel != nil {
 		a.wirePlaces.cancel()
 		a.wirePlaces.cancel = nil
@@ -755,26 +887,4 @@ func (a *app) waitWirePlaces() {
 		return
 	}
 	a.wirePlaces.wg.Wait()
-}
-
-// drainWirePlaces waits for any pending or in-flight async wire-place refresh
-// to finish. Intended for deterministic tests; never call while holding locks.
-func (a *app) drainWirePlaces() {
-	if a == nil {
-		return
-	}
-	for {
-		a.wirePlaces.mu.Lock()
-		if a.wirePlaces.closed || (!a.wirePlaces.running && !a.wirePlaces.dirty) {
-			a.wirePlaces.mu.Unlock()
-			return
-		}
-		ch := a.wirePlaces.doneCh
-		if ch == nil {
-			ch = make(chan struct{})
-			a.wirePlaces.doneCh = ch
-		}
-		a.wirePlaces.mu.Unlock()
-		<-ch
-	}
 }

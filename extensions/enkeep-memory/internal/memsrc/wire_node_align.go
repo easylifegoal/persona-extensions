@@ -564,7 +564,7 @@ func alignWirePlaceNode(node settle.WirePlace, backing []*entry.Entry, idx *Wire
 			if convID == "" {
 				return settle.WirePlace{}, false, false, WireDegradeUnalignedTask
 			}
-			if idx != nil && len(idx.Conversations) > 0 && isOfflineTruncatedConvID(convID) {
+			if isOfflineTruncatedConvID(convID) {
 				if _, found := idx.lookupConversation(convID); !found {
 					return settle.WirePlace{}, false, false, WireDegradeUnalignedTask
 				}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,41 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
+
+// ValidateWireTripleForHub validates all three wire applicability blocks in
+// tests by delegating where checks to collectWireWhereBoundsIssues (plus the
+// Hub <= 32 caps on excluded and reincluded enforced by resolveWireWhereIssue)
+// and who/when checks to validateWireWhoWhenForHub, avoiding any second copy
+// of production where validation rules.
+func ValidateWireTripleForHub(where *settle.WireWhere, who *settle.WireWho, when *settle.WireWhen) (whereReasons, whoReasons, whenReasons []string) {
+	appendUnique := func(dst []string, reason string) []string {
+		if reason == "" || slices.Contains(dst, reason) {
+			return dst
+		}
+		return append(dst, reason)
+	}
+	if where != nil {
+		var issues wireWhereIssues
+		collectWireWhereBoundsIssues(where, &issues)
+		for _, r := range issues.wholeWhereReasons {
+			whereReasons = appendUnique(whereReasons, r)
+		}
+		for _, f := range issues.badExcluded {
+			whereReasons = appendUnique(whereReasons, f.reason)
+		}
+		for _, f := range issues.badReincluded {
+			whereReasons = appendUnique(whereReasons, f.reason)
+		}
+		if len(where.Excluded) > wirePlacesMax {
+			whereReasons = appendUnique(whereReasons, WireDegradeWhereOtherBounds)
+		}
+		if len(where.Reincluded) > wirePlacesMax {
+			whereReasons = appendUnique(whereReasons, WireDegradeReincludedOver32)
+		}
+	}
+	whoReasons, whenReasons = validateWireWhoWhenForHub(who, when)
+	return whereReasons, whoReasons, whenReasons
+}
 
 func synthWireEntry(id, text, scopeKind, scopeName string, ev []entry.Evidence) *entry.Entry {
 	e := &entry.Entry{
@@ -725,7 +761,7 @@ func TestValidateAndDegradeEveryHubRuleBound(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var audit WireApplicabilityAudit
-			gotWhere, gotWho, gotWhen, noSend, degraded := applyWireBoundaryGuard("e-bound-"+tc.name, tc.where, tc.who, tc.when, nil, nil, &audit)
+			gotWhere, gotWho, gotWhen, noSend, degraded, _ := applyWireBoundaryGuardWithMeta("e-bound-"+tc.name, tc.where, tc.who, tc.when, wireWhereGradeMeta{}, wireWhereIssues{}, &audit)
 			if noSend {
 				t.Fatalf("unexpected noSend=true for %s (audit=%+v)", tc.name, audit)
 			}

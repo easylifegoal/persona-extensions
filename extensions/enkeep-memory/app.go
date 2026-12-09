@@ -653,7 +653,16 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		active := enabled && memsrc.HubSupportsWireApplicability(caps)
 		reincluded := active && memsrc.HubSupportsWireReincluded(caps)
 		if active {
+			if a.c != nil && a.c.Live != nil {
+				if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
+					if a.syncWirePlaceIndexProjectsSync(snap.State) {
+						a.invalidateMemoryCaches()
+					}
+				}
+			}
 			a.scheduleWirePlacesRefresh("config.changed", false)
+		} else {
+			a.cancelWirePlacesRefresh()
 		}
 		log.Printf("enkeep-memory: wire_applicability is now %t (active=%t, reincluded=%t)",
 			enabled, active, reincluded)

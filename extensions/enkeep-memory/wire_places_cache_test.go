@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,6 +23,28 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/wire"
 )
+
+// drainWirePlaces waits for any pending or in-flight async wire-place refresh
+// to finish (test helper; never call while holding locks).
+func (a *app) drainWirePlaces() {
+	if a == nil {
+		return
+	}
+	for {
+		a.wirePlaces.mu.Lock()
+		if a.wirePlaces.closed || (!a.wirePlaces.running && !a.wirePlaces.dirty) {
+			a.wirePlaces.mu.Unlock()
+			return
+		}
+		ch := a.wirePlaces.doneCh
+		if ch == nil {
+			ch = make(chan struct{})
+			a.wirePlaces.doneCh = ch
+		}
+		a.wirePlaces.mu.Unlock()
+		<-ch
+	}
+}
 
 func TestWirePlacesSidecarRoundTripCorruptAndExpiry(t *testing.T) {
 	dir := t.TempDir()
@@ -310,6 +333,7 @@ func TestWirePlacesKBChangedSingleflightRefreshAndRaceSafety(t *testing.T) {
 	var activeFetches atomic.Int32
 	var maxConcurrent atomic.Int32
 	var kbFetchCount atomic.Int32
+	var convFetchCount atomic.Int32
 	kbEntered := make(chan struct{})
 	kbRelease := make(chan struct{})
 	var kbOnce sync.Once
@@ -335,6 +359,7 @@ func TestWirePlacesKBChangedSingleflightRefreshAndRaceSafety(t *testing.T) {
 		}, nil
 	}
 	a.wirePlaces.fetchConvs = func(context.Context) ([]convsrc.ConversationPlace, error) {
+		convFetchCount.Add(1)
 		return []convsrc.ConversationPlace{
 			{ID: "conv-leader-9", Main: false, Space: "", Project: "orchard-alpha"},
 		}, nil
@@ -431,8 +456,18 @@ func TestWirePlacesKBChangedSingleflightRefreshAndRaceSafety(t *testing.T) {
 	if got := kbFetchCount.Load(); got < 1 || got > 2 {
 		t.Fatalf("kbFetchCount = %d, want coalesced in [1, 2]", got)
 	}
+	// kb.changed(projects) must refresh KB projects only without re-paging
+	// assistant.conversations on every KB edit.
+	if got := convFetchCount.Load(); got != 0 {
+		t.Fatalf("kb.changed(projects) should not re-page conversations: convFetchCount=%d, want 0", got)
+	}
 
-	// Sidecar was persisted atomically to disk with conv-leader-9.
+	// Scheduled conversation refresh persists wire-places-cache.json atomically.
+	a.scheduleWirePlacesRefresh("test-convs", false)
+	a.drainWirePlaces()
+	if got := convFetchCount.Load(); got != 1 {
+		t.Fatalf("scheduled conversation refresh convFetchCount = %d, want 1", got)
+	}
 	sc, err := loadWirePlacesSidecar(dir)
 	if err != nil {
 		t.Fatalf("loadWirePlacesSidecar after refresh: %v", err)
@@ -597,6 +632,22 @@ func TestWirePlacesSidecarConcurrentOfflineReadAndExitAudit(t *testing.T) {
 	st.Unlock()
 	_ = st.Close()
 
+	// Missing sidecar is reported explicitly as places_cache_status="missing".
+	repMissing, err := runExitAudit(exitAuditOpts{
+		State:         auditDir,
+		Today:         "2026-08-15",
+		Lang:          "en",
+		ResidentBytes: 8192,
+		List:          memsrc.StandingProfileLegacy,
+		WireHubCaps:   exitAuditDefaultWireHubCaps,
+	})
+	if err != nil {
+		t.Fatalf("runExitAudit missing sidecar: %v", err)
+	}
+	if repMissing.WireAssumptions == nil || repMissing.WireAssumptions.PlacesCacheStatus != exitaudit.WirePlacesCacheMissing || repMissing.WireAssumptions.PlacesCacheReason != "" {
+		t.Fatalf("missing sidecar PlacesCache = %+v, want status=missing reason=\"\"", repMissing.WireAssumptions)
+	}
+
 	sidecarPath := filepath.Join(auditDir, wirePlacesCacheFile)
 	if err := saveWirePlacesSidecar(auditDir, &wirePlacesSidecar{
 		Version:   wirePlacesCacheVersion,
@@ -626,6 +677,9 @@ func TestWirePlacesSidecarConcurrentOfflineReadAndExitAudit(t *testing.T) {
 	if repValid.WireAssumptions == nil || repValid.WireAssumptions.Status != exitaudit.WireStatusEvaluated || repValid.WireAudit == nil {
 		t.Fatalf("unexpected wire status: %+v", repValid.WireAssumptions)
 	}
+	if repValid.WireAssumptions.PlacesCacheStatus != exitaudit.WirePlacesCacheLoaded || repValid.WireAssumptions.PlacesCacheReason != "" {
+		t.Fatalf("valid sidecar PlacesCache = %+v, want status=loaded reason=\"\"", repValid.WireAssumptions)
+	}
 	if repValid.WireAudit.AlignedCoarsened != 1 || repValid.WireAudit.AlignedDegraded != 0 {
 		t.Fatalf("valid sidecar should align leader-local-wt -> orchard-alpha (coarsened=1), got %+v", repValid.WireAudit)
 	}
@@ -635,7 +689,8 @@ func TestWirePlacesSidecarConcurrentOfflineReadAndExitAudit(t *testing.T) {
 	}
 
 	// Replace with an expired sidecar (>7d before 2026-08-15): exit-audit discards
-	// it as unloaded and falls back to conservative unaligned degradation.
+	// it as unloaded, reports places_cache_status="discarded" with reason, and
+	// falls back to conservative unaligned degradation.
 	if err := saveWirePlacesSidecar(auditDir, &wirePlacesSidecar{
 		Version:   wirePlacesCacheVersion,
 		UpdatedAt: "2026-08-01T00:00:00Z",
@@ -656,8 +711,33 @@ func TestWirePlacesSidecarConcurrentOfflineReadAndExitAudit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runExitAudit expired sidecar: %v", err)
 	}
+	if repExpired.WireAssumptions == nil || repExpired.WireAssumptions.PlacesCacheStatus != exitaudit.WirePlacesCacheDiscarded || !strings.Contains(repExpired.WireAssumptions.PlacesCacheReason, "expired") {
+		t.Fatalf("expired sidecar PlacesCache = %+v, want status=discarded with expired reason", repExpired.WireAssumptions)
+	}
 	if repExpired.WireAudit == nil || repExpired.WireAudit.AlignedDegraded != 1 || repExpired.WireAudit.DegradedReasons[memsrc.WireDegradeUnalignedProject] != 1 {
 		t.Fatalf("expired sidecar must be treated as unloaded (unaligned_project=1), got %+v", repExpired.WireAudit)
+	}
+
+	// Replace with a corrupt truncated sidecar: exit-audit reports discarded + decode reason.
+	if err := os.WriteFile(sidecarPath, []byte(`{"version":1,"conversations":{"conv-leader-1":{"project":"orchard"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repCorrupt, err := runExitAudit(exitAuditOpts{
+		State:         auditDir,
+		Today:         "2026-08-15",
+		Lang:          "en",
+		ResidentBytes: 8192,
+		List:          memsrc.StandingProfileLegacy,
+		WireHubCaps:   exitAuditDefaultWireHubCaps,
+	})
+	if err != nil {
+		t.Fatalf("runExitAudit corrupt sidecar: %v", err)
+	}
+	if repCorrupt.WireAssumptions == nil || repCorrupt.WireAssumptions.PlacesCacheStatus != exitaudit.WirePlacesCacheDiscarded || !strings.Contains(repCorrupt.WireAssumptions.PlacesCacheReason, "decode") {
+		t.Fatalf("corrupt sidecar PlacesCache = %+v, want status=discarded with decode reason", repCorrupt.WireAssumptions)
+	}
+	if repCorrupt.WireAudit == nil || repCorrupt.WireAudit.AlignedDegraded != 1 || repCorrupt.WireAudit.DegradedReasons[memsrc.WireDegradeUnalignedProject] != 1 {
+		t.Fatalf("corrupt sidecar must be treated as unloaded (unaligned_project=1), got %+v", repCorrupt.WireAudit)
 	}
 }
 
@@ -904,6 +984,13 @@ func TestWirePlacesRefreshVsConfigHotReload(t *testing.T) {
 			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/persona-conv-hot-1", Day: "2026-08-10", Workspace: "hot-local-wt"}},
 		}
 		a.openWirePlaces(st.Dir, st.S)
+		versionWhileOff := a.wirePlaceIndexSnapshot().Version
+		// Publishing updated projects while wire_applicability is off must skip
+		// unnecessary index rebuilds; turning the switch on syncs them immediately.
+		st.S.Exits = &entry.Exits{Projects: []entry.KBProject{
+			{ID: "orchard-alpha", Name: "Orchard Alpha"},
+			{ID: "bakery-north", Name: "Bakery North", Dirs: []string{"mac-north:/work/bakery-hot"}},
+		}}
 		a.c.Publish()
 		st.Unlock()
 		a.DrainPublish()
@@ -912,12 +999,18 @@ func TestWirePlacesRefreshVsConfigHotReload(t *testing.T) {
 		if convCalls.Load() != 0 {
 			t.Fatalf("switch off should issue 0 conv fetches, got %d", convCalls.Load())
 		}
+		if got := a.wirePlaceIndexSnapshot().Version; got != versionWhileOff {
+			t.Fatalf("Publish while wire_applicability off rebuilt WirePlaceIndex: got %q, want %q", got, versionWhileOff)
+		}
 
 		if err := a.UpdateConfig(json.RawMessage(`{"wire_applicability":true}`)); err != nil {
 			t.Fatalf("UpdateConfig(true): %v", err)
 		}
 		a.drainWirePlaces()
 
+		if slug, ok := a.wirePlaceIndexSnapshot().LookupKBProject("bakery-hot"); !ok || slug != "bakery-north" {
+			t.Fatalf("off->on UpdateConfig did not sync projects published while off: got (%q, %v)", slug, ok)
+		}
 		if convCalls.Load() != 1 {
 			t.Fatalf("off->on UpdateConfig should schedule refresh once, got %d", convCalls.Load())
 		}
@@ -930,8 +1023,17 @@ func TestWirePlacesRefreshVsConfigHotReload(t *testing.T) {
 		if err != nil {
 			t.Fatalf("memoryPage after on: %v", err)
 		}
-		if len(res.Entries) != 1 || res.Entries[0].Where == nil || len(res.Entries[0].Where.Places) != 1 || res.Entries[0].Where.Places[0].ID != "orchard-alpha" {
-			t.Fatalf("after off->on expected project:orchard-alpha, got %+v", res.Entries)
+		var gotHot memsrc.Entry
+		foundHot := false
+		for _, ent := range res.Entries {
+			if ent.ID == "e-hot-align" {
+				gotHot = ent
+				foundHot = true
+				break
+			}
+		}
+		if !foundHot || gotHot.Where == nil || len(gotHot.Where.Places) != 1 || gotHot.Where.Places[0].ID != "orchard-alpha" {
+			t.Fatalf("after off->on expected e-hot-align project:orchard-alpha, got found=%v ent=%+v all=%+v", foundHot, gotHot, res.Entries)
 		}
 	})
 

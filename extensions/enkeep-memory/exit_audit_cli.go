@@ -353,8 +353,14 @@ func runExitAudit(o exitAuditOpts) (*exitaudit.Report, error) {
 	if parsedDay, perr := time.Parse("2006-01-02", today); perr == nil {
 		auditRefTime = parsedDay.Add(24 * time.Hour)
 	}
-	wirePlaces, _ := loadWirePlacesSidecarAt(dir, auditRefTime)
+	wirePlaces, wirePlacesStatus, wirePlacesErr := loadWirePlacesSidecarStatusAt(dir, auditRefTime)
 	wireAssumptions, wireAudit := exitAuditWireApplicabilityWithPlaces(st, extras, today, room, mode, log, exitAuditGroupOf, wireHubCaps, wirePlaces)
+	if wireAssumptions != nil {
+		wireAssumptions.PlacesCacheStatus = wirePlacesStatus
+		if wirePlacesErr != nil {
+			wireAssumptions.PlacesCacheReason = strings.TrimSpace(wirePlacesErr.Error())
+		}
+	}
 	facts := settle.SessionFacts{
 		Place:            settle.Place{System: settle.SystemPersona},
 		MainConversation: true,

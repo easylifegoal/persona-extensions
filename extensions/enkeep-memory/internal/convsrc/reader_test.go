@@ -3,6 +3,8 @@ package convsrc
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -316,8 +318,8 @@ func TestHubConversationPlacesAndLeaderGeometry(t *testing.T) {
 		t.Fatalf("places = %+v, want %+v", places, wantPlaces)
 	}
 
-	// Conversations also decodes Project for admitted direction-leader chats and
-	// never infers a space onto a direction leader even when the title carries SPACE:.
+	// Conversations preserves the main-branch space inference unchanged while
+	// additionally decoding Main and Project.
 	cs, err := (Hub{H: hub}).Conversations(context.Background(), time.Date(2026, 11, 12, 0, 0, 0, 0, time.UTC), time.Time{})
 	if err != nil {
 		t.Fatalf("Conversations: %v", err)
@@ -330,12 +332,12 @@ func TestHubConversationPlacesAndLeaderGeometry(t *testing.T) {
 	if !ok {
 		t.Fatalf("conv-leader-1 missing from Conversations: %+v", cs)
 	}
-	if leader.Space != "" || leader.Project != "Orchard-Alpha" {
-		t.Fatalf("leader conversation = %+v, want Space=\"\" Project=\"Orchard-Alpha\"", leader)
+	if leader.Space != "should-clear" || leader.Project != "Orchard-Alpha" {
+		t.Fatalf("leader conversation = %+v, want Space=\"should-clear\" Project=\"Orchard-Alpha\"", leader)
 	}
 	mainConv, ok := byID["conv-main"]
-	if !ok || !mainConv.Main || mainConv.Space != "" || mainConv.Project != "" {
-		t.Fatalf("main conversation = %+v, want Main=true Space=\"\" Project=\"\"", mainConv)
+	if !ok || !mainConv.Main || mainConv.Space != "should-clear" || mainConv.Project != "should-clear" {
+		t.Fatalf("main conversation = %+v, want Main=true Space=\"should-clear\" Project=\"should-clear\"", mainConv)
 	}
 }
 
@@ -385,4 +387,61 @@ func TestHubConversationsSpaceInferenceMatchesMainBaseline(t *testing.T) {
 	if !ok || taskConv.Space != "health" || taskConv.Project != "Orchard-Alpha" {
 		t.Fatalf("conv-task-tagged = %+v (ok=%v), want admitted with Space=\"health\" Project=\"Orchard-Alpha\"", taskConv, ok)
 	}
+}
+
+func TestHubConversationPlacesNoOriginSpaceFallbackAndPageLimitError(t *testing.T) {
+	t.Run("ignores_origin_space_when_space_empty", func(t *testing.T) {
+		at := time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)
+		hub := hubFor(t, map[string]func(json.RawMessage) (any, error){
+			"assistant.conversations": func(json.RawMessage) (any, error) {
+				return map[string]any{
+					"items": []map[string]any{
+						{"id": "conv-origin-only", "title": "Legacy", "origin_space": "botanical", "origin": "user", "updated": at},
+						{"id": "conv-explicit-space", "title": "Explicit", "space": "orchard", "origin_space": "botanical", "origin": "user", "updated": at},
+					},
+					"total": 2,
+				}, nil
+			},
+		})
+		places, err := (Hub{H: hub}).ConversationPlaces(context.Background(), time.Time{})
+		if err != nil {
+			t.Fatalf("ConversationPlaces: %v", err)
+		}
+		want := []ConversationPlace{
+			{ID: "conv-origin-only", Main: false, Space: "", Project: ""},
+			{ID: "conv-explicit-space", Main: false, Space: "orchard", Project: ""},
+		}
+		if !slices.Equal(places, want) {
+			t.Fatalf("places = %+v, want %+v", places, want)
+		}
+	})
+
+	t.Run("returns_error_when_page_limit_exceeded", func(t *testing.T) {
+		at := time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)
+		pages := 0
+		hub := hubFor(t, map[string]func(json.RawMessage) (any, error){
+			"assistant.conversations": func(raw json.RawMessage) (any, error) {
+				var p wire.AssistantConversationsParams
+				if err := json.Unmarshal(raw, &p); err != nil {
+					t.Fatal(err)
+				}
+				pages++
+				next := p.Offset + 1
+				return map[string]any{
+					"items": []map[string]any{
+						{"id": fmt.Sprintf("conv-page-%03d", p.Offset), "space": "botanical", "origin": "user", "updated": at},
+					},
+					"total":       maxConversationPlacePages + 10,
+					"next_offset": next,
+				}, nil
+			},
+		})
+		places, err := (Hub{H: hub}).ConversationPlaces(context.Background(), time.Time{})
+		if !errors.Is(err, ErrConversationPlacesTruncated) {
+			t.Fatalf("ConversationPlaces err = %v, want ErrConversationPlacesTruncated", err)
+		}
+		if pages != maxConversationPlacePages || len(places) != maxConversationPlacePages {
+			t.Fatalf("pages=%d len(places)=%d, want %d", pages, len(places), maxConversationPlacePages)
+		}
+	})
 }
