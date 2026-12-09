@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "volc-video",
   "name": "火山视频",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "nwverse",
   "icon": "assets/icon.png",
   "description": "用你的火山方舟（Volcengine Ark）Key 让助手生成 Seedance 视频：说清楚要什么，助手先给你看一段确认，再提交计费任务，完成后把视频链接给你；任务排队、生成中、完成、失败都在「火山视频」页上看，还能随时再查一个任务。Key 加密存在 hub 的数据库里，检查 Key 只读模型列表，不消耗生成额度。",

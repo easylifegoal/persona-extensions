@@ -101,6 +101,8 @@ scripts/package.sh linuxdo
 
 Packaging produces `dist/<id>-<version>.tar.gz` and a SHA-256 file. It includes both manifest names and any `skills/`, `assistant/`, `looks/`, `assets/` or `l10n/` directories the extension ships. Contribution references must live under their corresponding packaged directory. The icon and its license notice live under `assets/`. `scripts/manifest.py check` fails when a referenced file is elsewhere, missing, unsafe or lacks icon provenance. Every manifest, including those of extensions without a program, is also validated against the unchanged SDK `Manifest` schema after projecting source-only metadata, by `go -C tools test ./...`. Archives omit macOS AppleDouble metadata and extended attributes, which otherwise can hide the manifest from the hub's package reader.
 
+A package's `l10n/<language>.json` localizes the installed manifest and configuration forms at runtime. The marketplace catalog's entry-level `l10n` (short `name`/`description` shown before install) has a separate source: the root `catalog-l10n.json` registry with `en` and `ja` copy for every official extension, validated by `python3 -I scripts/catalog_l10n.py check` and embedded into the signed catalog by the publication build (see [Releases and market signing](releases.md#catalog-translations)).
+
 See [installation](installation.md#install-a-local-package) to install the package on a hub. Extension tests use fake services; running them does not require real account credentials.
 
 ## Standalone source rebuilds on hosted CI

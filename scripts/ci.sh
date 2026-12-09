@@ -143,6 +143,8 @@ python3 -I scripts/test-package.py
 step index
 scripts/index.py check
 python3 -I scripts/test-index.py
+python3 -I scripts/catalog_l10n.py check
+python3 -I scripts/test-catalog-l10n.py
 
 step signature
 scripts/sign-index.py verify

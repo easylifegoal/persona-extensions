@@ -262,6 +262,11 @@ class PublisherTests(CatalogFixture, unittest.TestCase):
                          catalog.inventory_hash([catalog.entry_inventory(self.candidate)]))
 
     def test_metadata_only_refresh_reuses_packages_and_generates_new_payload(self):
+        demo_l10n = {"demo": {"en": {"name": "Demo", "description": "Synthetic English copy."},
+                               "ja": {"name": "デモ", "description": "合成の日本語コピー。"}}}
+        # The signed catalog already carries the registry text, so the l10n drift signal is false and the
+        # empty plan stays catalog_update_required=False; refresh_metadata still forces generation.
+        self.candidate["l10n"] = copy.deepcopy(demo_l10n["demo"])
         self.body["extensions"] = [copy.deepcopy(self.candidate)]
         raw, _ = self.write_signed(self.body)
         plan = dict(self.plan, base_payload_sha256=oci.digest(raw), entries=[], catalog_update_required=False)
@@ -269,18 +274,87 @@ class PublisherTests(CatalogFixture, unittest.TestCase):
                          catalog=str(self.catalog_path), refresh_metadata=True)
         pathlib.Path(args.plan).write_bytes(catalog.encode(plan))
         metadata = {"downloads_updated_at": "2026-01-02T03:04:05Z", "downloads": {"demo": 123}}
-        with mock.patch.object(publisher, "cutover_gate"), mock.patch.object(publisher.downloads, "snapshot", return_value=metadata):
+        with mock.patch.object(publisher, "cutover_gate"), \
+             mock.patch.object(publisher.catalog_l10n, "load_registry", return_value=demo_l10n), \
+             mock.patch.object(publisher.downloads, "snapshot", return_value=metadata):
             publisher.catalog_phase(args, lambda p: oci.Registry(p, transport=self.server))
         result = catalog.loads((self.directory / "refreshed/payload.json").read_bytes())
         self.assertEqual(result["extensions"][0]["downloads"], 123)
         self.assertEqual(result["extensions"][0]["packages"], self.candidate["packages"])
+        self.assertEqual(result["extensions"][0]["l10n"], demo_l10n["demo"])
         self.assertFalse((self.directory / "refreshed/catalog.json").exists())
         self.assertFalse(any(c[0] in ("POST", "PUT", "DELETE") for c in self.server.calls))
+
+    def test_l10n_registry_only_drift_empty_plan_still_generates_payload(self):
+        # A registry-only translation change has no version entries or removed ids, but must still
+        # regenerate the catalog; the plan flag is set as push() computes it.
+        demo_l10n = {"demo": {"en": {"name": "Demo EN", "description": "New English marketplace copy."},
+                               "ja": {"name": "デモ", "description": "新しい日本語の説明。"}}}
+        self.body["extensions"] = [copy.deepcopy(self.candidate)]
+        raw, _ = self.write_signed(self.body)
+        plan = dict(self.plan, base_payload_sha256=oci.digest(raw), entries=[], removed_ids=[],
+                    catalog_update_required=True)
+        args = self.args(plan=str(self.directory / "plan-l10n.json"),
+                         output=str(self.directory / "l10n-out"), catalog=str(self.catalog_path))
+        pathlib.Path(args.plan).write_bytes(catalog.encode(plan))
+        metadata = {"downloads_updated_at": "2026-01-02T03:04:05Z", "downloads": {"demo": 9}}
+        with mock.patch.object(publisher, "cutover_gate"), \
+             mock.patch.object(publisher.catalog_l10n, "load_registry", return_value=demo_l10n), \
+             mock.patch.object(publisher.downloads, "snapshot", return_value=metadata), \
+             mock.patch.object(publisher, "generate_payload", wraps=publisher.generate_payload) as generate:
+            publisher.catalog_phase(args, lambda p: oci.Registry(p, transport=self.server))
+        self.assertTrue(generate.called, "catalog_phase must call generate_payload for l10n-only drift")
+        payload_path = self.directory / "l10n-out" / "payload.json"
+        self.assertTrue(payload_path.exists())
+        result = catalog.loads(payload_path.read_bytes())
+        self.assertEqual(result["extensions"][0]["l10n"], demo_l10n["demo"])
+        self.assertEqual(result["extensions"][0]["downloads"], 9)
+
+    def test_validate_plan_rejects_l10n_drift_signal_mismatch(self):
+        # The empty version plan must really be empty: sign the candidate (the same 2.0.0 manifest the
+        # source mocks return) so desired_entries() has no version difference. The only drift is the
+        # registry translations absent from the signed catalog.
+        demo_l10n = {"demo": {"en": {"name": "Demo EN", "description": "New copy."},
+                               "ja": {"name": "デモ", "description": "新しい説明。"}}}
+        self.body["extensions"] = [copy.deepcopy(self.candidate)]
+        raw, _ = self.write_signed(self.body)
+        _, raw_body = catalog.verified(self.catalog_path)
+        with mock.patch.object(publisher.catalog_l10n, "load_registry", return_value=demo_l10n):
+            self.assertEqual(publisher.desired_entries(raw_body, "versions"), [])
+            plan = dict(self.plan, base_payload_sha256=oci.digest(raw), entries=[], removed_ids=[],
+                        catalog_update_required=False)
+            with self.assertRaisesRegex(ValueError, "catalog-update signal"):
+                publisher.validate_plan(plan, raw, raw_body, SHA)
+
+    def test_push_plan_flag_includes_registry_l10n_drift_with_empty_versions(self):
+        # push() itself must compute the l10n drift signal when the version plan is empty; it must not
+        # construct a registry client because there are no package entries to publish or verify.
+        demo_l10n = {"demo": {"en": {"name": "Demo EN", "description": "New copy."},
+                               "ja": {"name": "デモ", "description": "新しい説明。"}}}
+        self.body["extensions"] = [copy.deepcopy(self.candidate)]
+        self.write_signed(self.body)
+        output = self.directory / "push-l10n"
+        args = self.args(mode="versions", output=str(output), catalog=str(self.catalog_path))
+        env = {**os.environ, "GHCR_TOKEN": "synthetic-token", "GITHUB_ACTOR": "synthetic-user"}
+        with mock.patch.object(publisher, "cutover_gate"), \
+             mock.patch.object(publisher.catalog_l10n, "load_registry", return_value=demo_l10n), \
+             mock.patch.object(publisher.oci, "Registry") as registry_cls, \
+             mock.patch.dict(os.environ, env, clear=True):
+            publisher.push(args)
+        plan = catalog.loads((output / "plan.json").read_bytes())
+        self.assertEqual(plan["entries"], [])
+        self.assertEqual(plan["removed_ids"], [])
+        self.assertIs(plan["catalog_update_required"], True)
+        registry_cls.assert_not_called()
 
     def test_downloads_failure_prevents_payload_output(self):
         args = self.args(plan=str(self.directory / "plan.json"), output=str(self.directory / "failed"), catalog=str(self.catalog_path))
         pathlib.Path(args.plan).write_bytes(catalog.encode(self.plan))
-        with mock.patch.object(publisher, "cutover_gate"), mock.patch.object(publisher.downloads, "snapshot", side_effect=ValueError("synthetic unavailable")):
+        demo_l10n = {"demo": {"en": {"name": "Demo", "description": "Synthetic English copy."},
+                               "ja": {"name": "デモ", "description": "合成の日本語コピー。"}}}
+        with mock.patch.object(publisher, "cutover_gate"), \
+             mock.patch.object(publisher.catalog_l10n, "load_registry", return_value=demo_l10n), \
+             mock.patch.object(publisher.downloads, "snapshot", side_effect=ValueError("synthetic unavailable")):
             with self.assertRaisesRegex(ValueError, "unavailable"):
                 publisher.catalog_phase(args, lambda p: oci.Registry(p, transport=self.server))
         self.assertFalse((self.directory / "failed/payload.json").exists())

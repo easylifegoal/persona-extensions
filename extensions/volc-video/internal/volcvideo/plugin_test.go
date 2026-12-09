@@ -131,7 +131,7 @@ func newHarness(t *testing.T, cfg map[string]any, secret string) *harness {
 	logs := &bytes.Buffer{}
 	pl := New(log.New(logs, "", 0))
 	manifest := manifestBytes(t)
-	h := exttest.StartWith(t, manifest, exttest.Serve(t, Program("0.1.0", manifest, pl)), func(p *wire.InitializeParams) {
+	h := exttest.StartWith(t, manifest, exttest.Serve(t, Program("0.1.1", manifest, pl)), func(p *wire.InitializeParams) {
 		p.Config = raw
 		p.Hub.Locale = "en"
 		if secret != "" {
@@ -228,7 +228,7 @@ func TestManifestMatchesTheCode(t *testing.T) {
 	if err := json.Unmarshal(manifest, &m); err != nil {
 		t.Fatal(err)
 	}
-	if m.ID != ExtensionID || m.Version != "0.1.0" {
+	if m.ID != ExtensionID || m.Version != "0.1.1" {
 		t.Fatalf("id %q version %q", m.ID, m.Version)
 	}
 	if !m.SettingsCheck {
@@ -331,8 +331,8 @@ func keyDiff(a, b map[string]any) []string {
 
 func TestConformance(t *testing.T) {
 	manifest := manifestBytes(t)
-	exttest.Check(t, manifest, exttest.Serve(t, Program("0.1.0", manifest, New(log.New(os.Stderr, "", 0)))))
-	exttest.CheckMCPTools(t, manifest, exttest.Serve(t, Program("0.1.0", manifest, New(log.New(os.Stderr, "", 0)))))
+	exttest.Check(t, manifest, exttest.Serve(t, Program("0.1.1", manifest, New(log.New(os.Stderr, "", 0)))))
+	exttest.CheckMCPTools(t, manifest, exttest.Serve(t, Program("0.1.1", manifest, New(log.New(os.Stderr, "", 0)))))
 }
 
 func TestGenerateSucceeds(t *testing.T) {
@@ -441,7 +441,7 @@ func TestMalformedAnswerIsBadResponse(t *testing.T) {
 	manifest := manifestBytes(t)
 	logs := &bytes.Buffer{}
 	pl := New(log.New(logs, "", 0))
-	h := exttest.StartWith(t, manifest, exttest.Serve(t, Program("0.1.0", manifest, pl)), func(p *wire.InitializeParams) {
+	h := exttest.StartWith(t, manifest, exttest.Serve(t, Program("0.1.1", manifest, pl)), func(p *wire.InitializeParams) {
 		p.Config = json.RawMessage(`{"wait_seconds":0}`)
 		p.Hub.Locale = "en"
 		p.Secrets = map[string]string{SecretKey: testKey}

@@ -256,8 +256,8 @@ func TestConnectorIDToolPrefixAndZeroAssistantAction(t *testing.T) {
 	if err := json.Unmarshal(authorManifest, &m); err != nil {
 		t.Fatalf("unmarshal manifest: %v", err)
 	}
-	if m.Version != "0.5.3" {
-		t.Fatalf("expected version 0.5.3, got %q", m.Version)
+	if m.Version != "0.5.4" {
+		t.Fatalf("expected version 0.5.4, got %q", m.Version)
 	}
 	if len(m.Contributes.Connectors) != 1 || m.Contributes.Connectors[0].ID != connectorID || connectorID != "gtasks" {
 		t.Fatalf("connector id mismatch: manifest=%+v const=%q", m.Contributes.Connectors, connectorID)

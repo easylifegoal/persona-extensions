@@ -35,6 +35,8 @@ PYTHON_STEPS = (
     "test-icons.py",
     "test-package.py",
     "test-index.py",
+    "catalog_l10n.py",
+    "test-catalog-l10n.py",
     "test-sign-index.py",
     "test-downloads.py",
     "test-oci.py",

@@ -1,6 +1,6 @@
 {
   "name": "Google Tasks",
-  "description": "Google Tasks のリストとタスク（すべて・今日・期限超過・近日）を管理。Google Personal モードと汎用ループバック OAuth 自動認証（リモート・旧クライアントへ優雅にフォールバック）、定例ブリーフィング（routine_facts）連携、ゼロトークンのバックグラウンド通知に対応。通常の新規作成・更新・完了は直接実行でき、完全削除のみモバイル確認が必要です。",
+  "description": "Google Tasks のリストとタスク（すべて・今日・期限超過・近日）を表示・管理します。Google Personal モードのワンクリックセットアップ、リモート・旧クライアントへ優雅にフォールバックする汎用ループバック OAuth 自動認証、定例ブリーフィング（routine_facts）の注入、ゼロトークンのバックグラウンド能動通知に対応。すべての書き込みは Hub の確認フローと永続的な冪等レシートを経て実行され、完全削除は confirm_always で強制されます。",
   "configuration": {
     "default_tasklist": {
       "title": "既定のタスクリスト ID",

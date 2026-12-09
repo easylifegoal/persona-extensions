@@ -32,7 +32,7 @@ func TestManifestV050SchemaAndRedlines(t *testing.T) {
 	if err := json.Unmarshal(authorManifest, &m); err != nil {
 		t.Fatalf("unmarshal authorManifest: %v", err)
 	}
-	if m.ID != "google-tasks" || m.Version != "0.5.3" {
+	if m.ID != "google-tasks" || m.Version != "0.5.4" {
 		t.Fatalf("unexpected id/version: %s %s", m.ID, m.Version)
 	}
 	// UI & Icon baseline: strictly plugin_page (NEVER nav_page), with attributed market icon assets/icon.png.
@@ -133,7 +133,7 @@ func TestManifestV050SchemaAndRedlines(t *testing.T) {
 func TestExtTestConformanceCheck(t *testing.T) {
 	a := newApp()
 	res := exttest.Check(t, manifest, exttest.Serve(t, program(a)))
-	if res.ID != "google-tasks" || res.Version != "0.5.3" {
+	if res.ID != "google-tasks" || res.Version != "0.5.4" {
 		t.Fatalf("exttest.Check initialize result = %+v", res)
 	}
 }
@@ -341,7 +341,7 @@ func TestV051ConfirmAlwaysPolicy(t *testing.T) {
 		if err := json.Unmarshal(raw, &m); err != nil {
 			t.Fatalf("%s: unmarshal: %v", label, err)
 		}
-		if m.Version != "0.5.3" {
+		if m.Version != "0.5.4" {
 			t.Fatalf("%s: version = %q, want 0.5.2", label, m.Version)
 		}
 		if len(m.Contributes.Connectors) != 1 {
@@ -448,7 +448,7 @@ func TestV052RoutingAndConfirmContract(t *testing.T) {
 		if err := json.Unmarshal(raw, &m); err != nil {
 			t.Fatalf("unmarshal manifest: %v", err)
 		}
-		if m.Version != "0.5.3" {
+		if m.Version != "0.5.4" {
 			t.Fatalf("version = %q, want 0.5.2", m.Version)
 		}
 		c := m.Contributes.Connectors[0]

@@ -1,6 +1,6 @@
 {
   "name": "Google Tasks",
-  "description": "View and manage Google Tasks lists and items (All, Today, Overdue, Upcoming) with Google Personal Mode setup, generic loopback OAuth with graceful fallback, native routine_facts briefings, zero-token proactive task reminders, direct execution for routine create/update/complete, and native mobile confirmation only before permanent deletion.",
+  "description": "View and manage Google Tasks lists and items (All, Today, Overdue, Upcoming) with one-click Google Personal Mode setup, generic loopback OAuth with graceful fallback for remote and older clients, native routine_facts briefings and zero-token background proactive reminders. Every write runs through the Hub confirmation flow with persistent idempotency receipts; permanent deletion is forced through confirm_always.",
   "configuration": {
     "default_tasklist": {
       "title": "Default task list ID",

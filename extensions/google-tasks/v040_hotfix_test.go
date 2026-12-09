@@ -266,7 +266,7 @@ func TestManifestV040PurePersonalNoLegacyConfigOrSecrets(t *testing.T) {
 	if err := json.Unmarshal(authorManifest, &m); err != nil {
 		t.Fatalf("unmarshal manifest: %v", err)
 	}
-	if m.ID != "google-tasks" || m.Version != "0.5.3" {
+	if m.ID != "google-tasks" || m.Version != "0.5.4" {
 		t.Fatalf("unexpected id/version: %s %s", m.ID, m.Version)
 	}
 	if len(m.Secrets) != 0 {

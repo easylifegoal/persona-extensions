@@ -1,6 +1,6 @@
 {
   "name": "Google Tasks",
-  "description": "查看和管理 Google Tasks 清单与任务（全部、今天、逾期、近期），支持 Google Personal 模式一键建端与通用本机回环 OAuth 自动授权（远程/旧端优雅降级）、原生早晚报 routine_facts 注入及零 token 后台主动提醒；日常新建/修改/完成直接执行，仅永久删除前需手机端原生确认。",
+  "description": "查看和管理 Google Tasks 清单与任务（全部、今天、逾期、近期），支持 Google Personal 模式一键建端与通用本机回环 OAuth 自动授权（远程/旧端优雅降级）、原生早晚报 routine_facts 注入及零 token 后台主动提醒；写操作统一经由 Hub 确认与持久化幂等回执执行，永久删除强制 confirm_always。",
   "configuration": {
     "default_tasklist": {
       "title": "默认任务清单 ID",
